@@ -186,6 +186,7 @@ fn load_xlsx_from_reader<R: Read + std::io::Seek>(
             // The selected tab and cell of the file are ignored on import
             focus_on_open: None,
             date_system,
+            iterative_calculation: workbook.iterative_calculation,
         },
         metadata,
         tables,

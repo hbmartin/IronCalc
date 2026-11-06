@@ -18,8 +18,8 @@ use ironcalc_base::{
         utils::{column_to_number, is_valid_column_number, is_valid_row, parse_reference_a1},
     },
     types::{
-        ArrayKind, Cell, Col, Color, Comment, DefinedName, Dxf, FormulaValue, Link, MergedCell,
-        SheetState, SpillValue, Table, Theme, Worksheet,
+        ArrayKind, Cell, Col, Color, Comment, DefinedName, Dxf, FormulaValue, IterativeCalculation,
+        Link, MergedCell, SheetState, SpillValue, Table, Theme, Worksheet,
     },
 };
 use thiserror::Error;
@@ -47,6 +47,7 @@ pub(crate) struct WorkbookXML {
     pub(crate) defined_names: Vec<DefinedName>,
     /// `workbookPr/@date1904`: the file uses the 1904 date system
     pub(crate) date1904: bool,
+    pub(crate) iterative_calculation: IterativeCalculation,
 }
 
 pub(crate) struct Relationship {

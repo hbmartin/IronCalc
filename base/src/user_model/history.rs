@@ -7,8 +7,8 @@ use crate::{
     cf_types::CfRule,
     model::NamedFunctionEntry,
     types::{
-        Cell, Col, Color, DateSystem, FocusOnOpen, Link, MergedCell, NamedFunction, Row,
-        SheetState, Style, StyleIncludes, Theme, Worksheet,
+        Cell, Col, Color, DateSystem, FocusOnOpen, IterativeCalculation, Link, MergedCell,
+        NamedFunction, Row, SheetState, Style, StyleIncludes, Theme, Worksheet,
     },
 };
 
@@ -279,6 +279,10 @@ pub(crate) enum Diff {
     SetDateSystem {
         old_value: DateSystem,
         new_value: DateSystem,
+    },
+    SetIterativeCalculation {
+        old_value: IterativeCalculation,
+        new_value: IterativeCalculation,
     },
     // Named style diffs
     CreateNamedStyle {
