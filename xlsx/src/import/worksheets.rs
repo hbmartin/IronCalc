@@ -18,8 +18,8 @@ use ironcalc_base::{
         utils::{column_to_number, is_valid_column_number, is_valid_row, parse_reference_a1},
     },
     types::{
-        ArrayKind, Cell, Col, Color, Comment, DefinedName, Dxf, FormulaValue, Link, MergedCell,
-        SheetState, SpillValue, Table, Theme, Worksheet,
+        ArrayKind, Cell, Col, Color, Comment, DefinedName, Dxf, FormulaValue, IterativeCalculation,
+        Link, MergedCell, SheetState, SpillValue, Table, Theme, Worksheet,
     },
 };
 use thiserror::Error;
@@ -49,6 +49,7 @@ pub(crate) struct WorkbookXML {
     pub(crate) date1904: bool,
     /// `calcPr/@fullCalcOnLoad`: recalculate the workbook when it is opened
     pub(crate) full_calc_on_load: bool,
+    pub(crate) iterative_calculation: IterativeCalculation,
 }
 
 pub(crate) struct Relationship {

@@ -165,6 +165,10 @@ pub(crate) fn get_workbook_xml(workbook: &Workbook, selected_sheet: u32) -> Stri
         DateSystem::Excel1904 => "<workbookPr date1904=\"1\"/>",
         DateSystem::IronCalc | DateSystem::Excel1900 => "",
     };
+    let iterative_calculation = &workbook.settings.iterative_calculation;
+    let iterate = if iterative_calculation.enabled { 1 } else { 0 };
+    let iterate_count = iterative_calculation.maximum_iterations;
+    let iterate_delta = iterative_calculation.maximum_change;
     format!("{XML_DECLARATION}\n\
     <workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">\
     {workbook_pr}\
@@ -177,6 +181,6 @@ pub(crate) fn get_workbook_xml(workbook: &Workbook, selected_sheet: u32) -> Stri
       <definedNames>\
         {defined_names}\
       </definedNames>\
-      <calcPr fullCalcOnLoad=\"1\"/>\
+      <calcPr fullCalcOnLoad=\"1\" iterate=\"{iterate}\" iterateCount=\"{iterate_count}\" iterateDelta=\"{iterate_delta}\"/>\
     </workbook>")
 }
