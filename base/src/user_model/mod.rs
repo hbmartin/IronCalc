@@ -25,6 +25,9 @@ pub use cells_block::{CellText, CellsBlock, FillRun};
 pub use clipboard::ClipboardData;
 pub use common::BorderArea;
 
+#[cfg(test)]
+#[path = "../test/test_clipboard_follow_up.rs"]
+mod clipboard_follow_up_tests;
 mod display;
 #[cfg(test)]
 #[path = "../test/test_display_replay.rs"]
