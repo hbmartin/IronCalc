@@ -18,6 +18,7 @@ import { Radio } from "../../Radio/Radio";
 import { Select } from "../../Select/Select";
 import { Switch } from "../../Switch/Switch";
 import { LAST_COLUMN, LAST_ROW } from "../../WorksheetCanvas/constants";
+import type { RegionalSettingsSaveResult } from "./saveRegionalSettings";
 
 type SettingsProps = {
   onClose: () => void;
@@ -36,7 +37,7 @@ type SettingsProps = {
     language: string,
     dateSystem: DateSystem,
     focusOnOpen: FocusOnOpen | null,
-  ) => void;
+  ) => RegionalSettingsSaveResult;
 };
 
 const dateSystems: DateSystem[] = ["IronCalc", "Excel1900", "Excel1904"];
@@ -135,6 +136,7 @@ const Settings = (properties: SettingsProps) => {
   const [selectedDateSystem, setSelectedDateSystem] = useState<DateSystem>(
     properties.initialDateSystem,
   );
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   // Focus on open: the sheet (its index) and the cell (as text, like "C5")
   const initialFocus = properties.initialFocusOnOpen;
@@ -155,6 +157,7 @@ const Settings = (properties: SettingsProps) => {
     setSelectedTimezone(properties.initialTimezone);
     setSelectedLanguage(properties.initialLanguage);
     setSelectedDateSystem(properties.initialDateSystem);
+    setSaveError(null);
   }, [
     properties.initialLocale,
     properties.initialTimezone,
@@ -199,7 +202,7 @@ const Settings = (properties: SettingsProps) => {
     if (focusCellError) {
       return;
     }
-    properties.onSave(
+    const result = properties.onSave(
       selectedLocale,
       selectedTimezone,
       selectedLanguage,
@@ -208,7 +211,10 @@ const Settings = (properties: SettingsProps) => {
         ? { sheet: focusSheet, ...parsedFocusCell }
         : null,
     );
-    properties.onClose();
+    setSaveError(result.error);
+    if (result.error === null) {
+      properties.onClose();
+    }
   };
 
   return (
@@ -233,7 +239,10 @@ const Settings = (properties: SettingsProps) => {
             <Select
               label={t("settings.locale.locale_label")}
               value={selectedLocale}
-              onChange={setSelectedLocale}
+              onChange={(value) => {
+                setSelectedLocale(value);
+                setSaveError(null);
+              }}
               options={locales.map((locale) => ({
                 value: locale,
                 label: getLocaleDisplayName(locale),
@@ -278,7 +287,10 @@ const Settings = (properties: SettingsProps) => {
               label={t("settings.timezone.timezone_label")}
               helperText={t("settings.timezone.timezone_helper")}
               value={selectedTimezone}
-              onChange={setSelectedTimezone}
+              onChange={(value) => {
+                setSelectedTimezone(value);
+                setSaveError(null);
+              }}
               options={timezones.map((timezone) => ({
                 value: timezone,
                 label: timezone,
@@ -356,6 +368,11 @@ const Settings = (properties: SettingsProps) => {
       </div>
 
       <div className="ic-settings-footer">
+        {saveError !== null && (
+          <div className="ic-settings-error" role="alert">
+            {saveError}
+          </div>
+        )}
         <Button
           startIcon={<Check />}
           onClick={handleSave}

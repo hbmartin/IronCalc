@@ -159,3 +159,11 @@
   width: 100%;
   padding: 0;
 }
+
+.ic-settings-error {
+  flex: 1;
+  min-width: 0;
+  color: var(--palette-error-main);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}

@@ -12,6 +12,7 @@ import ConditionalFormatting from "./ConditionalFormatting/ConditionalFormatting
 import NamedRanges from "./NamedRanges/NamedRanges";
 import NamedStylesPanel from "./NamedStyles/NamedStylesPanel";
 import Settings from "./Settings/Settings";
+import type { RegionalSettingsSaveResult } from "./Settings/saveRegionalSettings";
 import Themes from "./Themes/themes";
 import "./rightdrawer.css";
 import { useTranslation } from "react-i18next";
@@ -69,7 +70,7 @@ interface RightDrawerProps {
     language: string,
     dateSystem: DateSystem,
     focusOnOpen: FocusOnOpen | null,
-  ) => void;
+  ) => RegionalSettingsSaveResult;
 }
 
 const RightDrawer = ({
