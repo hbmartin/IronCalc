@@ -1342,7 +1342,7 @@ impl<'a> Model<'a> {
             }
             None => &self.tz,
         };
-        match crate::tz::excel_serial_for_now(tz) {
+        match crate::tz::excel_serial_for_timestamp(tz, self.calculation_timestamp_ms()) {
             Some(serial) => {
                 CalcResult::Number(from_ironcalc_serial(serial, self.date_system()).floor())
             }
@@ -1384,7 +1384,7 @@ impl<'a> Model<'a> {
             }
             None => &self.tz,
         };
-        match crate::tz::excel_serial_for_now(tz) {
+        match crate::tz::excel_serial_for_timestamp(tz, self.calculation_timestamp_ms()) {
             Some(serial) => CalcResult::Number(from_ironcalc_serial(serial, self.date_system())),
             None => CalcResult::Error {
                 error: Error::ERROR,

@@ -139,6 +139,7 @@ impl<'a> Model<'a> {
     /// processed last). The result for each cell is stored in
     /// `cf_cache` and consumed by `get_extended_style_for_cell`.
     pub fn evaluate_conditional_formatting(&mut self) {
+        let _clock = self.start_calculation_clock();
         self.cf_cache.clear();
         let sheet_count = self.workbook.worksheets.len();
         for sheet_idx in 0..sheet_count {
@@ -884,7 +885,10 @@ impl<'a> Model<'a> {
         ranges: &[(i32, i32, i32, i32)],
     ) {
         let date_system = self.date_system();
-        let today_serial = match crate::tz::excel_serial_for_now(&self.tz) {
+        let today_serial = match crate::tz::excel_serial_for_timestamp(
+            &self.tz,
+            self.calculation_timestamp_ms(),
+        ) {
             Some(s) => from_ironcalc_serial(s, date_system).floor() as i64,
             None => return,
         };
