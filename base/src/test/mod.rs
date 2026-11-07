@@ -175,3 +175,5 @@ mod test_types;
 mod test_union_intersection;
 mod text_functions;
 mod user_model;
+
+mod test_display_history;
