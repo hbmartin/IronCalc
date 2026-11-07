@@ -49,7 +49,7 @@ import "./workbook.css";
 import FormatPicker from "../FormatMenu/FormatPicker";
 import { LinkDialog } from "../LinkDialog/LinkDialog";
 import { Alert } from "../Modal";
-import { saveRegionalSettings } from "../RightDrawer/Settings/saveRegionalSettings";
+import { saveAndRedrawRegionalSettings } from "../RightDrawer/Settings/saveRegionalSettings";
 
 function colorToParam(color: Color): string {
   if (color === undefined) {
@@ -1341,11 +1341,13 @@ const Workbook = (
         ) => {
           // Locale, timezone and language are validated before any of them
           // changes the workbook; the rest is applied once they are saved.
-          const result = saveRegionalSettings(
+          const redraw = () => setRedrawId((id) => id + 1);
+          const result = saveAndRedrawRegionalSettings(
             model,
             locale,
             timezone,
             language,
+            redraw,
           );
           if (result.error === null) {
             model.setDateSystem(dateSystem);
@@ -1358,7 +1360,7 @@ const Workbook = (
             } else {
               model.clearFocusOnOpen();
             }
-            setRedrawId((id) => id + 1);
+            redraw();
           }
           return result;
         }}

@@ -8,7 +8,7 @@ import {
   type WorksheetProperties,
 } from "@ironcalc/wasm";
 import { Check, X } from "lucide-react";
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "../../Button/Button";
 import { IconButton } from "../../Button/IconButton";
@@ -18,7 +18,10 @@ import { Radio } from "../../Radio/Radio";
 import { Select } from "../../Select/Select";
 import { Switch } from "../../Switch/Switch";
 import { LAST_COLUMN, LAST_ROW } from "../../WorksheetCanvas/constants";
-import type { RegionalSettingsSaveResult } from "./saveRegionalSettings";
+import type {
+  RegionalSettingsError,
+  RegionalSettingsSaveResult,
+} from "./saveRegionalSettings";
 
 type SettingsProps = {
   onClose: () => void;
@@ -136,7 +139,9 @@ const Settings = (properties: SettingsProps) => {
   const [selectedDateSystem, setSelectedDateSystem] = useState<DateSystem>(
     properties.initialDateSystem,
   );
-  const [saveError, setSaveError] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<RegionalSettingsError | null>(
+    null,
+  );
 
   // Focus on open: the sheet (its index) and the cell (as text, like "C5")
   const initialFocus = properties.initialFocusOnOpen;
@@ -152,7 +157,12 @@ const Settings = (properties: SettingsProps) => {
   const dateSystemDescriptionId = useId();
   const dateSystemGroupName = useId();
 
+  const preservePending = useRef(false);
   useEffect(() => {
+    if (preservePending.current) {
+      preservePending.current = false;
+      return;
+    }
     setSelectedLocale(properties.initialLocale);
     setSelectedTimezone(properties.initialTimezone);
     setSelectedLanguage(properties.initialLanguage);
@@ -211,6 +221,7 @@ const Settings = (properties: SettingsProps) => {
         ? { sheet: focusSheet, ...parsedFocusCell }
         : null,
     );
+    preservePending.current = result.error !== null && result.changed;
     setSaveError(result.error);
     if (result.error === null) {
       properties.onClose();
@@ -370,7 +381,9 @@ const Settings = (properties: SettingsProps) => {
       <div className="ic-settings-footer">
         {saveError !== null && (
           <div className="ic-settings-error" role="alert">
-            {saveError}
+            {t(`settings.errors.${saveError.code}`, {
+              value: saveError.value ?? "",
+            })}
           </div>
         )}
         <Button
