@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use bitcode::{Decode, Encode};
 
 use super::row::Row;
-use crate::constants::LAST_ROW;
+use crate::constants::{LAST_COLUMN, LAST_ROW};
 use crate::{display::MutationObserver, types::Cell};
 
 #[cfg(test)]
@@ -75,6 +75,16 @@ impl SheetData {
         CELL_VISITS.with(std::cell::Cell::get)
     }
 
+    pub(crate) fn formula_writes(&self) -> crate::display::WriteIntentGuard {
+        self.observer
+            .write_scope(crate::display::WriteIntent::Recreate)
+    }
+
+    pub(crate) fn style_writes(&self) -> crate::display::WriteIntentGuard {
+        self.observer
+            .write_scope(crate::display::WriteIntent::Style)
+    }
+
     pub(crate) fn observe(&mut self, observer: MutationObserver) {
         self.observer = observer;
     }
@@ -85,6 +95,24 @@ impl SheetData {
             }
         }
     }
+    /// Journals a displacement before it happens: each position gets what it
+    /// holds now and what it will hold, the cell at `source(position)`.
+    fn journal_displacement(
+        &self,
+        mut positions: Vec<(i32, i32)>,
+        source: impl Fn(i32, i32) -> Option<(i32, i32)>,
+    ) {
+        positions.sort_unstable();
+        positions.dedup();
+        for (row, column) in positions {
+            let old = self.cell(row, column);
+            match source(row, column).and_then(|(r, c)| self.cell(r, c)) {
+                Some(new) => self.observer.replacement(row, column, old.as_deref(), &new),
+                None => self.observer.removal(row, column, old.as_deref()),
+            }
+        }
+    }
+
     fn capture(&self, row: i32, column: i32) {
         if self.observer.active() {
             self.observer
@@ -162,7 +190,10 @@ impl SheetData {
 
     /// Removes the cell at a position and returns it.
     pub fn remove_cell(&mut self, row: i32, column: i32) -> Option<Cell> {
-        self.capture(row, column);
+        if self.observer.active() {
+            self.observer
+                .removal(row, column, self.cell(row, column).as_deref());
+        }
         let row_data = self.row_mut(row)?;
         let cell = row_data.remove(column)?;
         if row_data.is_empty() {
@@ -257,7 +288,7 @@ impl SheetData {
     pub fn remove_row(&mut self, row: i32) {
         if self.observer.active() {
             for (c, cell) in self.cells_in_row(row) {
-                self.observer.capture(row, c, Some(&cell));
+                self.observer.removal(row, c, Some(&cell));
             }
         }
         self.take_row(row);
@@ -300,16 +331,20 @@ impl SheetData {
             .filter(|row| *row >= first_row + delta.min(0))
             .collect();
         if self.observer.active() {
-            // Before anything moves: every cell leaves its position and the
-            // ones that move land on another.
+            // Before anything moves, every position a cell leaves or lands on
+            // is journaled as if the cells were moved one by one.
+            let mut positions = Vec::new();
             for &row in &rows {
-                for (column, cell) in self.cells_in_row(row) {
-                    self.observer.capture(row, column, Some(&cell));
-                    if row >= first_row {
-                        self.capture(row + delta, column);
+                for column in self.columns_in_row(row) {
+                    positions.push((row, column));
+                    if row >= first_row && row + delta <= LAST_ROW {
+                        positions.push((row + delta, column));
                     }
                 }
             }
+            self.journal_displacement(positions, |row, column| {
+                (row - delta >= first_row).then_some((row - delta, column))
+            });
         }
         if delta > 0 {
             // From the bottom up, so that a row lands on a row already moved
@@ -342,14 +377,18 @@ impl SheetData {
         }
         if self.observer.active() {
             // Before anything moves, as in `displace_rows`
-            for (row, column, cell) in self.cells() {
+            let mut positions = Vec::new();
+            for (row, column, _) in self.cells() {
                 if column >= first_column + delta.min(0) {
-                    self.observer.capture(row, column, Some(&cell));
-                    if column >= first_column {
-                        self.capture(row, column + delta);
+                    positions.push((row, column));
+                    if column >= first_column && column + delta <= LAST_COLUMN {
+                        positions.push((row, column + delta));
                     }
                 }
             }
+            self.journal_displacement(positions, |row, column| {
+                (column - delta >= first_column).then_some((row, column - delta))
+            });
         }
         let mut emptied = Vec::new();
         for (chunk_index, chunk) in self.chunks.iter_mut().enumerate() {
@@ -397,7 +436,14 @@ impl SheetData {
         cells.shrink_to_fit();
         if self.observer.active() {
             for (c, cell) in self.cells_in_row(row) {
-                self.observer.capture(row, c, Some(&cell));
+                if cells
+                    .binary_search_by_key(&c, |(column, _)| *column)
+                    .is_err()
+                {
+                    self.observer.removal(row, c, Some(&cell));
+                } else {
+                    self.observer.capture(row, c, Some(&cell));
+                }
             }
             for (c, cell) in &cells {
                 self.observer

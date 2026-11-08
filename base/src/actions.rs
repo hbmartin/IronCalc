@@ -420,6 +420,8 @@ impl<'a> Model<'a> {
         formula: i32,
         is_dynamic: bool,
     ) -> Result<(), String> {
+        // Rewriting a displaced formula keeps the owner of the cell
+        let _writes = self.observe_writes(crate::display::WriteIntent::PreserveOwner);
         let worksheet = self.workbook.worksheet_mut(sheet)?;
         let Some(cell) = worksheet.cell_mut(row, column) else {
             return Ok(());
