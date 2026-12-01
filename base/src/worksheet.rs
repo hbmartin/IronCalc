@@ -61,6 +61,28 @@ impl Worksheet {
         Ok(())
     }
 
+    /// Historical spill children are derived data. A later edit or another
+    /// spill can occupy their old position before a range is restored.
+    pub(crate) fn restore_replay_cell(
+        &mut self,
+        row: i32,
+        column: i32,
+        cell: Cell,
+    ) -> Result<bool, String> {
+        if let Cell::SpillCell { a: owner, .. } = &cell {
+            let available = match self.cell(row, column).as_deref() {
+                None | Some(Cell::EmptyCell { .. }) => true,
+                Some(Cell::SpillCell { a, .. }) => a == owner,
+                _ => false,
+            };
+            if !available || self.merged_cell_containing(row, column).is_some() {
+                return Ok(false);
+            }
+        }
+        self.update_cell(row, column, cell)?;
+        Ok(true)
+    }
+
     // See: get_style_for_cell
     fn get_row_column_style(&self, row_index: i32, column_index: i32) -> i32 {
         let rows = &self.rows;
@@ -335,6 +357,45 @@ impl Worksheet {
         let s = self.get_style(row, column);
         let cell = Cell::EmptyCell { s };
         self.update_cell(row, column, cell)
+    }
+
+    /// Clear derived spill children while preserving cells owned by someone else.
+    pub(crate) fn clear_spill_children(&mut self, anchor: (i32, i32), extent: (i32, i32)) {
+        self.clear_spill_children_outside(anchor, extent, (1, 1));
+    }
+
+    pub(crate) fn clear_spill_children_outside(
+        &mut self,
+        anchor: (i32, i32),
+        extent: (i32, i32),
+        keep: (i32, i32),
+    ) {
+        let (row, column) = anchor;
+        let (width, height) = extent;
+        let last_row = row.saturating_add(height.saturating_sub(1)).min(LAST_ROW);
+        let last_column = column
+            .saturating_add(width.saturating_sub(1))
+            .min(LAST_COLUMN);
+        if width <= keep.0 && height <= keep.1 {
+            return;
+        }
+        let keep_row_end = row.saturating_add(keep.1);
+        let keep_column_end = column.saturating_add(keep.0);
+        let mut columns = Vec::new();
+        for r in row..=last_row {
+            columns.extend(
+                self.sheet_data
+                    .cells_in_row_between(r, column, last_column)
+                    .filter_map(|(c, cell)| {
+                        ((r >= keep_row_end || c >= keep_column_end)
+                            && matches!(&*cell, Cell::SpillCell { a, .. } if *a == anchor))
+                        .then_some(c)
+                    }),
+            );
+            for c in columns.drain(..) {
+                let _ = self.cell_clear_contents(r, c);
+            }
+        }
     }
 
     pub fn cell_clear_contents_with_style(

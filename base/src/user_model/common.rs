@@ -351,6 +351,8 @@ impl<'a> UserModel<'a> {
             self.preflight_context_diffs(&entry.diffs, true)?;
         }
         if let Some(diff_list) = self.history.undo() {
+            self.model
+                .begin_spill_replay(Some((&diff_list.display, true)));
             self.apply_undo_diff_list(&diff_list.diffs)?;
             self.model.apply_display_delta(&diff_list.display, true);
             self.send_queue.push(QueueDiffs {
@@ -376,6 +378,8 @@ impl<'a> UserModel<'a> {
             self.preflight_context_diffs(&entry.diffs, false)?;
         }
         if let Some(diff_list) = self.history.redo() {
+            self.model
+                .begin_spill_replay(Some((&diff_list.display, false)));
             self.apply_diff_list(&diff_list.diffs)?;
             self.model.apply_display_delta(&diff_list.display, false);
             self.send_queue.push(QueueDiffs {
@@ -464,6 +468,7 @@ impl<'a> UserModel<'a> {
     fn apply_external_diffs_in_display_edit(&mut self, diff_list_str: &[u8]) -> Result<(), String> {
         if let Ok(queue_diffs_list) = bitcode::decode::<Vec<QueueDiffs>>(diff_list_str) {
             self.preflight_context_queue(&queue_diffs_list)?;
+            self.model.begin_spill_replay(None);
             let mut conflicts = crate::display::DisplayConflicts::default();
             let result: Result<(), String> = (|| {
                 for queue_diff in queue_diffs_list {
