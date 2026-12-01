@@ -63,7 +63,7 @@ We use sphinx:
 ```bash
 python -m venv venv
 source venv/bin/activate
-pip install maturin sphinx
+pip install maturin -r docs-requirements.txt
 maturin develop
 sphinx-build -M html docs html
 python -m http.server --directory html/html/
