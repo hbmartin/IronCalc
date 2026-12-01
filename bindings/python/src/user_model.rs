@@ -193,8 +193,7 @@ impl PyUserModel {
     /// so existing dates are read in the new system.
     pub fn set_date_system(&mut self, date_system: &str) -> PyResult<()> {
         let date_system = date_system.parse().map_err(to_py_err)?;
-        self.model.set_date_system(date_system);
-        Ok(())
+        self.model.set_date_system(date_system).map_err(to_py_err)
     }
 
     pub fn get_language(&self) -> String {

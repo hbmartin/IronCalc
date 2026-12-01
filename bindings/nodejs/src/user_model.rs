@@ -223,8 +223,7 @@ impl UserModel {
   #[napi]
   pub fn set_date_system(&mut self, date_system: String) -> Result<()> {
     let date_system = date_system.parse().map_err(to_js_error)?;
-    self.model.set_date_system(date_system);
-    Ok(())
+    self.model.set_date_system(date_system).map_err(to_js_error)
   }
 
   #[napi]

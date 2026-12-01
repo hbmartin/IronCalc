@@ -547,3 +547,45 @@ fn remote_manual_links_preserve_unaffected_formula_cache_history() {
     assert_eq!(value(&model, 1, 2), "2");
     assert_eq!(model.get_cell_link(0, 1, 2).unwrap(), Some(link));
 }
+
+#[test]
+fn paused_named_function_edits_restore_displayed_results_on_undo() {
+    use crate::model::NamedFunctionEntry;
+    use crate::types::NamedFunctionParameter;
+    let scale = |body: &str| {
+        NamedFunctionEntry::new("SCALE", body).parameters(vec![NamedFunctionParameter::new("x")])
+    };
+    let mut model = UserModel::from_model(new_empty_model());
+    model.new_named_function(scale("=x*2")).unwrap();
+    model.set_user_input(0, 1, 1, "=SCALE(3)").unwrap();
+    assert_eq!(value(&model, 1, 1), "6");
+
+    // Update
+    model
+        .update_named_function("SCALE", None, scale("=x*3"))
+        .unwrap();
+    assert_eq!(value(&model, 1, 1), "9");
+    model.pause_evaluation();
+    model.undo().unwrap();
+    assert_eq!(model.get_named_function_list()[0].formula, "x*2");
+    assert_eq!(value(&model, 1, 1), "6");
+    model.redo().unwrap();
+    assert_eq!(value(&model, 1, 1), "9");
+    model.resume_evaluation();
+
+    // Delete
+    model.delete_named_function("SCALE", None).unwrap();
+    assert_eq!(value(&model, 1, 1), "#NAME?");
+    model.pause_evaluation();
+    model.undo().unwrap();
+    assert_eq!(value(&model, 1, 1), "9");
+    model.resume_evaluation();
+
+    // Create
+    model.delete_named_function("SCALE", None).unwrap();
+    model.new_named_function(scale("=x*4")).unwrap();
+    assert_eq!(value(&model, 1, 1), "12");
+    model.pause_evaluation();
+    model.undo().unwrap();
+    assert_eq!(value(&model, 1, 1), "#NAME?");
+}

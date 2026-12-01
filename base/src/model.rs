@@ -4027,12 +4027,20 @@ impl<'a> Model<'a> {
     /// different day in the 1904 system than in the other two. This matches
     /// what Excel does when the setting is switched in an existing workbook.
     ///
+    /// Like the other calculation context changes it is rejected when enabled
+    /// iterative calculation settings are invalid.
+    ///
     /// See also:
     /// * [Model::get_date_system]
     /// * [crate::types::DateSystem]
-    pub fn set_date_system(&mut self, date_system: DateSystem) {
+    pub fn set_date_system(&mut self, date_system: DateSystem) -> Result<(), String> {
+        if self.workbook.settings.date_system == date_system {
+            return Ok(());
+        }
+        self.validate_context_calculation()?;
         self.workbook.settings.date_system = date_system;
         self.evaluate();
+        Ok(())
     }
 
     /// Gets the formatting settings based on the locale

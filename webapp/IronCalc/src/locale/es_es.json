@@ -390,11 +390,11 @@
       "title": "Sistema de fechas"
     },
     "errors": {
-      "invalid_iteration": "Corrige la configuración del cálculo iterativo antes de cambiar la configuración regional o la zona horaria.",
+      "invalid_iteration": "Corrige la configuración del cálculo iterativo antes de cambiar la configuración regional, la zona horaria o el sistema de fechas.",
       "invalid_language": "Idioma de fórmulas no admitido: {{value}}",
       "invalid_locale": "Configuración regional no admitida: {{value}}",
       "invalid_timezone": "Zona horaria no admitida: {{value}}",
-      "paused": "Reanuda el cálculo antes de cambiar la configuración regional o la zona horaria.",
+      "paused": "Reanuda el cálculo antes de cambiar la configuración regional, la zona horaria o el sistema de fechas.",
       "save_failed": "No se pudieron guardar todos los ajustes. Se conservan tus selecciones; los cambios ya aplicados siguen guardados."
     },
     "focus_on_open": {

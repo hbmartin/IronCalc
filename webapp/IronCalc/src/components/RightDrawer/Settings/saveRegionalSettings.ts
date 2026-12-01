@@ -71,15 +71,34 @@ export function saveRegionalSettings(
       }
     }
   } catch (cause) {
-    const detail = cause instanceof Error ? cause.message : String(cause);
-    const code = rejectionCodes.get(detail) ?? "save_failed";
-    error = { code, detail };
+    error = classifyError(cause);
   }
   const after = [model.getLocale(), model.getTimezone(), model.getLanguage()];
   return {
     error,
     changed: before.some((value, index) => value !== after[index]),
   };
+}
+
+function classifyError(cause: unknown): RegionalSettingsError {
+  const detail = cause instanceof Error ? cause.message : String(cause);
+  return { code: rejectionCodes.get(detail) ?? "save_failed", detail };
+}
+
+/**
+ * Applies the settings that follow the regional ones (the date system is a
+ * calculation context change too) with the same error contract: a rejection
+ * is reported, not thrown.
+ */
+export function applyFollowingSettings(
+  apply: () => void,
+): RegionalSettingsError | null {
+  try {
+    apply();
+    return null;
+  } catch (cause) {
+    return classifyError(cause);
+  }
 }
 
 /** Redraw every applied change, including a partially successful save. */

@@ -2512,6 +2512,13 @@ impl<'a> UserModel<'a> {
     /// Creates a new named function. See [`NamedFunctionEntry`] for the
     /// meaning of the fields.
     pub fn new_named_function(&mut self, entry: NamedFunctionEntry) -> Result<(), String> {
+        self.with_user_display_edit(true, |this| this.new_named_function_in_display_edit(entry))
+    }
+
+    fn new_named_function_in_display_edit(
+        &mut self,
+        entry: NamedFunctionEntry,
+    ) -> Result<(), String> {
         let name = entry.name.clone();
         let scope = entry.scope;
         self.model.new_named_function(entry)?;
@@ -2524,6 +2531,16 @@ impl<'a> UserModel<'a> {
 
     /// Deletes an existing named function
     pub fn delete_named_function(&mut self, name: &str, scope: Option<u32>) -> Result<(), String> {
+        self.with_user_display_edit(true, |this| {
+            this.delete_named_function_in_display_edit(name, scope)
+        })
+    }
+
+    fn delete_named_function_in_display_edit(
+        &mut self,
+        name: &str,
+        scope: Option<u32>,
+    ) -> Result<(), String> {
         let function = self.model.get_named_function(name, scope)?;
         let function = Box::new(self.model.named_function_entry(function, false));
         self.push_diff_list(vec![Diff::DeleteNamedFunction { function }]);
@@ -2535,6 +2552,17 @@ impl<'a> UserModel<'a> {
     /// Replaces the named function `name` with scope `scope` by `new`: every
     /// field of the function takes the value in `new`.
     pub fn update_named_function(
+        &mut self,
+        name: &str,
+        scope: Option<u32>,
+        new: NamedFunctionEntry,
+    ) -> Result<(), String> {
+        self.with_user_display_edit(true, |this| {
+            this.update_named_function_in_display_edit(name, scope, new)
+        })
+    }
+
+    fn update_named_function_in_display_edit(
         &mut self,
         name: &str,
         scope: Option<u32>,
@@ -2749,20 +2777,35 @@ impl<'a> UserModel<'a> {
     }
 
     /// Sets the date system of the workbook. The stored values do not change,
-    /// so existing dates are read in the new system.
+    /// so existing dates are read in the new system. Like locale and timezone,
+    /// a change is rejected while paused or when enabled iteration settings
+    /// are invalid; history is then unchanged.
     ///
     /// See also:
     /// * [Model::set_date_system]
-    pub fn set_date_system(&mut self, date_system: DateSystem) {
+    pub fn set_date_system(&mut self, date_system: DateSystem) -> Result<(), String> {
+        if self.model.get_date_system() == date_system {
+            return Ok(());
+        }
+        self.with_user_display_edit(true, |this| {
+            this.set_date_system_in_display_edit(date_system)
+        })
+    }
+
+    fn set_date_system_in_display_edit(&mut self, date_system: DateSystem) -> Result<(), String> {
         let old_value = self.model.get_date_system();
         if old_value == date_system {
-            return;
+            return Ok(());
         }
+        if self.pause_evaluation {
+            return Err("Cannot change calculation context while evaluation is paused".into());
+        }
+        self.model.set_date_system(date_system)?;
         self.push_diff_list(vec![Diff::SetDateSystem {
             old_value,
             new_value: date_system,
         }]);
-        self.model.set_date_system(date_system);
+        Ok(())
     }
 
     /// Sets the iterative calculation settings of the workbook. See [Model::set_iterative_calculation]
