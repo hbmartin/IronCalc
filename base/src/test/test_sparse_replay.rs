@@ -188,6 +188,7 @@ fn rejected_mutation_free_replay_and_raw_batches_do_no_cleanup() {
         let index = m.model.dependency_index.as_ref().unwrap() as *const _;
         let links = m.model.links.clone();
         let visits = m.model.evaluation.display.link_cleanup_visits;
+        let lookups = m.model.evaluation.display.sheet_lookup_builds.get();
         let reads = clock_reads();
         for mode in 0..3 {
             let result: Result<(), String> = match mode {
@@ -212,6 +213,7 @@ fn rejected_mutation_free_replay_and_raw_batches_do_no_cleanup() {
             );
             assert_eq!(m.model.links, links);
             assert_eq!(m.model.evaluation.display.link_cleanup_visits, visits);
+            assert_eq!(m.model.evaluation.display.sheet_lookup_builds.get(), lookups);
             assert_eq!(clock_reads(), reads);
         }
     });

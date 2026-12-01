@@ -24,9 +24,6 @@ impl<'a> UserModel<'a> {
                     new_value: _,
                     old_value,
                 } => {
-                    let _writes = self
-                        .model
-                        .observe_writes(crate::display::WriteIntent::Recreate);
                     needs_evaluation = true;
                     // If the current cell is a dynamic ArrayFormula anchor, its
                     // spill cells are not tracked in the diff (they are created

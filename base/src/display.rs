@@ -348,11 +348,7 @@ impl MutationObserver {
                 WriteIntent::Edit | WriteIntent::Recreate | WriteIntent::SpillShape
             )
         {
-            let anchor = match cell {
-                Some(Cell::ArrayFormula { .. }) => Some((row, column)),
-                Some(Cell::SpillCell { a, .. }) => Some(*a),
-                _ => None,
-            };
+            let anchor = cell.and_then(|cell| cell.array_anchor_at(row, column));
             if let Some((r, c)) = anchor {
                 if let Some(Cell::ArrayFormula { r: extent, .. }) = data.cell(r, c).as_deref() {
                     let force = intent != WriteIntent::Edit;
@@ -604,6 +600,10 @@ impl Model<'_> {
         #[cfg(test)]
         {
             self.evaluation.display.journal_positions = records.cells.len();
+            self.evaluation.display.ownership_groups = records.ownership_groups.len();
+        }
+        if records.cells.is_empty() && records.links.is_empty() && records.replay_links.is_empty() {
+            return DisplayDelta::default();
         }
         let sheets = self.display_sheets();
         let owners: Vec<_> = records
@@ -635,12 +635,12 @@ impl Model<'_> {
             .filter_map(|(p, mut entry)| {
                 let before = entry.before.as_ref().and_then(CachedCell::of);
                 let after = sheets.cell(self, p).as_deref().and_then(CachedCell::of);
-                for (cached, undo) in [(&before, false), (&after, true)] {
-                    if let Some(CachedCell::Spill(Cell::SpillCell { a, .. })) = cached {
-                        entry.owners_mut().add((p.0, a.0, a.1), undo);
-                    }
-                }
                 if before != after || entry.replay {
+                    for (cached, undo) in [(&before, false), (&after, true)] {
+                        if let Some(CachedCell::Spill(Cell::SpillCell { a, .. })) = cached {
+                            entry.owners_mut().add((p.0, a.0, a.1), undo);
+                        }
+                    }
                     if let Some(owners) = entry.owners {
                         if !owners.is_empty() {
                             replay_owners.insert(p, *owners);
@@ -757,12 +757,6 @@ impl Model<'_> {
                 sheets.cell(self, p).map(std::borrow::Cow::into_owned)
             });
         }
-        records.links.entry(position).or_insert_with(|| {
-            sheets
-                .index(position.0)
-                .and_then(|s| self.links.get(&(s as u32, position.1, position.2)))
-                .cloned()
-        });
     }
 
     fn mark_replay_positions(
@@ -863,7 +857,7 @@ impl Model<'_> {
         }
         let requested = std::mem::take(&mut self.evaluation.display.calculation_requested);
         let formatting = std::mem::take(&mut self.evaluation.display.formatting_requested);
-        let sheets = self.display_sheets();
+        let sheets = std::cell::OnceCell::new();
         let touched = (!recover || (!requested && !formatting))
             && self
                 .evaluation
@@ -874,7 +868,8 @@ impl Model<'_> {
                     let records = journal.lock().unwrap_or_else(|e| e.into_inner());
                     records.content_written
                         || records.cells.iter().any(|(p, entry)| {
-                            let current = sheets.cell(self, *p);
+                            let current =
+                                sheets.get_or_init(|| self.display_sheets()).cell(self, *p);
                             !same_cell_content(entry.before.as_ref(), current.as_deref())
                         })
                 });
@@ -893,7 +888,12 @@ impl Model<'_> {
             records
                 .cells
                 .keys()
-                .filter_map(|p| sheets.index(p.0).map(|i| (i as u32, p.1, p.2)))
+                .filter_map(|p| {
+                    sheets
+                        .get_or_init(|| self.display_sheets())
+                        .index(p.0)
+                        .map(|i| (i as u32, p.1, p.2))
+                })
                 .collect()
         } else {
             debug_assert!(false, "an outer display edit requires mutation observation");
@@ -1514,10 +1514,8 @@ impl DisplayConflicts {
                 area.column,
                 area.column.saturating_add(area.width - 1),
             ) {
-                let (ar, ac) = match &*cell {
-                    Cell::SpillCell { a, .. } => *a,
-                    Cell::ArrayFormula { .. } => (row, column),
-                    _ => continue,
+                let Some((ar, ac)) = cell.array_anchor_at(row, column) else {
+                    continue;
                 };
                 if owners.insert((ar, ac)) {
                     if let Some(Cell::ArrayFormula { r: (w, h), .. }) = ws.cell(ar, ac).as_deref() {
