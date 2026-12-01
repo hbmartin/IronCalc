@@ -74,6 +74,14 @@ impl Cell {
         }
     }
 
+    pub(crate) fn array_anchor_at(&self, row: i32, column: i32) -> Option<(i32, i32)> {
+        match self {
+            Cell::ArrayFormula { .. } => Some((row, column)),
+            Cell::SpillCell { a, .. } => Some(*a),
+            _ => None,
+        }
+    }
+
     pub fn has_formula(&self) -> bool {
         self.get_formula().is_some()
     }
