@@ -2529,15 +2529,9 @@ impl<'a> Model<'a> {
                 }
             }
             CellStructure::DynamicFormula { range } => {
-                // clear the spill of the dynamic formula
-                let (width, height) = range;
                 let ws = self.workbook.worksheet_mut(sheet)?;
-                for r in row..row + height {
-                    for c in column..column + width {
-                        // We ignore errors here
-                        let _ = ws.cell_clear_contents(r, c);
-                    }
-                }
+                ws.clear_spill_children((row, column), range);
+                ws.cell_clear_contents(row, column)?;
             }
             CellStructure::SpillArray { .. } => {
                 return Err("Cannot write in a cell that is part of an array formula".to_string());
@@ -2547,7 +2541,6 @@ impl<'a> Model<'a> {
                 // We can write in it but we need to clear the spill and reset the anchor
                 // while retaining its cached value until the next calculation.
                 let (anchor_row, anchor_column) = anchor;
-                let (width, height) = range;
                 let ws = self.workbook.worksheet_mut(sheet)?;
                 // Extract formula index and style from the anchor before mutating
                 let (formula_index, anchor_style, retained_value) = {
@@ -2577,15 +2570,7 @@ impl<'a> Model<'a> {
                 {
                     *v = retained_value;
                 }
-                for r in anchor_row..anchor_row + height {
-                    for c in anchor_column..anchor_column + width {
-                        if r == anchor_row && c == anchor_column {
-                            continue;
-                        }
-                        // We ignore errors here
-                        let _ = ws.cell_clear_contents(r, c);
-                    }
-                }
+                ws.clear_spill_children(anchor, range);
             }
         };
         Ok(())
@@ -3555,15 +3540,7 @@ impl<'a> Model<'a> {
                     v: FormulaValue::Unevaluated,
                 };
             }
-            // Delete all spill cells
-            for r in row..row + height {
-                for c in column..column + width {
-                    if r == row && c == column {
-                        continue;
-                    }
-                    let _ = ws.cell_clear_contents(r, c);
-                }
-            }
+            ws.clear_spill_children((row, column), (width, height));
         }
         Ok(())
     }
