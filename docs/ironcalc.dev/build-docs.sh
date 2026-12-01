@@ -58,7 +58,7 @@ if [ ! -d venv ]; then
   python3 -m venv venv
 fi
 source venv/bin/activate
-pip install --quiet patchelf maturin sphinx furo
+pip install --quiet patchelf maturin -r docs-requirements.txt
 maturin develop
 cp "$ROOT_DIR/assets/logo/svg/orange+black.svg" docs/_static/logo-light.svg
 cp "$ROOT_DIR/assets/logo/svg/orange+white.svg" docs/_static/logo-dark.svg
