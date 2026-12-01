@@ -49,7 +49,10 @@ import "./workbook.css";
 import FormatPicker from "../FormatMenu/FormatPicker";
 import { LinkDialog } from "../LinkDialog/LinkDialog";
 import { Alert } from "../Modal";
-import { saveAndRedrawRegionalSettings } from "../RightDrawer/Settings/saveRegionalSettings";
+import {
+  applyFollowingSettings,
+  saveAndRedrawRegionalSettings,
+} from "../RightDrawer/Settings/saveRegionalSettings";
 
 function colorToParam(color: Color): string {
   if (color === undefined) {
@@ -1360,7 +1363,11 @@ const Workbook = (
             language,
             redraw,
           );
-          if (result.error === null) {
+          if (result.error !== null) {
+            return result;
+          }
+          const dateSystemBefore = model.getDateSystem();
+          const error = applyFollowingSettings(() => {
             model.setDateSystem(dateSystem);
             if (focusOnOpen) {
               model.setFocusOnOpen(
@@ -1371,9 +1378,13 @@ const Workbook = (
             } else {
               model.clearFocusOnOpen();
             }
-            redraw();
-          }
-          return result;
+          });
+          redraw();
+          return {
+            error,
+            changed:
+              result.changed || model.getDateSystem() !== dateSystemBefore,
+          };
         }}
       />
       <Alert

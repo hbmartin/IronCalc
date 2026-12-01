@@ -16,12 +16,12 @@ fn changing_the_system_keeps_the_values_and_reevaluates() {
     assert_eq!(model.get_formatted_cell_value(0, 1, 1).unwrap(), "1899");
     assert_eq!(model.get_formatted_cell_value(0, 2, 1).unwrap(), "1/1/1904");
 
-    model.set_date_system(DateSystem::Excel1904);
+    model.set_date_system(DateSystem::Excel1904).unwrap();
     assert_eq!(model.get_date_system(), DateSystem::Excel1904);
     assert_eq!(model.get_formatted_cell_value(0, 1, 1).unwrap(), "1904");
     assert_eq!(model.get_formatted_cell_value(0, 2, 1).unwrap(), "1/1/1904");
 
-    model.set_date_system(DateSystem::Excel1900);
+    model.set_date_system(DateSystem::Excel1900).unwrap();
     assert_eq!(model.get_formatted_cell_value(0, 1, 1).unwrap(), "1900");
 }
 
@@ -29,9 +29,9 @@ fn changing_the_system_keeps_the_values_and_reevaluates() {
 fn undo_and_redo() {
     let mut model = UserModel::from_model(new_empty_model());
     model.set_user_input(0, 1, 1, "=YEAR(0)").unwrap();
-    model.set_date_system(DateSystem::Excel1904);
+    model.set_date_system(DateSystem::Excel1904).unwrap();
     // Setting the same system again is not an action
-    model.set_date_system(DateSystem::Excel1904);
+    model.set_date_system(DateSystem::Excel1904).unwrap();
 
     model.undo().unwrap();
     assert_eq!(model.get_date_system(), DateSystem::IronCalc);

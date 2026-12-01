@@ -394,11 +394,11 @@
       "title": "Date system"
     },
     "errors": {
-      "invalid_iteration": "Correct the iterative calculation settings before changing locale or timezone.",
+      "invalid_iteration": "Correct the iterative calculation settings before changing locale, timezone or date system.",
       "invalid_language": "Unsupported formula language: {{value}}",
       "invalid_locale": "Unsupported locale: {{value}}",
       "invalid_timezone": "Unsupported timezone: {{value}}",
-      "paused": "Resume calculation before changing locale or timezone.",
+      "paused": "Resume calculation before changing locale, timezone or date system.",
       "save_failed": "Could not save all settings. Your selections are retained; already applied changes remain saved."
     },
     "focus_on_open": {

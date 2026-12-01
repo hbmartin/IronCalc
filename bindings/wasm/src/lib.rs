@@ -1419,8 +1419,7 @@ impl Model {
         #[wasm_bindgen(unchecked_param_type = "DateSystem")] date_system: &str,
     ) -> Result<(), JsError> {
         let date_system = date_system.parse().map_err(to_js_error)?;
-        self.model.set_date_system(date_system);
-        Ok(())
+        self.model.set_date_system(date_system).map_err(to_js_error)
     }
 
     /// Gets the timezone of the model

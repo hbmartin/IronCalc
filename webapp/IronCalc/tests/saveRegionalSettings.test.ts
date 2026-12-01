@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { initSync, Model } from "@ironcalc/wasm";
 import { beforeAll, expect, test, vi } from "vitest";
 import {
+  applyFollowingSettings,
   saveAndRedrawRegionalSettings,
   saveRegionalSettings,
 } from "../src/components/RightDrawer/Settings/saveRegionalSettings";
@@ -329,6 +330,29 @@ test("permissively loaded invalid iteration settings use the real rejection cont
   expect(model.toBytes()).toEqual(before);
   expect(model.getLocale()).toBe("en");
   expect(model.getTimezone()).toBe("UTC");
+});
+
+test("a rejected date system change is reported like the regional ones", async () => {
+  const bytes = await readFile(
+    new URL(
+      "../../../base/tests/fixtures/invalid-iterations.ic",
+      import.meta.url,
+    ),
+  );
+  const model = Model.fromBytes(bytes, "en");
+  const before = model.toBytes();
+  expect(
+    applyFollowingSettings(() => model.setDateSystem("Excel1904")),
+  ).toEqual({
+    code: "invalid_iteration",
+    detail:
+      "Cannot change calculation context with invalid iterative calculation settings",
+  });
+  expect(model.toBytes()).toEqual(before);
+  expect(model.getDateSystem()).toBe("IronCalc");
+  expect(applyFollowingSettings(() => model.setDateSystem("IronCalc"))).toBe(
+    null,
+  );
 });
 
 test("stale language generation is detected without rewriting its output", () => {

@@ -1059,6 +1059,51 @@ fn context_setters_reject_atomically_and_noops_do_not_calculate() {
 }
 
 #[test]
+fn date_system_is_a_calculation_context_change() {
+    use crate::types::DateSystem;
+    with_advancing_time(1679356799000, 1000, || {
+        let mut raw = clock_model();
+        raw.evaluate();
+        raw.workbook.settings.iterative_calculation.enabled = true;
+        raw.workbook
+            .settings
+            .iterative_calculation
+            .maximum_iterations = 0;
+        raw.evaluate();
+        let bytes = raw.to_bytes();
+        let reads = clock_reads();
+        // Rejected atomically with invalid iteration settings; a no-op is fine
+        assert!(raw.set_date_system(DateSystem::Excel1904).is_err());
+        raw.set_date_system(DateSystem::IronCalc).unwrap();
+        assert_eq!(raw.to_bytes(), bytes);
+        assert_eq!(clock_reads(), reads);
+        let mut model = UserModel::from_model(raw);
+        let queue = model.flush_send_queue();
+        assert!(model.set_date_system(DateSystem::Excel1904).is_err());
+        assert!(!model.can_undo());
+        assert_eq!(model.flush_send_queue(), queue);
+        // Rejected while paused, without calculating
+        model.model.workbook.settings.iterative_calculation.enabled = false;
+        model.pause_evaluation();
+        assert!(model.set_date_system(DateSystem::Excel1904).is_err());
+        assert_eq!(model.get_date_system(), DateSystem::IronCalc);
+        assert_eq!(clock_reads(), reads);
+        model.resume_evaluation();
+        model.set_date_system(DateSystem::Excel1904).unwrap();
+        assert_eq!(clock_reads(), reads + 1);
+        // Undo is preflighted like the other context changes
+        model.pause_evaluation();
+        let bytes = model.to_bytes();
+        assert!(model.undo().is_err());
+        assert_eq!(model.to_bytes(), bytes);
+        assert!(model.can_undo());
+        model.resume_evaluation();
+        model.undo().unwrap();
+        assert_eq!(model.get_date_system(), DateSystem::IronCalc);
+    });
+}
+
+#[test]
 fn cut_and_sheet_operations_retain_the_display_and_history() {
     let mut raw = converged_cycle_display();
     raw.new_sheet();

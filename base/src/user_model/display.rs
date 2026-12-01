@@ -38,8 +38,33 @@ impl UserModel<'_> {
         diffs: &[Diff],
         undo: bool,
     ) -> Result<(), String> {
+        // A change of locale, timezone or date system recalculates everything
+        let allow_context_change = |settings: &WorkbookSettings| -> Result<(), String> {
+            if self.pause_evaluation {
+                return Err("Cannot change calculation context while evaluation is paused".into());
+            }
+            if settings.iterative_calculation.enabled
+                && settings.iterative_calculation.validate().is_err()
+            {
+                return Err(
+                    "Cannot change calculation context with invalid iterative calculation settings"
+                        .into(),
+                );
+            }
+            Ok(())
+        };
         let visit = |diff: &Diff, settings: &mut WorkbookSettings| -> Result<(), String> {
             match diff {
+                Diff::SetDateSystem {
+                    old_value,
+                    new_value,
+                } => {
+                    let new = *if undo { old_value } else { new_value };
+                    if settings.date_system != new {
+                        allow_context_change(settings)?;
+                        settings.date_system = new;
+                    }
+                }
                 Diff::SetIterativeCalculation {
                     old_value,
                     new_value,
@@ -64,16 +89,7 @@ impl UserModel<'_> {
                     if current == new {
                         return Ok(());
                     }
-                    if self.pause_evaluation {
-                        return Err(
-                            "Cannot change calculation context while evaluation is paused".into(),
-                        );
-                    }
-                    if settings.iterative_calculation.enabled
-                        && settings.iterative_calculation.validate().is_err()
-                    {
-                        return Err("Cannot change calculation context with invalid iterative calculation settings".into());
-                    }
+                    allow_context_change(settings)?;
                     if matches!(diff, Diff::SetTimezone { .. }) {
                         crate::tz::Tz::parse(new)?;
                         settings.tz = new.clone();

@@ -394,11 +394,11 @@
       "title": "Système de dates"
     },
     "errors": {
-      "invalid_iteration": "Corrigez les paramètres du calcul itératif avant de modifier les paramètres régionaux ou le fuseau horaire.",
+      "invalid_iteration": "Corrigez les paramètres du calcul itératif avant de modifier les paramètres régionaux, le fuseau horaire ou le système de dates.",
       "invalid_language": "Langue des formules non prise en charge : {{value}}",
       "invalid_locale": "Paramètres régionaux non pris en charge : {{value}}",
       "invalid_timezone": "Fuseau horaire non pris en charge : {{value}}",
-      "paused": "Reprenez le calcul avant de modifier les paramètres régionaux ou le fuseau horaire.",
+      "paused": "Reprenez le calcul avant de modifier les paramètres régionaux, le fuseau horaire ou le système de dates.",
       "save_failed": "Certains paramètres n’ont pas pu être enregistrés. Vos choix sont conservés ; les modifications déjà appliquées restent enregistrées."
     },
     "focus_on_open": {

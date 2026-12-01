@@ -579,7 +579,7 @@ impl<'a> UserModel<'a> {
                     old_value,
                     new_value: _,
                 } => {
-                    self.model.set_date_system(*old_value);
+                    self.model.set_date_system(*old_value)?;
                 }
                 Diff::SetIterativeCalculation {
                     old_value,
@@ -1088,7 +1088,7 @@ impl<'a> UserModel<'a> {
                     old_value: _,
                     new_value,
                 } => {
-                    self.model.set_date_system(*new_value);
+                    self.model.set_date_system(*new_value)?;
                 }
                 Diff::SetIterativeCalculation {
                     old_value: _,
