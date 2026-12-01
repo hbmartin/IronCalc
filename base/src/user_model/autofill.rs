@@ -198,8 +198,8 @@ impl<'a> UserModel<'a> {
         diff_list: &mut Vec<Diff>,
     ) -> Result<(), String> {
         if plan.merged_cells_after_removal != plan.old_merged_cells {
-            self.model.workbook.worksheet_mut(sheet)?.merged_cells =
-                plan.merged_cells_after_removal.clone();
+            self.model
+                .replace_merged_cells(sheet, plan.merged_cells_after_removal.clone())?;
             diff_list.push(Diff::SetMergedCells {
                 sheet,
                 old_value: plan.old_merged_cells.clone(),
@@ -219,14 +219,14 @@ impl<'a> UserModel<'a> {
         diff_list: &mut Vec<Diff>,
     ) -> Result<(), String> {
         if !plan.new_merges.is_empty() {
-            let worksheet = self.model.workbook.worksheet_mut(sheet)?;
-            worksheet
-                .merged_cells
-                .extend(plan.new_merges.iter().copied());
+            let mut merged_cells = plan.merged_cells_after_removal.clone();
+            merged_cells.extend(plan.new_merges.iter().copied());
+            self.model
+                .replace_merged_cells(sheet, merged_cells.clone())?;
             diff_list.push(Diff::SetMergedCells {
                 sheet,
                 old_value: plan.merged_cells_after_removal.clone(),
-                new_value: worksheet.merged_cells.clone(),
+                new_value: merged_cells,
             });
         }
         Ok(())
@@ -431,8 +431,6 @@ impl<'a> UserModel<'a> {
             (fill_row_start, column1, fill_row_end, last_column),
             true,
         )?;
-        self.apply_fill_merge_removal(sheet, &plan, &mut diff_list)?;
-
         let saved_cse = self.collect_and_clear_cse_in_fill_target(
             sheet,
             fill_row_start,
@@ -440,6 +438,7 @@ impl<'a> UserModel<'a> {
             column1,
             last_column,
         )?;
+        self.apply_fill_merge_removal(sheet, &plan, &mut diff_list)?;
 
         for column in column1..=last_column {
             let mut index = 0;
@@ -620,8 +619,6 @@ impl<'a> UserModel<'a> {
             (row1, fill_col_start, last_row, fill_col_end),
             false,
         )?;
-        self.apply_fill_merge_removal(sheet, &plan, &mut diff_list)?;
-
         let saved_cse = self.collect_and_clear_cse_in_fill_target(
             sheet,
             row1,
@@ -629,6 +626,7 @@ impl<'a> UserModel<'a> {
             fill_col_start,
             fill_col_end,
         )?;
+        self.apply_fill_merge_removal(sheet, &plan, &mut diff_list)?;
 
         for row in row1..=last_row {
             let mut index = 0;

@@ -240,12 +240,7 @@ impl<'a> UserModel<'a> {
                     area.column + area.width - 1,
                 ) {
                     positions.insert((area.sheet, row, column));
-                    let anchor = match &*cell {
-                        Cell::SpillCell { a, .. } => Some(*a),
-                        Cell::ArrayFormula { .. } => Some((row, column)),
-                        _ => None,
-                    };
-                    if let Some((r, c)) = anchor {
+                    if let Some((r, c)) = cell.array_anchor_at(row, column) {
                         if owners.insert((area.sheet, r, c)) {
                             if let Some(Cell::ArrayFormula { r: (w, h), .. }) =
                                 ws.cell(r, c).as_deref()

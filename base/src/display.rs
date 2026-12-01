@@ -251,6 +251,8 @@ pub(crate) struct MutationJournal {
     intent: WriteIntent,
     history: bool,
     content_written: bool,
+    replaying: bool,
+    protected_scalar_anchors: HashSet<Position>,
     ownership_groups: HashMap<(Position, i32, i32), bool>,
 }
 
@@ -348,11 +350,7 @@ impl MutationObserver {
                 WriteIntent::Edit | WriteIntent::Recreate | WriteIntent::SpillShape
             )
         {
-            let anchor = match cell {
-                Some(Cell::ArrayFormula { .. }) => Some((row, column)),
-                Some(Cell::SpillCell { a, .. }) => Some(*a),
-                _ => None,
-            };
+            let anchor = cell.and_then(|cell| cell.array_anchor_at(row, column));
             if let Some((r, c)) = anchor {
                 if let Some(Cell::ArrayFormula { r: extent, .. }) = data.cell(r, c).as_deref() {
                     let force = intent != WriteIntent::Edit;
@@ -384,6 +382,14 @@ impl MutationObserver {
         let Some(journal) = &self.journal else { return };
         let mut records = journal.lock().unwrap_or_else(|e| e.into_inner());
         let intent = records.intent;
+        if matches!(
+            intent,
+            WriteIntent::Edit | WriteIntent::Recreate | WriteIntent::SpillShape
+        ) {
+            records
+                .protected_scalar_anchors
+                .remove(&(self.sheet_id, row, column));
+        }
         if !matches!(intent, WriteIntent::Calculation | WriteIntent::Style)
             && !same_cell_content(old, Some(new))
         {
@@ -604,6 +610,10 @@ impl Model<'_> {
         #[cfg(test)]
         {
             self.evaluation.display.journal_positions = records.cells.len();
+            self.evaluation.display.ownership_groups = records.ownership_groups.len();
+        }
+        if records.cells.is_empty() && records.links.is_empty() && records.replay_links.is_empty() {
+            return DisplayDelta::default();
         }
         let sheets = self.display_sheets();
         let owners: Vec<_> = records
@@ -635,16 +645,14 @@ impl Model<'_> {
             .filter_map(|(p, mut entry)| {
                 let before = entry.before.as_ref().and_then(CachedCell::of);
                 let after = sheets.cell(self, p).as_deref().and_then(CachedCell::of);
-                for (cached, undo) in [(&before, false), (&after, true)] {
-                    if let Some(CachedCell::Spill(Cell::SpillCell { a, .. })) = cached {
-                        entry.owners_mut().add((p.0, a.0, a.1), undo);
-                    }
-                }
                 if before != after || entry.replay {
-                    if let Some(owners) = entry.owners {
-                        if !owners.is_empty() {
-                            replay_owners.insert(p, *owners);
+                    for (cached, undo) in [(&before, false), (&after, true)] {
+                        if let Some(CachedCell::Spill(Cell::SpillCell { a, .. })) = cached {
+                            entry.owners_mut().add((p.0, a.0, a.1), undo);
                         }
+                    }
+                    if let Some(owners) = entry.owners.filter(|owners| !owners.is_empty()) {
+                        replay_owners.insert(p, *owners);
                     }
                     Some((p, before, after))
                 } else {
@@ -757,12 +765,6 @@ impl Model<'_> {
                 sheets.cell(self, p).map(std::borrow::Cow::into_owned)
             });
         }
-        records.links.entry(position).or_insert_with(|| {
-            sheets
-                .index(position.0)
-                .and_then(|s| self.links.get(&(s as u32, position.1, position.2)))
-                .cloned()
-        });
     }
 
     fn mark_replay_positions(
@@ -863,7 +865,8 @@ impl Model<'_> {
         }
         let requested = std::mem::take(&mut self.evaluation.display.calculation_requested);
         let formatting = std::mem::take(&mut self.evaluation.display.formatting_requested);
-        let sheets = self.display_sheets();
+        let sheets = std::cell::OnceCell::new();
+        self.reconcile_replay_spills(&sheets);
         let touched = (!recover || (!requested && !formatting))
             && self
                 .evaluation
@@ -874,7 +877,8 @@ impl Model<'_> {
                     let records = journal.lock().unwrap_or_else(|e| e.into_inner());
                     records.content_written
                         || records.cells.iter().any(|(p, entry)| {
-                            let current = sheets.cell(self, *p);
+                            let current =
+                                sheets.get_or_init(|| self.display_sheets()).cell(self, *p);
                             !same_cell_content(entry.before.as_ref(), current.as_deref())
                         })
                 });
@@ -893,7 +897,12 @@ impl Model<'_> {
             records
                 .cells
                 .keys()
-                .filter_map(|p| sheets.index(p.0).map(|i| (i as u32, p.1, p.2)))
+                .filter_map(|p| {
+                    sheets
+                        .get_or_init(|| self.display_sheets())
+                        .index(p.0)
+                        .map(|i| (i as u32, p.1, p.2))
+                })
                 .collect()
         } else {
             debug_assert!(false, "an outer display edit requires mutation observation");
@@ -925,9 +934,95 @@ impl Model<'_> {
         }
     }
 
+    /// Ordinary diffs can restore an anchor without a display supplement, for
+    /// example after a peer conflict retired its group from local history.
+    fn reconcile_replay_spills(&mut self, sheets: &std::cell::OnceCell<DisplaySheets>) {
+        let Some(journal) = &self.evaluation.display.journal else {
+            return;
+        };
+        let mut anchors = HashSet::new();
+        let mut old_extents = Vec::new();
+        let mut children = Vec::new();
+        {
+            let records = journal.lock().unwrap_or_else(|e| e.into_inner());
+            if !records.replaying || records.cells.is_empty() {
+                return;
+            }
+            let sheets = sheets.get_or_init(|| self.display_sheets());
+            for (&p, entry) in &records.cells {
+                let current = sheets.cell(self, p);
+                if let Some(Cell::ArrayFormula {
+                    r,
+                    kind: ArrayKind::Dynamic,
+                    ..
+                }) = entry.before.as_ref()
+                {
+                    old_extents.push((p, *r));
+                }
+                for cell in entry.before.iter().chain(current.as_deref()) {
+                    if let Some((r, c)) = cell.array_anchor_at(p.1, p.2) {
+                        anchors.insert((p.0, r, c));
+                    }
+                }
+                if let Some(Cell::SpillCell { a, .. }) = current.as_deref() {
+                    children.push((p, *a));
+                }
+            }
+        }
+        let sheets = sheets.get_or_init(|| self.display_sheets());
+        let _writes = self.observe_writes(WriteIntent::PreserveOwner);
+        for p @ (id, row, column) in anchors {
+            let Some(sheet) = sheets.index(id) else {
+                continue;
+            };
+            let ws = &mut self.workbook.worksheets[sheet];
+            let extent = match ws.cell(row, column).as_deref() {
+                Some(Cell::ArrayFormula {
+                    kind: ArrayKind::Dynamic,
+                    r,
+                    ..
+                }) => *r,
+                _ => continue,
+            };
+            if !complete_spill(p, extent, |r, c| {
+                ws.merged_cell_containing(r, c).is_none()
+                    && matches!(ws.cell(r, c).as_deref(), Some(Cell::SpillCell { a, .. }) if *a == (row, column))
+            }) {
+                ws.clear_spill_children((row, column), extent);
+                if let Some(Cell::ArrayFormula { r, .. }) = ws.cell_mut(row, column) {
+                    *r = (1, 1);
+                }
+            }
+        }
+        for ((id, row, column), old) in old_extents {
+            let Some(sheet) = sheets.index(id) else {
+                continue;
+            };
+            let ws = &mut self.workbook.worksheets[sheet];
+            let keep = match ws.cell(row, column).as_deref() {
+                Some(Cell::ArrayFormula { r, .. }) => *r,
+                _ => (1, 1),
+            };
+            ws.clear_spill_children_outside((row, column), old, keep);
+        }
+        for ((id, row, column), anchor) in children {
+            let Some(sheet) = sheets.index(id) else {
+                continue;
+            };
+            let ws = &mut self.workbook.worksheets[sheet];
+            if matches!(ws.cell(row, column).as_deref(), Some(Cell::SpillCell { a, .. }) if *a == anchor)
+                && !matches!(ws.cell(anchor.0, anchor.1).as_deref(), Some(Cell::ArrayFormula { r, .. }) if spill_contains(anchor, *r, (row, column)))
+            {
+                let _ = ws.cell_clear_contents(row, column);
+            }
+        }
+    }
+
     pub(crate) fn abort_display_edit(&mut self, previous_depth: usize) {
         self.evaluation.display.edit_depth = previous_depth;
-        self.detach_display_activity();
+        if previous_depth == 0 {
+            self.detach_display_activity();
+        }
         self.invalidate_calculation();
         self.evaluation.display.calculation_requested = false;
         self.evaluation.display.formatting_requested = false;
@@ -1047,26 +1142,65 @@ impl Model<'_> {
         }
     }
 
-    pub(crate) fn apply_display_delta(&mut self, delta: &DisplayDelta, undo: bool) {
-        let sheets = self.display_sheets();
-        // A later calculation can grow another retained anchor without an explicit
-        // edit at its cells. Preserve that group's current shape and values as a
-        // unit, rather than restoring an old extent over its new children.
-        let protected: HashSet<_> = delta
-            .cells
-            .iter()
-            .filter_map(|(p, before, after)| {
-                let current = sheets.cell(self, *p);
-                let Some(Cell::ArrayFormula { r, .. }) = current.as_deref() else {
-                    return None;
+    pub(crate) fn begin_spill_replay(&self, replay: Option<(&DisplayDelta, bool)>) {
+        let Some(journal) = &self.evaluation.display.journal else {
+            return;
+        };
+        let sheets = std::cell::OnceCell::new();
+        let mut protected = HashSet::new();
+        if let Some((delta, undo)) = replay {
+            for (position, before, after) in &delta.cells {
+                let source = if undo { after } else { before };
+                let Some(CachedCell::Formula(_, Some((ArrayKind::Dynamic, extent)))) = source
+                else {
+                    continue;
                 };
-                (*r != (1, 1)
-                    && ![before, after].into_iter().flatten().any(
-                        |c| matches!(c, CachedCell::Formula(_, Some((_, extent))) if extent == r),
-                    ))
-                .then_some(*p)
-            })
-            .collect();
+                if *extent != (1, 1)
+                    && matches!(
+                        sheets.get_or_init(|| self.display_sheets()).cell(self, *position).as_deref(),
+                        Some(Cell::ArrayFormula { kind: ArrayKind::Dynamic, r: (1, 1), v, .. })
+                            if *v != FormulaValue::Unevaluated
+                    )
+                {
+                    protected.insert(*position);
+                }
+            }
+        }
+        let mut records = journal.lock().unwrap_or_else(|e| e.into_inner());
+        records.replaying = true;
+        records.protected_scalar_anchors = protected;
+    }
+
+    pub(crate) fn apply_display_delta(&mut self, delta: &DisplayDelta, undo: bool) {
+        if delta.cells.is_empty() && delta.links.is_empty() {
+            return;
+        }
+        let sheets = self.display_sheets();
+        let mut protected =
+            self.evaluation
+                .display
+                .journal
+                .as_ref()
+                .map_or_else(HashSet::new, |journal| {
+                    journal
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .protected_scalar_anchors
+                        .clone()
+                });
+        // Preserve a later calculation's larger shape and its children as a unit.
+        protected.extend(delta.cells.iter().filter_map(|(p, before, after)| {
+            let current = sheets.cell(self, *p);
+            let Some(Cell::ArrayFormula { r, .. }) = current.as_deref() else {
+                return None;
+            };
+            (*r != (1, 1)
+                && ![before, after]
+                    .into_iter()
+                    .flatten()
+                    .any(|c| matches!(c, CachedCell::Formula(_, Some((_, extent))) if extent == r)))
+            .then_some(*p)
+        }));
         let mut cells: Vec<_> = delta.cells.iter().collect();
         cells.sort_unstable_by_key(|(key, before, after)| {
             let rank = match if undo { before } else { after } {
@@ -1076,6 +1210,7 @@ impl Model<'_> {
             };
             (rank, *key)
         });
+        let mut eligible = Vec::new();
         for (key, before, after) in cells {
             let Some(sheet) = sheets.index(key.0) else {
                 continue;
@@ -1083,13 +1218,12 @@ impl Model<'_> {
             if protected.contains(key) {
                 continue;
             }
-            let current_owner = sheets.cell(self, *key).as_deref().and_then(|c| {
-                if let Cell::SpillCell { a, .. } = c {
-                    Some((key.0, a.0, a.1))
-                } else {
-                    None
-                }
-            });
+            let ws = &self.workbook.worksheets[sheet];
+            let current = ws.cell(key.1, key.2);
+            let current_owner = match current.as_deref() {
+                Some(Cell::SpillCell { a, .. }) => Some((key.0, a.0, a.1)),
+                _ => None,
+            };
             let target = if undo { before } else { after };
             if current_owner.is_some_and(|p| protected.contains(&p))
                 || matches!(target, Some(CachedCell::Spill(Cell::SpillCell { a, .. })) if protected.contains(&(key.0, a.0, a.1)))
@@ -1107,7 +1241,62 @@ impl Model<'_> {
                     continue;
                 }
             }
+            let can_restore = match target {
+                Some(CachedCell::Formula(..)) => current.is_some_and(|cell| cell.has_formula()),
+                Some(CachedCell::Spill(..)) => {
+                    !ws.is_covered_cell(key.1, key.2)
+                        && matches!(
+                            current.as_deref(),
+                            None | Some(Cell::EmptyCell { .. } | Cell::SpillCell { .. })
+                        )
+                }
+                None => true,
+            };
+            if can_restore {
+                eligible.push((*key, sheet, target));
+            }
+        }
+
+        // A rectangle is eligible only when each child survives or will be
+        // restored to this owner. Check the proposed writes before publishing any.
+        let mut blocked = HashSet::new();
+        if eligible.iter().any(|(_, _, target)| matches!(target,
+            Some(CachedCell::Formula(_, Some((ArrayKind::Dynamic, extent)))) if *extent != (1, 1)
+        )) {
+            let proposed: HashMap<_, _> = eligible.iter().map(|(p, _, target)| (*p, *target)).collect();
+            for &(key, sheet, target) in &eligible {
+                let Some(CachedCell::Formula(_, Some((ArrayKind::Dynamic, extent)))) = target else {
+                    continue;
+                };
+                if !complete_spill(key, *extent, |r, c| {
+                    let ws = &self.workbook.worksheets[sheet];
+                    if ws.merged_cell_containing(r, c).is_some() {
+                        return false;
+                    }
+                    let child = (key.0, r, c);
+                    if let Some(target) = proposed.get(&child) {
+                        matches!(target, Some(CachedCell::Spill(Cell::SpillCell { a, .. })) if *a == (key.1, key.2))
+                    } else {
+                        matches!(ws.cell(r, c).as_deref(), Some(Cell::SpillCell { a, .. }) if *a == (key.1, key.2))
+                    }
+                }) {
+                    blocked.insert(key);
+                }
+            }
+        }
+
+        for (key, sheet, target) in eligible {
             match target {
+                Some(CachedCell::Formula(value, Some((ArrayKind::Dynamic, _)))) if blocked.contains(&key) => {
+                    self.restore_cached_cell(sheet as u32, key.1, key.2, &CachedCell::Formula(
+                        value.clone(), Some((ArrayKind::Dynamic, (1, 1)))
+                    ));
+                }
+                Some(CachedCell::Spill(Cell::SpillCell { a, .. })) if !self.workbook.worksheets[sheet]
+                    .cell(a.0, a.1)
+                    .is_some_and(|anchor| matches!(&*anchor,
+                        Cell::ArrayFormula { r, .. } if spill_contains(*a, *r, (key.1, key.2))
+                    )) => {}
                 Some(value) => self.restore_cached_cell(sheet as u32, key.1, key.2, value),
                 None => {
                     let ws = &mut self.workbook.worksheets[sheet];
@@ -1158,11 +1347,31 @@ impl Model<'_> {
     ) -> Result<T, String> {
         let before = self.display_snapshot();
         self.record_snapshot_links(&before);
+        let protected =
+            self.evaluation
+                .display
+                .journal
+                .as_ref()
+                .map_or_else(HashSet::new, |journal| {
+                    std::mem::take(
+                        &mut journal
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .protected_scalar_anchors,
+                    )
+                });
         DisplayEditGuard::run(
             self,
             edit,
             |model| {
-                model.restore_mapped_display(before, map);
+                model.restore_mapped_display(before, &map);
+                if let Some(journal) = &model.evaluation.display.journal {
+                    let mut records = journal.lock().unwrap_or_else(|e| e.into_inner());
+                    // A one-cell group is intact whenever its cell survives the remap.
+                    records
+                        .protected_scalar_anchors
+                        .extend(protected.into_iter().filter_map(map));
+                }
                 model.evaluation.display.formatting_requested = true;
             },
             |_| {},
@@ -1477,14 +1686,7 @@ impl Model<'_> {
         let _writes = self.observe_writes(WriteIntent::SpillShape);
         let ws = self.workbook.worksheet_mut(area.sheet)?;
         for (row, column, width, height) in anchors {
-            for r in row..row + height {
-                for c in column..column + width {
-                    if matches!(ws.cell(r,c).as_deref(),Some(Cell::SpillCell {a,..}) if *a==(row,column))
-                    {
-                        let _ = ws.cell_clear_contents(r, c);
-                    }
-                }
-            }
+            ws.clear_spill_children((row, column), (width, height));
             if let Some(Cell::ArrayFormula { r, .. }) = ws.sheet_data.cell_mut(row, column) {
                 *r = (1, 1);
             }
@@ -1514,10 +1716,8 @@ impl DisplayConflicts {
                 area.column,
                 area.column.saturating_add(area.width - 1),
             ) {
-                let (ar, ac) = match &*cell {
-                    Cell::SpillCell { a, .. } => *a,
-                    Cell::ArrayFormula { .. } => (row, column),
-                    _ => continue,
+                let Some((ar, ac)) = cell.array_anchor_at(row, column) else {
+                    continue;
                 };
                 if owners.insert((ar, ac)) {
                     if let Some(Cell::ArrayFormula { r: (w, h), .. }) = ws.cell(ar, ac).as_deref() {
@@ -1538,6 +1738,20 @@ impl DisplayConflicts {
                     && p.2 < c.saturating_add(w)
             })
     }
+    fn intersects_extent(
+        &self,
+        (sheet, row, column): Position,
+        (width, height): (i32, i32),
+    ) -> bool {
+        self.areas.iter().any(|&(s, r, c, h, w)| {
+            s == sheet
+                && row < r.saturating_add(h)
+                && row.saturating_add(height) > r
+                && column < c.saturating_add(w)
+                && column.saturating_add(width) > c
+        })
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         !self.all && self.sheets.is_empty() && self.areas.is_empty()
     }
@@ -1549,57 +1763,84 @@ impl DisplayDelta {
     }
 
     pub(crate) fn discard_conflicts(&mut self, conflicts: &DisplayConflicts) {
-        let mut owners = HashSet::new();
-        for (p, authorized) in &self.owners {
-            if conflicts.contains(*p) || authorized.iter().any(|p| conflicts.contains(*p)) {
-                owners.extend(authorized.iter().copied());
-            }
-        }
-        for (p, before, after) in &self.cells {
-            for value in [before, after].into_iter().flatten() {
-                match value {
-                    CachedCell::Spill(Cell::SpillCell { a, .. }) if conflicts.contains(*p) => {
-                        owners.insert((p.0, a.0, a.1));
+        let mut affected = vec![false; self.cells.len()];
+        let mut owners_by_cell = Vec::with_capacity(self.cells.len());
+        let mut cells_by_owner: HashMap<_, Vec<_>> = HashMap::new();
+        let mut retired = HashSet::new();
+        let mut pending = Vec::new();
+
+        for (index, (position, before, after)) in self.cells.iter().enumerate() {
+            let mut owners = self
+                .owners
+                .get(position)
+                .into_iter()
+                .flat_map(|owners| owners.iter().copied())
+                .collect::<Vec<_>>();
+            let mut overlaps = conflicts.contains(*position);
+            for cached in [before, after].into_iter().flatten() {
+                match cached {
+                    CachedCell::Spill(Cell::SpillCell { a, .. }) => {
+                        owners.push((position.0, a.0, a.1));
                     }
-                    CachedCell::Formula(_, Some((_, (w, h))))
-                        if conflicts.areas.iter().any(|&(s, r, c, ah, aw)| {
-                            s == p.0
-                                && p.1 < r.saturating_add(ah)
-                                && p.1.saturating_add(*h) > r
-                                && p.2 < c.saturating_add(aw)
-                                && p.2.saturating_add(*w) > c
-                        }) =>
-                    {
-                        owners.insert(*p);
+                    CachedCell::Formula(_, Some((_, extent))) => {
+                        owners.push(*position);
+                        overlaps |= conflicts.intersects_extent(*position, *extent);
                     }
                     _ => {}
                 }
             }
-        }
-        self.cells.retain(|(position, before, after)| {
-            if self.owners.get(position).is_some_and(|o| {
-                o.iter()
-                    .any(|p| conflicts.contains(*p) || owners.contains(p))
-            }) {
-                return false;
-            }
-            if conflicts.contains(*position) || owners.contains(position) {
-                return false;
-            }
-            ![before, after].into_iter().flatten().any(|value| {
-                if let CachedCell::Spill(Cell::SpillCell { a, .. }) = value {
-                    let owner = (position.0, a.0, a.1);
-                    owners.contains(&owner) || conflicts.contains(owner)
-                } else {
-                    false
+            owners.sort_unstable();
+            owners.dedup();
+            for &owner in &owners {
+                cells_by_owner.entry(owner).or_default().push(index);
+                if (overlaps || conflicts.contains(owner)) && retired.insert(owner) {
+                    pending.push(owner);
                 }
-            })
+            }
+            affected[index] = overlaps;
+            owners_by_cell.push(owners);
+        }
+
+        // A temporary owner can also occupy an entry whose cached snapshots
+        // describe a different group.
+        for (index, (position, _, _)) in self.cells.iter().enumerate() {
+            if let Some(indices) = cells_by_owner.get_mut(position) {
+                if !owners_by_cell[index].contains(position) {
+                    indices.push(index);
+                    owners_by_cell[index].push(*position);
+                }
+            }
+        }
+
+        // An entry can connect its before, after, and temporary owners.
+        // Retire the whole connected component before discarding any entries.
+        while let Some(owner) = pending.pop() {
+            if let Some(indices) = cells_by_owner.remove(&owner) {
+                for index in indices {
+                    if std::mem::replace(&mut affected[index], true) {
+                        continue;
+                    }
+                    for &other in &owners_by_cell[index] {
+                        if retired.insert(other) {
+                            pending.push(other);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut affected = affected.into_iter();
+        self.cells.retain(|(position, _, _)| {
+            let remove = affected.next().unwrap_or_default() || retired.contains(position);
+            if remove {
+                self.owners.remove(position);
+            }
+            !remove
         });
         self.links
-            .retain(|(p, _, _)| !conflicts.contains(*p) && !owners.contains(p));
-        let positions: HashSet<_> = self.cells.iter().map(|(p, _, _)| *p).collect();
-        self.owners.retain(|p, _| positions.contains(p));
+            .retain(|(p, _, _)| !conflicts.contains(*p) && !retired.contains(p));
     }
+
     pub(crate) fn intersects(&self, conflicts: &DisplayConflicts) -> bool {
         self.cells.iter().any(|(p, before, after)| {
             conflicts.contains(*p)
@@ -1608,14 +1849,8 @@ impl DisplayDelta {
                     .get(p)
                     .is_some_and(|o| o.iter().any(|p| conflicts.contains(*p)))
                 || [before, after].into_iter().flatten().any(|v| match v {
-                    CachedCell::Formula(_, Some((_, (w, h)))) => {
-                        conflicts.areas.iter().any(|&(s, r, c, ah, aw)| {
-                            s == p.0
-                                && p.1 < r.saturating_add(ah)
-                                && p.1.saturating_add(*h) > r
-                                && p.2 < c.saturating_add(aw)
-                                && p.2.saturating_add(*w) > c
-                        })
+                    CachedCell::Formula(_, Some((_, extent))) => {
+                        conflicts.intersects_extent(*p, *extent)
                     }
                     CachedCell::Spill(Cell::SpillCell { a, .. }) => {
                         conflicts.contains((p.0, a.0, a.1))
@@ -1624,6 +1859,33 @@ impl DisplayDelta {
                 })
         }) || self.links.iter().any(|(p, _, _)| conflicts.contains(*p))
     }
+}
+
+fn spill_contains(
+    (row, column): (i32, i32),
+    (width, height): (i32, i32),
+    child: (i32, i32),
+) -> bool {
+    child != (row, column)
+        && child.0 >= row
+        && child.1 >= column
+        && child.0 < row.saturating_add(height)
+        && child.1 < column.saturating_add(width)
+}
+
+fn complete_spill(
+    (_, row, column): Position,
+    (width, height): (i32, i32),
+    mut owns_child: impl FnMut(i32, i32) -> bool,
+) -> bool {
+    let row_end = row.saturating_add(height);
+    let column_end = column.saturating_add(width);
+    width > 0
+        && height > 0
+        && row_end <= crate::constants::LAST_ROW + 1
+        && column_end <= crate::constants::LAST_COLUMN + 1
+        && (row..row_end)
+            .all(|r| (column..column_end).all(|c| (r, c) == (row, column) || owns_child(r, c)))
 }
 
 fn same_cell_content(before: Option<&Cell>, after: Option<&Cell>) -> bool {
@@ -1828,6 +2090,33 @@ mod ownership_tests {
         assert!(delta.intersects(&conflicts));
         delta.discard_conflicts(&conflicts);
         assert!(delta.cells.is_empty());
+        assert!(delta.owners.is_empty());
+    }
+
+    #[test]
+    fn conflicts_follow_transitive_spill_owners_and_retire_their_links() {
+        let (a, b, c) = ((1, 1, 1), (1, 2, 2), (1, 3, 3));
+        let (ab, bc, unrelated) = ((1, 4, 1), (1, 4, 2), (1, 5, 1));
+        let mut first = ReplayOwners::default();
+        first.add(a, true);
+        first.add(b, false);
+        let mut second = ReplayOwners::default();
+        second.add(b, true);
+        second.add(c, false);
+        let mut delta = DisplayDelta {
+            cells: [a, b, c, ab, bc, unrelated]
+                .map(|p| (p, None, None))
+                .to_vec(),
+            owners: HashMap::from([(ab, first), (bc, second)]),
+            links: [a, b, c, unrelated].map(|p| (p, None, None)).to_vec(),
+        };
+        let conflicts = DisplayConflicts {
+            areas: HashSet::from([(1, 1, 1, 1, 1)]),
+            ..Default::default()
+        };
+        delta.discard_conflicts(&conflicts);
+        assert_eq!(delta.cells, vec![(unrelated, None, None)]);
+        assert_eq!(delta.links, vec![(unrelated, None, None)]);
         assert!(delta.owners.is_empty());
     }
 

@@ -20,5 +20,8 @@ tar -xzf "$package_archive" -C "$package_scratch/unpacked"
 package_name="${package_archive##*/}"
 package_manifest="$package_scratch/unpacked/${package_name%.crate}/Cargo.toml"
 test -f "$(dirname "$package_manifest")/tests/fixtures/invalid-iterations.ic"
+cp "$repo_root/rust-toolchain.toml" "$package_scratch/unpacked/"
 cd "$(dirname "$package_manifest")"
-cargo test --locked --manifest-path "$package_manifest" --target-dir "$package_target" --lib --no-run
+# A fresh extraction changes debug paths on every run; reuse dependencies
+# without keeping a new batch of incremental objects for each extraction.
+CARGO_INCREMENTAL=0 cargo test --locked --manifest-path "$package_manifest" --target-dir "$package_target" --lib --no-run

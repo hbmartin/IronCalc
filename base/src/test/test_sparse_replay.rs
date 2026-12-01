@@ -188,6 +188,7 @@ fn rejected_mutation_free_replay_and_raw_batches_do_no_cleanup() {
         let index = m.model.dependency_index.as_ref().unwrap() as *const _;
         let links = m.model.links.clone();
         let visits = m.model.evaluation.display.link_cleanup_visits;
+        let lookups = m.model.evaluation.display.sheet_lookup_builds.get();
         let reads = clock_reads();
         for mode in 0..3 {
             let result: Result<(), String> = match mode {
@@ -212,6 +213,10 @@ fn rejected_mutation_free_replay_and_raw_batches_do_no_cleanup() {
             );
             assert_eq!(m.model.links, links);
             assert_eq!(m.model.evaluation.display.link_cleanup_visits, visits);
+            assert_eq!(
+                m.model.evaluation.display.sheet_lookup_builds.get(),
+                lookups
+            );
             assert_eq!(clock_reads(), reads);
         }
     });
@@ -837,4 +842,185 @@ fn failed_metadata_replay_keeps_applied_rule_and_theme_overlays_current() {
             }
         }
     });
+}
+
+#[test]
+fn later_scalar_spill_survives_repeated_paused_structural_replay() {
+    let mut raw = new_empty_model();
+    raw._set("Z1", "5");
+    raw._set("A2", "=SEQUENCE(1,$Z$1)");
+    raw.evaluate();
+    let mut model = UserModel::from_model(raw);
+    model.insert_rows(0, 2, 1).unwrap();
+    let mut peer = UserModel::from_model(Model::from_bytes(&model.to_bytes(), "en").unwrap());
+    peer.set_user_input(0, 1, 26, "1").unwrap();
+    model
+        .apply_external_diffs(&peer.flush_send_queue())
+        .unwrap();
+    model.pause_evaluation();
+
+    for undo in [true, false, true, false] {
+        let row = if undo {
+            model.undo().unwrap();
+            2
+        } else {
+            model.redo().unwrap();
+            3
+        };
+        assert_eq!(value(&model, row, 1), "1");
+        assert_eq!(value(&model, row, 2), "");
+        assert!(matches!(
+            model.model.workbook.worksheets[0].cell(row, 1).as_deref(),
+            Some(Cell::ArrayFormula { r: (1, 1), .. })
+        ));
+        assert_spill_owners(&model);
+    }
+}
+
+#[test]
+fn paused_redo_restores_a_freshly_recreated_dynamic_formula() {
+    let mut model = UserModel::from_model(new_empty_model());
+    model.set_user_input(0, 1, 1, "=SEQUENCE(1,3)").unwrap();
+    model.pause_evaluation();
+    model.undo().unwrap();
+    assert_eq!(value(&model, 1, 1), "");
+    model.redo().unwrap();
+    assert_eq!(value(&model, 1, 1), "1");
+    assert_eq!(value(&model, 1, 3), "3");
+    assert_spill_owners(&model);
+}
+
+#[test]
+fn blocked_paused_undo_keeps_the_anchor_and_the_blocker() {
+    for peer_spill in [false, true] {
+        let mut raw = new_empty_model();
+        raw._set("A2", "=SEQUENCE(1,5)");
+        if peer_spill {
+            raw._set("Z1", "1");
+            raw._set("D1", "=SEQUENCE($Z$1,1)");
+        }
+        raw.evaluate();
+        let mut model = UserModel::from_model(raw);
+        model.set_user_input(0, 2, 1, "").unwrap();
+        let mut peer = UserModel::from_model(Model::from_bytes(&model.to_bytes(), "en").unwrap());
+        let expected = if peer_spill {
+            peer.set_user_input(0, 1, 26, "2").unwrap();
+            "2"
+        } else {
+            peer.set_user_input(0, 2, 4, "42").unwrap();
+            "42"
+        };
+        model
+            .apply_external_diffs(&peer.flush_send_queue())
+            .unwrap();
+        model.pause_evaluation();
+        model.undo().unwrap();
+
+        assert_eq!(value(&model, 2, 1), "1");
+        assert!(matches!(
+            model.model.workbook.worksheets[0].cell(2, 1).as_deref(),
+            Some(Cell::ArrayFormula { r: (1, 1), .. })
+        ));
+        assert_eq!(value(&model, 2, 2), "");
+        assert_eq!(value(&model, 2, 4), expected);
+        model.set_user_input(0, 2, 1, "99").unwrap();
+        assert_eq!(value(&model, 2, 4), expected);
+        assert_spill_owners(&model);
+    }
+}
+
+#[test]
+fn peer_conflict_prunes_both_groups_at_a_shared_child() {
+    let mut raw = new_empty_model();
+    raw._set("Z1", "3");
+    raw._set("A2", "=SEQUENCE(1,$Z$1)");
+    raw._set("C1", "=SEQUENCE(4-$Z$1,1)");
+    raw.evaluate();
+    let mut model = UserModel::from_model(raw);
+    model.set_user_input(0, 1, 26, "1").unwrap();
+    let mut peer = UserModel::from_model(Model::from_bytes(&model.to_bytes(), "en").unwrap());
+    peer.set_user_input(0, 2, 2, "peer").unwrap();
+    model
+        .apply_external_diffs(&peer.flush_send_queue())
+        .unwrap();
+    model.pause_evaluation();
+
+    for undo in [true, false] {
+        if undo {
+            model.undo().unwrap();
+        } else {
+            model.redo().unwrap();
+        }
+        assert_eq!(value(&model, 2, 2), "peer");
+        assert_eq!(value(&model, 2, 3), "2");
+        assert_eq!(value(&model, 3, 3), "3");
+        assert_spill_owners(&model);
+    }
+}
+
+#[test]
+fn autofill_rejected_by_cse_preserves_target_merges() {
+    for by_rows in [false, true] {
+        for paused in [false, true] {
+            let mut raw = new_empty_model();
+            let source = if by_rows {
+                raw.merge_cells(&area(2, 1, 2, 1)).unwrap();
+                raw.set_user_array_formula(0, 3, 3, 2, 1, "={1,2}").unwrap();
+                area(1, 1, 3, 1)
+            } else {
+                raw.merge_cells(&area(1, 2, 1, 2)).unwrap();
+                raw.set_user_array_formula(0, 3, 3, 1, 2, "={1;2}").unwrap();
+                area(1, 1, 1, 3)
+            };
+            raw.evaluate();
+            let mut model = UserModel::from_model(raw);
+            if paused {
+                model.pause_evaluation();
+            }
+            let bytes = model.to_bytes();
+            let report = model.model.evaluation_report().clone();
+            let result = if by_rows {
+                model.auto_fill_rows(&source, 3)
+            } else {
+                model.auto_fill_columns(&source, 3)
+            };
+            assert!(result.unwrap_err().contains("partially overlaps an array"));
+            assert_eq!(model.to_bytes(), bytes);
+            assert!(!model.can_undo());
+            assert_eq!(model.model.evaluation_report(), &report);
+            assert!(
+                bitcode::decode::<Vec<QueueDiffs>>(&model.flush_send_queue())
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+}
+
+#[test]
+fn undo_of_range_clear_cannot_overwrite_peer_input_with_an_old_spill_child() {
+    for clear_all in [false, true] {
+        let mut raw = new_empty_model();
+        raw._set("A2", "=SEQUENCE(1,5)");
+        raw.evaluate();
+        let mut model = UserModel::from_model(raw);
+        let range = area(2, 1, 5, 1);
+        if clear_all {
+            model.range_clear_all(&range).unwrap();
+        } else {
+            model.range_clear_contents(&range).unwrap();
+        }
+        let mut peer = UserModel::from_model(Model::from_bytes(&model.to_bytes(), "en").unwrap());
+        peer.set_user_input(0, 2, 4, "42").unwrap();
+        model
+            .apply_external_diffs(&peer.flush_send_queue())
+            .unwrap();
+        model.pause_evaluation();
+        model.undo().unwrap();
+
+        assert_eq!(value(&model, 2, 1), "1");
+        assert_eq!(value(&model, 2, 2), "");
+        assert_eq!(value(&model, 2, 4), "42");
+        assert_spill_owners(&model);
+    }
 }

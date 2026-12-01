@@ -24,9 +24,6 @@ impl<'a> UserModel<'a> {
                     new_value: _,
                     old_value,
                 } => {
-                    let _writes = self
-                        .model
-                        .observe_writes(crate::display::WriteIntent::Recreate);
                     needs_evaluation = true;
                     // If the current cell is a dynamic ArrayFormula anchor, its
                     // spill cells are not tracked in the diff (they are created
@@ -47,25 +44,17 @@ impl<'a> UserModel<'a> {
                             _ => None,
                         });
                     if let Some((w, h)) = spill_dims {
-                        let ws = self.model.workbook.worksheet_mut(*sheet)?;
-                        for r in *row..*row + h {
-                            for c in *column..*column + w {
-                                if r == *row && c == *column {
-                                    continue;
-                                }
-                                if matches!(ws.cell(r, c).as_deref(), Some(Cell::SpillCell { a, .. }) if *a == (*row, *column))
-                                {
-                                    let _ = ws.cell_clear_contents(r, c);
-                                }
-                            }
-                        }
+                        self.model
+                            .workbook
+                            .worksheet_mut(*sheet)?
+                            .clear_spill_children((*row, *column), (w, h));
                     }
                     match *old_value.clone() {
                         Some(value) => {
                             self.model
                                 .workbook
                                 .worksheet_mut(*sheet)?
-                                .update_cell(*row, *column, value)?;
+                                .restore_replay_cell(*row, *column, value)?;
                         }
                         None => {
                             if spill_dims.is_some() {
@@ -112,11 +101,10 @@ impl<'a> UserModel<'a> {
                             if let Some(cell) = cell {
                                 let r = *row + ri as i32;
                                 let c = *column + ci as i32;
-                                self.model.workbook.worksheet_mut(*sheet)?.update_cell(
-                                    r,
-                                    c,
-                                    cell.clone(),
-                                )?;
+                                self.model
+                                    .workbook
+                                    .worksheet_mut(*sheet)?
+                                    .restore_replay_cell(r, c, cell.clone())?;
                             }
                         }
                     }
@@ -166,7 +154,7 @@ impl<'a> UserModel<'a> {
                                 self.model
                                     .workbook
                                     .worksheet_mut(*sheet)?
-                                    .update_cell(r, c, value)?;
+                                    .restore_replay_cell(r, c, value)?;
                             }
                         }
                     }
@@ -186,12 +174,15 @@ impl<'a> UserModel<'a> {
                             let row_index = (r - *row) as usize;
                             let col_index = (c - *column) as usize;
                             if let Some(value) = old_value[row_index][col_index].clone() {
-                                self.model
+                                let restored = self
+                                    .model
                                     .workbook
                                     .worksheet_mut(*sheet)?
-                                    .update_cell(r, c, value)?;
-                                let style = &old_style[row_index][col_index];
-                                self.model.set_cell_style(*sheet, r, c, style)?;
+                                    .restore_replay_cell(r, c, value)?;
+                                if restored {
+                                    let style = &old_style[row_index][col_index];
+                                    self.model.set_cell_style(*sheet, r, c, style)?;
+                                }
                             }
                         }
                     }

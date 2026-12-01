@@ -59,7 +59,7 @@ jobs:
       - name: Build Python documentation with warnings as errors
         run: |
           source bindings/python/venv/bin/activate
-          python -m pip install sphinx furo
+          python -m pip install -r bindings/python/docs-requirements.txt
           bash scripts/check-python-docs.sh
 
   wasm:

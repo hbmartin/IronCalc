@@ -543,3 +543,36 @@ fn panic_inside_final_calculation_releases_the_user_scope() {
     model.set_user_input(0, 1, 2, "=A1+1").unwrap();
     assert_eq!(model.get_formatted_cell_value(0, 1, 2).unwrap(), "2");
 }
+
+#[cfg(panic = "unwind")]
+#[test]
+fn outer_edit_cleans_links_after_catching_a_nested_panic() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    for formatting_only in [false, true] {
+        let mut raw = new_empty_model();
+        raw._set("A1", "=HYPERLINK(\"https://example.com/a\",1)");
+        raw._set("B1", "=HYPERLINK(\"https://example.com/b\",2)");
+        raw.evaluate();
+        let evaluations = raw.evaluation.full_evaluations;
+        raw.with_display_batch(|raw| {
+            let nested = catch_unwind(AssertUnwindSafe(|| {
+                let _: Result<(), String> = raw.with_display_batch(|raw| {
+                    raw.workbook.worksheets[0]
+                        .cell_clear_contents(1, 1)
+                        .unwrap();
+                    panic!("interrupt nested edit");
+                });
+            }));
+            assert!(nested.is_err());
+            if formatting_only {
+                raw.invalidate_calculation();
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(!raw.links.contains_key(&(0, 1, 1)));
+        assert!(raw.links.contains_key(&(0, 1, 2)));
+        assert_eq!(raw.evaluation.full_evaluations, evaluations);
+    }
+}
