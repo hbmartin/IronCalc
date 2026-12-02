@@ -3,7 +3,6 @@
 //! content counts of the embedding API.
 
 use crate::expressions::token::Error;
-use crate::expressions::types::Area;
 use crate::inspect::{
     ApiError, ApiErrorKind, CellResult, ContentCounts, UsedRange, UsedRangeScope,
 };
@@ -20,23 +19,16 @@ fn result(model: &Model, cell: &str) -> CellResult {
 
 /// A cell with a style and nothing else
 fn style_only(model: &mut Model, sheet: u32, row: i32, column: i32) {
-    model
-        .update_cell_with_number(sheet, row, column, 1.0)
-        .unwrap();
-    let area = Area {
-        sheet,
-        row,
-        column,
-        width: 1,
-        height: 1,
-    };
-    model.range_clear_contents(&area).unwrap();
+    let mut style = model.get_style_for_cell(sheet, row, column).unwrap();
+    style.font.b = true;
+    model.set_cell_style(sheet, row, column, &style).unwrap();
     assert!(matches!(
         model.workbook.worksheets[sheet as usize]
             .cell(row, column)
             .as_deref(),
         Some(Cell::EmptyCell { .. })
     ));
+    assert!(model.get_style_for_cell(sheet, row, column).unwrap().font.b);
 }
 
 #[test]
@@ -212,6 +204,7 @@ fn clear_then_incremental_is_full_and_restores_values() {
     assert_eq!(result(&model, "A1"), CellResult::Number(2.0));
     assert_eq!(result(&model, "B1"), CellResult::NotCalculated);
     assert_eq!(result(&model, "C1"), CellResult::NotCalculated);
+    assert_eq!(result(&model, "D1"), CellResult::Number(2.0));
     assert!(!model.evaluation_report().converged);
 
     let outcome = model.calculate_incremental(&[]);

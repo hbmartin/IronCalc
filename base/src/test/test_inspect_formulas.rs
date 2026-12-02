@@ -57,11 +57,13 @@ fn syntax_error_reports_position_and_leaves_model_untouched() {
     model.evaluate();
     let before = snapshot(&model);
 
-    assert_eq!(kind(&mut model, "=1+*2"), ApiErrorKind::FormulaSyntax);
     // The parser's position, counted in characters of the text given, `=`
     // included
     for (formula, position) in [
         ("=1+", 3),
+        ("=1+*2", 3),
+        ("=1+  <=2", 5),
+        ("=\"é\"&  *2", 7),
         ("=\"ééé\"+", 7),
         ("=1+1 2", 6),
         ("=(1+", 4),
@@ -93,7 +95,7 @@ fn syntax_error_reports_position_and_leaves_model_untouched() {
             .update_cell_with_formula_strict(sheet, row, column, formula)
             .is_err());
     }
-    assert!(snapshot(&model) == before);
+    assert_eq!(snapshot(&model), before);
     assert_eq!(model._get_formula("A1"), "=1+1");
 }
 
@@ -147,6 +149,14 @@ fn unknown_function_and_name() {
         ("=LAMBDA(a, a+b)(1)", ApiErrorKind::UnknownName),
         // Unknown functions are more serious than unknown names
         ("=Foo+BAR(1)", ApiErrorKind::UnknownFunction),
+        (
+            "=Sheet1!MissingName+UnknownFn()",
+            ApiErrorKind::UnknownFunction,
+        ),
+        (
+            "=UnknownFn()+Sheet1!MissingName",
+            ApiErrorKind::UnknownFunction,
+        ),
         // The sheet-local name and function are not seen from Sheet1
         ("=Local", ApiErrorKind::UnknownName),
         ("=Triple(2)", ApiErrorKind::UnknownFunction),
@@ -269,7 +279,7 @@ fn strict_write_rejects_merged_and_array_cells() {
             "{row}, {column}"
         );
     }
-    assert!(snapshot(&model) == before);
+    assert_eq!(snapshot(&model), before);
     // A validation error is reported before the cell is checked
     assert_eq!(
         model
@@ -322,7 +332,7 @@ fn unknown_sheet_and_cell_off_the_grid() {
             .kind(),
         ApiErrorKind::InvalidReference
     );
-    assert!(snapshot(&model) == before);
+    assert_eq!(snapshot(&model), before);
 }
 
 #[test]

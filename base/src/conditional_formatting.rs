@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use crate::determinism::RandomState;
 use crate::expressions::utils::parse_reference_a1;
 use crate::formatter::dates::{date_to_serial, from_ironcalc_serial, serial_to_date};
 use crate::number_format::parse_finite_number;
@@ -23,12 +24,30 @@ use chrono::{Datelike, Duration, Months, NaiveDate};
 struct FormattingUpdate<'s, 'a> {
     model: &'s mut Model<'a>,
     previous: Option<HashMap<(u32, i32, i32), Vec<CfCellResult>>>,
+    previous_random: RandomState,
 }
 impl<'s, 'a> FormattingUpdate<'s, 'a> {
     fn new(model: &'s mut Model<'a>) -> Self {
         let previous = Some(std::mem::take(&mut model.cf_cache));
-        Self { model, previous }
+        let previous_random = model.evaluation.random;
+        Self {
+            model,
+            previous,
+            previous_random,
+        }
     }
+
+    fn apply_rule(
+        &mut self,
+        sheet: u32,
+        index: usize,
+        rule: &CfRule,
+        ranges: &[(i32, i32, i32, i32)],
+    ) {
+        self.model.evaluation.random = self.previous_random.for_formatting_rule(sheet, index);
+        self.model.apply_cf_rule(sheet, rule, ranges);
+    }
+
     fn complete(mut self) {
         self.previous = None;
         self.model.evaluation.display.formatting_recovery = false;
@@ -36,6 +55,7 @@ impl<'s, 'a> FormattingUpdate<'s, 'a> {
 }
 impl Drop for FormattingUpdate<'_, '_> {
     fn drop(&mut self) {
+        self.model.evaluation.random = self.previous_random;
         if let Some(previous) = self.previous.take() {
             self.model.cf_cache = previous;
             self.model.evaluation.display.formatting_recovery = true;
@@ -174,25 +194,26 @@ impl<'a> Model<'a> {
         {
             self.evaluation.cf_evaluations += 1;
         }
-        let update = FormattingUpdate::new(self);
+        let mut update = FormattingUpdate::new(self);
         let _reads = update.model.start_stored_reads();
         let _clock = update.model.start_formatting_clock();
         let sheet_count = update.model.workbook.worksheets.len();
         for sheet_idx in 0..sheet_count {
-            let mut cfs = update.model.workbook.worksheets[sheet_idx]
+            let mut cfs: Vec<_> = update.model.workbook.worksheets[sheet_idx]
                 .conditional_formatting
-                .clone();
+                .iter()
+                .cloned()
+                .enumerate()
+                .collect();
             // Lower priority number = higher priority; process high-priority first so that
             // the first writer into cf_cache wins.
-            cfs.sort_by_key(|cf| cf.priority);
-            for cf in cfs {
+            cfs.sort_by_key(|(_, cf)| cf.priority);
+            for (index, cf) in cfs {
                 let ranges = parse_sqref(&cf.range);
                 if ranges.is_empty() {
                     continue;
                 }
-                update
-                    .model
-                    .apply_cf_rule(sheet_idx as u32, &cf.cf_rule, &ranges);
+                update.apply_rule(sheet_idx as u32, index, &cf.cf_rule, &ranges);
                 #[cfg(test)]
                 if let Some(hook) = update.model.evaluation.display.cf_hook.take() {
                     hook();

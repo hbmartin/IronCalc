@@ -37,7 +37,6 @@ use std::fmt;
 use crate::expressions::parser::Node;
 use crate::expressions::types::CellReferenceIndex;
 use crate::expressions::utils::{is_valid_column_number, is_valid_row};
-use crate::names::ParsedDefinedName;
 use crate::types::Worksheet;
 use crate::Model;
 
@@ -225,23 +224,5 @@ pub(crate) fn for_each_child<'n>(node: &'n Node, visit: &mut dyn FnMut(&'n Node)
         | Node::ErrorKind(_)
         | Node::ParseErrorKind { .. }
         | Node::EmptyArgKind => {}
-    }
-}
-
-impl Model<'_> {
-    /// The parsed defined name `name` with exactly the scope `scope`, as the
-    /// evaluation finds it (names compared uppercased).
-    pub(crate) fn find_parsed_defined_name(
-        &self,
-        name: &str,
-        scope: Option<u32>,
-    ) -> Option<&ParsedDefinedName> {
-        let name_upper = name.to_uppercase();
-        self.parsed_defined_names
-            .iter()
-            .find(|((key_scope, key_name), _)| {
-                *key_scope == scope && key_name.to_uppercase() == name_upper
-            })
-            .map(|(_, parsed)| parsed)
     }
 }
