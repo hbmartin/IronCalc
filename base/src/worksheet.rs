@@ -373,6 +373,62 @@ impl Worksheet {
         self.update_cell(row, column, cell)
     }
 
+    pub(crate) fn vacant_cse_child(cell: Option<&Cell>, strings: &[String]) -> bool {
+        match cell {
+            None | Some(Cell::EmptyCell { .. }) => true,
+            Some(Cell::SharedString { si, .. }) => {
+                strings.get(*si as usize).is_some_and(String::is_empty)
+            }
+            _ => false,
+        }
+    }
+
+    /// Upgrade missing or legacy CSE children after checking the entire range.
+    /// Populated cells owned by something else disqualify the whole repair.
+    pub(crate) fn repair_cse_children(
+        &mut self,
+        (row, column): (i32, i32),
+        (width, height): (i32, i32),
+        strings: &[String],
+    ) -> Result<bool, String> {
+        let bottom = row.saturating_add(height);
+        let right = column.saturating_add(width);
+        if width < 1 || height < 1 || bottom > LAST_ROW + 1 || right > LAST_COLUMN + 1 {
+            return Ok(false);
+        }
+        let mut placeholders = Vec::new();
+        for r in row..bottom {
+            for c in column..right {
+                if (r, c) == (row, column) {
+                    continue;
+                }
+                let current = self.cell(r, c);
+                if matches!(current.as_deref(), Some(Cell::SpillCell { a, .. }) if *a == (row,column))
+                {
+                    continue;
+                }
+                if !Self::vacant_cse_child(current.as_deref(), strings)
+                    || self.merged_cell_containing(r, c).is_some()
+                {
+                    return Ok(false);
+                }
+                placeholders.push((r, c, self.get_style(r, c)));
+            }
+        }
+        for (r, c, s) in placeholders {
+            self.update_cell(
+                r,
+                c,
+                Cell::SpillCell {
+                    a: (row, column),
+                    s,
+                    v: SpillValue::Text(String::new()),
+                },
+            )?;
+        }
+        Ok(true)
+    }
+
     /// Clear derived spill children while preserving cells owned by someone else.
     pub(crate) fn clear_spill_children(&mut self, anchor: (i32, i32), extent: (i32, i32)) {
         self.clear_spill_children_outside(anchor, extent, (1, 1));

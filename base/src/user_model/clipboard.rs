@@ -18,7 +18,7 @@ use crate::{
     UserModel,
 };
 
-use crate::user_model::history::Diff;
+use crate::user_model::history::{CseMove, Diff};
 
 const PARTIAL_MERGE_PASTE_ERROR: &str =
     "Cannot paste: a merged cell partially overlaps the paste area";
@@ -376,6 +376,8 @@ impl<'a> UserModel<'a> {
         let target_before = self.capture_area_values(target_area, SpillCapture::Preserve)?;
         let mut diff_list = Vec::new();
         let mut cse_sources = HashMap::new();
+        let mut source_clears = HashMap::new();
+        let mut cse_moves = Vec::new();
         if is_cut {
             let (r1, c1, r2, c2) = source_range;
             #[cfg(test)]
@@ -389,6 +391,7 @@ impl<'a> UserModel<'a> {
             }
             for (&(row, column), &(width, height)) in &cse_sources {
                 self.clear_prepared_cse(source_sheet, row, column, width, height, &mut diff_list)?;
+                source_clears.insert((row, column), diff_list.len() - 1);
             }
         }
         // Index each source row once, rather than scanning all groups per cell.
@@ -498,6 +501,7 @@ impl<'a> UserModel<'a> {
         diff_list.extend(self.range_link_diffs(target_area)?);
         // clear the whole area (this resets array formulas)
         self.model.range_clear_contents(target_area)?;
+        let target_clear = diff_list.len();
         diff_list.push(Diff::RangeClearContents {
             sheet,
             row: target_area.row,
@@ -514,7 +518,7 @@ impl<'a> UserModel<'a> {
                     source_first_column + target_column - selected_column,
                 );
                 if let Some(&(width, height)) = cse_sources.get(&source_position) {
-                    self.set_prepared_array(
+                    let destination_write = self.set_prepared_array(
                         &Area {
                             sheet,
                             row: target_row,
@@ -527,6 +531,22 @@ impl<'a> UserModel<'a> {
                         styles,
                         Some(&style),
                     )?;
+                    let ws = self.model.workbook.worksheet(sheet)?;
+                    let index = ws
+                        .cell(target_row, target_column)
+                        .and_then(|cell| cell.get_formula())
+                        .ok_or("Cut destination is missing its array formula")?;
+                    let destination_formula = ws
+                        .shared_formulas
+                        .get(index as usize)
+                        .ok_or("Cut destination is missing its formula text")?
+                        .clone();
+                    cse_moves.push(CseMove {
+                        source_clear: source_clears[&source_position],
+                        target_clear,
+                        destination_write,
+                        destination_formula,
+                    });
                     continue;
                 } else {
                     self.model.set_user_input_with_styles(
@@ -978,6 +998,9 @@ impl<'a> UserModel<'a> {
         }
         // Selection is validated by the prepared footprint; publish history last.
         self.set_selected_range(selected_row, selected_column, max_row, max_column)?;
+        if !cse_moves.is_empty() {
+            super::array_replay::record_metadata(&self.model, &mut diff_list, cse_moves);
+        }
         self.push_diff_list(diff_list);
         self.evaluate_if_not_paused();
         Ok(())
@@ -1012,7 +1035,7 @@ impl<'a> UserModel<'a> {
         diffs: &mut Vec<Diff>,
         styles: &crate::units::StyleResolver<'_>,
         final_style: Option<&Style>,
-    ) -> Result<(), String> {
+    ) -> Result<usize, String> {
         let Area {
             sheet,
             row,
@@ -1040,6 +1063,7 @@ impl<'a> UserModel<'a> {
         let old_style = self.model.get_cell_style_or_none(sheet, row, column)?;
         self.model
             .set_user_array_formula_with_styles(area, value, styles)?;
+        let write = diffs.len();
         diffs.push(Diff::SetArrayValue {
             sheet,
             row,
@@ -1067,7 +1091,7 @@ impl<'a> UserModel<'a> {
                 new_value: merged,
             });
         }
-        Ok(())
+        Ok(write)
     }
 
     pub(super) fn capture_area_values(

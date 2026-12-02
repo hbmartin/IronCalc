@@ -2984,6 +2984,32 @@ impl<'a> Model<'a> {
         static_result: StaticResult,
     ) -> Result<i32, String> {
         let text = to_rc_format(&parsed_formula);
+        self.store_shared_formula(sheet, text, parsed_formula, static_result)
+    }
+
+    /// Intern the sender's canonical formula using the receiver's formula table.
+    pub(crate) fn intern_replay_formula(&mut self, sheet: u32, text: &str) -> Result<i32, String> {
+        use crate::expressions::lexer::LexerMode;
+        let worksheet = self.workbook.worksheet(sheet)?;
+        let context = CellReferenceRC {
+            sheet: worksheet.get_name(),
+            row: 1,
+            column: 1,
+        };
+        self.parser.set_lexer_mode(LexerMode::R1C1);
+        let node = self.parse_internal_formula(text, &context);
+        self.parser.set_lexer_mode(LexerMode::A1);
+        let static_result = run_static_analysis_on_node(&node);
+        self.store_shared_formula(sheet, text.to_owned(), node, static_result)
+    }
+
+    fn store_shared_formula(
+        &mut self,
+        sheet: u32,
+        text: String,
+        parsed_formula: Node,
+        static_result: StaticResult,
+    ) -> Result<i32, String> {
         let sheet_index = sheet as usize;
         let shared_formulas = &mut self.workbook.worksheet_mut(sheet)?.shared_formulas;
         if self.shared_formula_lookup.len() <= sheet_index {
@@ -3091,28 +3117,20 @@ impl<'a> Model<'a> {
         value: &str,
         style: i32,
     ) -> Result<(), String> {
-        match self.shared_strings.get(value) {
-            Some(string_index) => {
-                self.workbook.worksheet_mut(sheet)?.set_cell_with_string(
-                    row,
-                    column,
-                    *string_index as i32,
-                    style,
-                )?;
-            }
-            None => {
-                let string_index = self.workbook.shared_strings.len();
-                self.workbook.shared_strings.push(value.to_string());
-                self.shared_strings.insert(value.to_string(), string_index);
-                self.workbook.worksheet_mut(sheet)?.set_cell_with_string(
-                    row,
-                    column,
-                    string_index as i32,
-                    style,
-                )?;
-            }
+        let index = self.intern_shared_string(value);
+        self.workbook
+            .worksheet_mut(sheet)?
+            .set_cell_with_string(row, column, index, style)
+    }
+
+    pub(crate) fn intern_shared_string(&mut self, value: &str) -> i32 {
+        if let Some(&index) = self.shared_strings.get(value) {
+            return index as i32;
         }
-        Ok(())
+        let index = self.workbook.shared_strings.len();
+        self.workbook.shared_strings.push(value.to_owned());
+        self.shared_strings.insert(value.to_owned(), index);
+        index as i32
     }
 
     fn set_cell_with_boolean(

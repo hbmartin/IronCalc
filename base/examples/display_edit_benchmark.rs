@@ -3,6 +3,7 @@
 //! Pass -- --spills for spill size, sample, retained bytes, edit ns, and replay ns.
 //! Pass -- --merge-replay for operation, spill size, merge count, sample, undo
 //! ns, and redo ns. Add a sample number to run only that sample.
+//! Pass -- --cse-replay for median paused replay time for single-cell arrays.
 #![allow(clippy::unwrap_used, clippy::print_stdout)]
 use ironcalc_base::{expressions::types::Area, types::MergedCell, ClipboardData, Model, UserModel};
 use std::{
@@ -146,6 +147,44 @@ fn merge_replay(samples: impl IntoIterator<Item = usize> + Clone) {
     }
 }
 
+fn cse_replay() {
+    for size in [1_000, 2_000, 4_000, 8_000] {
+        let mut raw = Model::new_empty("CSE replay", "en", "UTC", "en").unwrap();
+        for row in 1..=size {
+            raw.set_user_array_formula(0, row, 1, 1, 1, "=1").unwrap();
+        }
+        raw.evaluate();
+        let mut model = UserModel::from_model(raw);
+        model.pause_evaluation();
+        model
+            .range_clear_contents(&Area {
+                sheet: 0,
+                row: 1,
+                column: 1,
+                width: 1,
+                height: size,
+            })
+            .unwrap();
+        model.undo().unwrap();
+        model.redo().unwrap();
+        let mut undo = Vec::new();
+        let mut redo = Vec::new();
+        for _ in 0..7 {
+            let start = Instant::now();
+            model.undo().unwrap();
+            undo.push(start.elapsed().as_nanos());
+            assert_eq!(model.get_cell_content(0, size, 1).unwrap(), "=1");
+            let start = Instant::now();
+            model.redo().unwrap();
+            redo.push(start.elapsed().as_nanos());
+            assert!(model.get_cell_content(0, size, 1).unwrap().is_empty());
+        }
+        undo.sort_unstable();
+        redo.sort_unstable();
+        println!("{size},{},{}", undo[3], redo[3]);
+    }
+}
+
 fn populated(rows: i32) -> UserModel<'static> {
     let mut raw = Model::new_empty("display benchmark", "en", "UTC", "en").unwrap();
     for row in 1..=rows {
@@ -156,16 +195,17 @@ fn populated(rows: i32) -> UserModel<'static> {
     model
 }
 fn main() {
-    if let Some(option) = std::env::args()
-        .skip_while(|arg| arg != "--merge-replay")
-        .nth(1)
-    {
-        let sample = option.parse::<usize>().unwrap();
-        merge_replay(sample..=sample);
+    let mut merge_args = std::env::args().skip_while(|arg| arg != "--merge-replay");
+    if merge_args.next().is_some() {
+        if let Some(sample) = merge_args.next().and_then(|arg| arg.parse::<usize>().ok()) {
+            merge_replay(sample..=sample);
+        } else {
+            merge_replay(1..=10);
+        }
         return;
     }
-    if std::env::args().any(|arg| arg == "--merge-replay") {
-        merge_replay(1..=10);
+    if std::env::args().any(|arg| arg == "--cse-replay") {
+        cse_replay();
         return;
     }
     if std::env::args().any(|arg| arg == "--spills") {
