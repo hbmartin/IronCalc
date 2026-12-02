@@ -338,11 +338,15 @@ impl std::error::Error for CalculationFailure {}
 /// 3. `ArrayFormulas`: the baseline contains array formulas or spills.
 /// 4. `CircularBaseline`: cells of the baseline are still marked circular.
 /// 5. `SettingsChanged`: the settings were written directly since then.
-/// 6. `IterationBaselineUnavailable`: iterative calculation is enabled.
+/// 6. `IterationBaselineUnavailable`: iterative calculation is enabled, and
+///    the last calculation was not a converged iterative one under the
+///    current settings.
 ///
 /// `ArrayFormulas` is also reported when the dependency index finds an array
-/// formula. Reasons found by the pass itself are checked in the order
-/// `CycleDetected`, `SpillRestart`, `BecameArray`, `SpillChanged`,
+/// formula. With iteration enabled, `EditsReachCycles` is then reported when
+/// a cell to recalculate is on a cycle of the converged iteration or
+/// downstream of one. Reasons found by the pass itself are checked in the
+/// order `CycleDetected`, `SpillRestart`, `BecameArray`, `SpillChanged`,
 /// `RecursionLimit`.
 ///
 /// ```
@@ -393,11 +397,12 @@ pub enum IncrementalFallback {
     /// The iterative or date-system settings differ from those of the last
     /// calculation, typically after a direct write to `workbook.settings`.
     SettingsChanged,
-    /// Iterative calculation is enabled; iterations always use the full
-    /// evaluation.
+    /// Iterative calculation is enabled, but there is no converged iterative
+    /// calculation under the current settings to start from.
     IterationBaselineUnavailable,
-    /// The edits reach cells that take part in a circular reference.
-    /// Reserved for scoped iteration: not reported yet.
+    /// Iterative calculation is enabled and the edits reach cells that take
+    /// part in a circular reference, or depend on one: only a new iteration
+    /// can calculate them.
     EditsReachCycles,
     /// The recalculated cells form a circular reference.
     CycleDetected,
@@ -444,7 +449,9 @@ impl Display for IncrementalFallback {
             IncrementalFallback::SettingsChanged => {
                 "the calculation settings changed since the last calculation"
             }
-            IncrementalFallback::IterationBaselineUnavailable => "iterative calculation is enabled",
+            IncrementalFallback::IterationBaselineUnavailable => {
+                "iterative calculation is enabled without a converged iteration to start from"
+            }
             IncrementalFallback::EditsReachCycles => {
                 "the edits reach cells in a circular reference"
             }

@@ -286,6 +286,9 @@ impl<'a> Model<'a> {
         evaluation.random = self.evaluation.random;
         evaluation.scalar_only = self.evaluation.scalar_only;
         evaluation.settings_fingerprint = self.evaluation.settings_fingerprint;
+        evaluation.plans = self.evaluation.plans.clone();
+        evaluation.iteration_baseline = self.evaluation.iteration_baseline.clone();
+        evaluation.cycle_reach = self.evaluation.cycle_reach.clone();
         Ok(Model {
             workbook: self.workbook.clone(),
             parsed_formulas: self.parsed_formulas.clone(),
@@ -3464,7 +3467,10 @@ impl<'a> Model<'a> {
             .take()
             .unwrap_or_default();
         pending.extend(cleared);
+        // The clears are edits: a converged iterative baseline still stands.
+        let iteration_baseline = self.evaluation.iteration_baseline.take();
         self.invalidate_report();
+        self.evaluation.iteration_baseline = iteration_baseline;
         self.evaluation.pending_scalar_clears = Some(pending);
         self.evaluation.display.formatting_requested |= self.evaluation.display.edit_depth > 0;
         Ok(())

@@ -239,9 +239,10 @@ trees. Each matched rectangle expands its dependents once per recalculation.
 Wide ranges retain a separate containment path. Dense dependency graphs can
 still require quadratic work.
 
-Incremental evaluation supports scalar formulas and 1×1 dynamic anchors.
-Iterations, genuine arrays, blocked spills, spill changes and unsuccessful
-baselines use full headless evaluation. Array eligibility is cached before
+Incremental evaluation supports scalar formulas and 1×1 dynamic anchors, with
+iteration enabled or not (see "Monte Carlo performance" for iterative
+workbooks). Edits that reach a cycle, genuine arrays, blocked spills, spill
+changes and unsuccessful baselines use full headless evaluation. Array eligibility is cached before
 index construction, avoiding repeated index builds during fallback. Removing
 arrays allows incremental evaluation again after the next full calculation.
 Scalar range clears remember populated positions and include them automatically
@@ -360,8 +361,8 @@ meaning, and new variants get new codes.
 | `CircularBaseline` | `circular_baseline` | It failed with `CircularReference` or `CyclicArray` |
 | `ArrayFormulas` | `array_formulas` | The baseline or the dependency index has arrays or spills |
 | `SettingsChanged` | `settings_changed` | Settings were written directly since the last calculation |
-| `IterationBaselineUnavailable` | `iteration_baseline_unavailable` | Iteration is enabled |
-| `EditsReachCycles` | `edits_reach_cycles` | Reserved for scoped iteration; not reported yet |
+| `IterationBaselineUnavailable` | `iteration_baseline_unavailable` | Iteration is enabled, and no converged iteration under the current settings is retained |
+| `EditsReachCycles` | `edits_reach_cycles` | Iteration is enabled and a cell to recalculate is on, or downstream of, a cycle of the converged iteration |
 | `CycleDetected` | `cycle_detected` | The pass found a circular reference |
 | `SpillRestart` | `spill_restart` | A spill contradicted an earlier read of the pass |
 | `BecameArray` | `became_array` | A recalculated formula now spills or is blocked |
@@ -369,9 +370,12 @@ meaning, and new variants get new codes.
 | `RecursionLimit` | `recursion_limit` | A recalculated formula reached a recursion limit |
 
 Reasons before the pass are checked in table order through
-`IterationBaselineUnavailable`; reasons after the pass, from `CycleDetected` on.
-The first that applies is reported, so a direct settings write on a failed
-baseline reports the failure.
+`IterationBaselineUnavailable`; `EditsReachCycles` once the cells to recalculate
+are known; reasons after the pass, from `CycleDetected` on. The first that
+applies is reported, so a direct settings write on a failed baseline reports
+the failure. Through the public API `IterationBaselineUnavailable` is now
+effectively unreachable: everything that retires the converged iteration also
+invalidates the report, which reports an earlier reason. It stays as a guard.
 
 Iteration compares cycle members in `(sheet, row, column)` order. When several
 members fail, the reported failure and the residual up to it no longer depend
@@ -412,6 +416,90 @@ Both hooks are local runtime options. Setting them invalidates nothing; forks
 inherit them, the seed with its calculation number; loading resets them. They
 are absent from workbook serialization, history and collaboration. Rust only;
 bindings are unchanged.
+
+## Monte Carlo performance
+
+A simulation writes the same few inputs on every trial and recalculates
+incrementally, in workers forked from one baseline. Four changes make the
+trials after the first cheap.
+
+**Recalculation plans.** What an edit set makes dirty depends only on the
+dependency index and the edits. `calculate_incremental` keeps up to four
+plans, most recently used first, keyed by the edits sorted and deduplicated,
+pending range clears included, and by the identity of the index. The order of
+the edits and repeats do not matter. A formula edit rebuilds the index, which
+retires its plans; `evaluate_headless()`, `calculate()` and structural
+invalidation drop them. Forks start with a copy of the list and extend their
+own. The search itself hashes positions with the fixed position hasher and
+marks expanded rectangles in a flat vector.
+
+**Recorded order.** The first successful pass of a plan records the order in
+which its dirty cells finished, if every one of them did. Later passes evaluate
+in that order, so each cell finds what it reads already done: the recursion
+stays shallow and never unwinds and replays. The order is a hint. Results never
+depend on it, and when branches change what a cell reads, evaluation still
+recurses on demand. A pass that falls back records nothing.
+
+**Index kept across fallbacks.** An incremental call that falls back hands its
+dependency index to the full evaluation, once it has checked the index against
+the edits (each edited or cleared cell holds the formula the index has, or
+none). The full evaluation keeps it, with its plans, when the workbook still
+has no arrays, so the next trial does not rebuild it. The public
+`evaluate_headless()` and `calculate()` still drop it: after a direct mutation
+of workbook internals, a public full evaluation still rebuilds everything.
+
+**Iteration baseline.** A full calculation with iteration enabled that
+converges is retained: its settings, the require-two switch, every cell found
+on a loop in any pass, and its report. With iteration enabled, an incremental
+call stands on it. If a cell to recalculate is on a cycle or statically
+downstream of one, it falls back with `EditsReachCycles`. Otherwise a normal,
+non-iterating pass runs and the retained report is reused; a cycle the edits
+create shows up in that pass as `CycleDetected` and falls back to a full
+iteration. This is exact: the cells to recalculate are everything downstream of
+the edits and of the volatile formulas, and a formula whose references are only
+known by evaluating it is volatile. So when none of them reaches a cycle, no
+cycle has a changed input, and a full iteration would repeat every pass as
+before, with the same values, iterations and residual. A recalculated cell
+outside the cycles reads them as they converged, which is what the last pass of
+a full iteration gives it. The retained iteration is retired by any other
+calculation (non-iterative or unconverged), by a settings or require-two
+change, and by report or calculation invalidation. Range clears keep it, and
+forks share it.
+
+The `calculation_benchmark` example's second section measures this: nine
+inputs per trial, two forked workers, outputs compared bit for bit between full
+and incremental trials. Its projection has 30,012 formulas on three sheets, the
+output sheet first, so that evaluating in sheet order recurses through
+3,000-period chains; 18,012 of them depend on the inputs. The variants add a
+loop that some trials close (`occasional`), a self-referencing cell beside the
+chains or fed by an input (`cycle off edits`, `cycle on edits`), iteration, and
+inputs read through seeded `RAND()`. `reverse chain` is 20,000 formulas that
+each read the row below. `BENCH_FILTER` runs the scenarios whose name contains
+it.
+
+Milliseconds per trial, medians of four interleaved runs of 24 trials (two for
+the two slowest), before these changes and after, on a heavily loaded machine:
+indicative only. Checksums are identical before and after, and full and
+incremental outputs match bit for bit in every run.
+
+| Scenario | Full | Incremental before | Incremental after | Fallbacks after |
+| --- | ---: | ---: | ---: | --- |
+| mc deep | 10.6 | 11.7 | 7.0 | none |
+| reverse chain | 10.1 | 11.6 | 5.7 | none |
+| mc occasional cycle | 9.5 | 12.7 | 8.6 | 8 circular baseline, 2 cycle detected (as before) |
+| mc iterative acyclic | 18.7 | 20.9, every trial falls back | 6.7 | none |
+| mc iterative cycle off edits | 356 | 566, every trial falls back | 6.6 | none |
+| mc iterative cycle on edits | 201 | 181, every trial falls back | 324 | 24 edits reach cycles |
+| mc iterative occasional cycle | 158 | 136, every trial falls back | 158 | 8 edits reach cycles, 2 cycle detected |
+| mc seeded rand | 10.1 | 11.9 | 5.8 | none |
+| mc seeded rand iterative | 15.7 | 14.8, every trial falls back | 6.1 | none |
+
+The counters behind the times are deterministic. A trial of `mc deep` unwinds
+and replays 46 times without a recorded order and never with one;
+`reverse chain`, 312 times and never. In `mc occasional cycle`, two trials
+rebuilt the dependency index after a fallback before; now none does. In the
+first section, `small cycle` (a self-referencing cell beside the edited ones,
+iteration on) fell back on every edit and now recalculates incrementally.
 
 ## Compatibility and validation
 

@@ -169,12 +169,27 @@ fn settings_written_directly() -> (Model<'static>, Edits) {
     (m, vec![(0, 1, 1)])
 }
 
-fn iteration_enabled() -> (Model<'static>, Edits) {
+/// B1 feeds the cycle in A1: only a new iteration can calculate it.
+fn iteration_edit_reaches_cycle() -> (Model<'static>, Edits) {
     let mut m = new_empty_model();
     m._set("A1", "=A1/2+B1");
     m._set("B1", "10");
     m.set_iterative_calculation(true, 100, 1e-9).unwrap();
     assert!(m.evaluation_report().converged);
+    m._set("B1", "20");
+    (m, vec![(0, 1, 2)])
+}
+
+/// The converged iteration was retired without its report: here by a
+/// crate-internal write that bypasses `set_require_two_iterative_passes`.
+fn iteration_baseline_retired() -> (Model<'static>, Edits) {
+    let mut m = new_empty_model();
+    m._set("A1", "=A1/2+10");
+    m._set("B1", "10");
+    m._set("C1", "=B1*2");
+    m.set_iterative_calculation(true, 100, 1e-9).unwrap();
+    assert!(m.evaluation_report().converged);
+    m.evaluation.require_two_iterative_passes = false;
     m._set("B1", "20");
     (m, vec![(0, 1, 2)])
 }
@@ -329,7 +344,7 @@ fn incremental_reports_recomputed_count_and_index_rebuild() {
 fn each_fallback_reason_is_reported() {
     use IncrementalFallback::*;
     type Setup = fn() -> (Model<'static>, Edits);
-    let cases: [(IncrementalFallback, &str, Setup); 13] = [
+    let cases: [(IncrementalFallback, &str, Setup); 14] = [
         (NotEvaluated, "never evaluated", never_evaluated),
         (UnsuccessfulBaseline, "failed baseline", failed_baseline),
         (ArrayFormulas, "spilling baseline", spilling_baseline),
@@ -346,8 +361,13 @@ fn each_fallback_reason_is_reported() {
         ),
         (
             IterationBaselineUnavailable,
-            "iteration enabled",
-            iteration_enabled,
+            "iteration baseline retired",
+            iteration_baseline_retired,
+        ),
+        (
+            EditsReachCycles,
+            "iteration edit reaches cycle",
+            iteration_edit_reaches_cycle,
         ),
         (
             CycleDetected,
@@ -417,11 +437,7 @@ fn each_fallback_reason_is_reported() {
         assert_eq!(legacy.evaluation_report(), &expected.report, "{name}");
         reported.insert(reason);
     }
-    // `EditsReachCycles` is reserved for scoped iteration and not reported yet.
-    let expected: HashSet<_> = all_fallbacks()
-        .into_iter()
-        .filter(|reason| *reason != EditsReachCycles)
-        .collect();
+    let expected: HashSet<_> = all_fallbacks().into_iter().collect();
     assert_eq!(reported, expected);
 }
 
