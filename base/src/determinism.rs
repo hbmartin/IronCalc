@@ -15,9 +15,25 @@ pub(crate) struct RandomState {
     pub(crate) seed: Option<u64>,
     /// Outermost calculations since the seed was set.
     pub(crate) calculation: u64,
-    /// Draws made so far by the formula running now. Every formula run counts
-    /// its own draws from zero, see `run_top`.
+    /// Draws so far in the current formula or conditional-formatting rule.
     pub(crate) draws: u32,
+}
+
+impl RandomState {
+    /// A rule starts a separate stream under its storage index. Changing
+    /// priority changes when the rule runs without changing its draw keys.
+    pub(crate) fn for_formatting_rule(self, sheet: u32, index: usize) -> Self {
+        let domain = u64::from_le_bytes(*b"CF rule ");
+        let seed = self.seed.map(|seed| {
+            let sheet_seed = mix64(seed ^ domain ^ u64::from(sheet));
+            mix64(sheet_seed ^ index as u64)
+        });
+        Self {
+            seed,
+            draws: 0,
+            ..self
+        }
+    }
 }
 
 /// The splitmix64 increment, `2^64 / φ`.

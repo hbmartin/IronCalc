@@ -75,13 +75,26 @@ impl fmt::Display for OpProduct {
     }
 }
 
-/// List of `errors`
-/// Note that "#ERROR!" and "#N/IMPL!" are not part of the xlsx standard
-///  * "#ERROR!" means there was an error processing the formula (for instance "=A1+")
-///  * "#N/IMPL!" means the formula or feature in Excel but has not been implemented in IronCalc
-///    Note that they are serialized/deserialized by index
-#[derive(Serialize, Deserialize, Encode, Decode, Debug, PartialEq, Eq, Clone)]
-pub enum Error {
+macro_rules! define_errors {
+    ($($variant:ident),+ $(,)?) => {
+        /// Formula errors, serialized and deserialized by variant index.
+        ///
+        /// IronCalc adds two errors to the XLSX standard. `#ERROR!` indicates
+        /// that a formula could not be processed. `#N/IMPL!` indicates that an
+        /// Excel function or feature has yet to be implemented in IronCalc.
+        #[derive(Serialize, Deserialize, Encode, Decode, Debug, PartialEq, Eq, Clone)]
+        pub enum Error {
+            $($variant),+
+        }
+
+        #[cfg(test)]
+        impl Error {
+            pub(crate) const ALL: &'static [Self] = &[$(Self::$variant),+];
+        }
+    };
+}
+
+define_errors! {
     REF,
     NAME,
     VALUE,

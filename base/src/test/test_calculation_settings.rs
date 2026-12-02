@@ -96,9 +96,9 @@ fn fork_copies_fingerprint_and_detects_later_direct_write() {
     let base = converged_cycle();
     let mut fork = base.fork_evaluation_session().unwrap();
     fork.update_cell_with_number(0, 1, 2, 4.0).unwrap();
-    // Iteration is enabled, so this is the full iterative path either way.
     fork.evaluate_incremental_headless(&[(0, 1, 2)]);
     assert!(fork.evaluation_report().converged);
+    assert_eq!(fork._get_text("C1"), "5");
     fork.workbook.settings.iterative_calculation.enabled = false;
     assert!(fork.evaluate_incremental_headless(&[]).is_none());
     assert_eq!(
@@ -119,6 +119,25 @@ fn acyclic_fork_stays_incremental_with_unchanged_settings() {
     fork.update_cell_with_number(0, 1, 1, 2.0).unwrap();
     assert!(fork.evaluate_incremental_headless(&[(0, 1, 1)]).is_some());
     assert_eq!(fork._get_text("B1"), "6");
+}
+
+#[test]
+fn fork_inherits_the_effective_timezone_after_a_direct_settings_write() {
+    let mut source = new_empty_model();
+    // Noon UTC is already the next day in Kiritimati.
+    source.set_calculation_time(Some(1_704_110_400_000));
+    source._set("A1", "=TODAY()");
+    source._set("B1", "=TODAY(\"Pacific/Kiritimati\")");
+    source.calculate().check().unwrap();
+    let expected = source.get_cell_result(0, 1, 1).unwrap();
+    assert_ne!(expected, source.get_cell_result(0, 1, 2).unwrap());
+
+    source.workbook.settings.tz = "Pacific/Kiritimati".to_string();
+    let mut fork = source.fork_evaluation_session().unwrap();
+    fork.calculate().check().unwrap();
+    source.calculate().check().unwrap();
+    assert_eq!(source.get_cell_result(0, 1, 1).unwrap(), expected);
+    assert_eq!(fork.get_cell_result(0, 1, 1).unwrap(), expected);
 }
 
 #[test]

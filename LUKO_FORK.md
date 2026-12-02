@@ -312,8 +312,8 @@ under. After a direct write to `workbook.settings.iterative_calculation` or
 `workbook.settings.date_system`, the next incremental call runs a full
 evaluation (`SettingsChanged`) and `fork_evaluation_session()` refuses the
 baseline until a calculation. Timezone and locale stay setter-only: evaluation
-reads their parsed values, which only their setters update. Range clears keep
-the recorded settings and stay incremental.
+reads their parsed values, which only their setters update. Forks inherit the
+source's effective timezone. Range clears keep the recorded settings.
 
 `set_iterative_calculation_deferred(enabled, maximum_iterations, maximum_change)
 -> Result<bool, ApiError>` stores settings without calculating. Invalid settings
@@ -410,9 +410,12 @@ The calculation number increments once per outermost full or incremental
 calculation (a fallback inside an incremental call takes no second number) and
 restarts at zero whenever a seed is set, even the same one. Reseed per trial to
 make a worker's history irrelevant. Iterative passes repeat their calculation's
-draws; random cells feeding a cycle still report `VolatileCycle`. Draws outside
-a cell's formula, such as conditional-format rules, are numbered in call order
-from the last calculation. `None` restores the platform generator.
+draws. Random cells feeding a cycle still report `VolatileCycle`.
+Conditional-formatting rules use separate streams keyed by the seed, calculation
+number, sheet, and rule's storage index. Draws within a rule are numbered in
+evaluation order, including separate draws for each threshold. Redraws and
+priority changes retain the draw sequence for each rule. `None` restores the
+platform generator.
 
 Both hooks are local runtime options. Setting them invalidates nothing; forks
 inherit them, the seed with its calculation number; loading resets them. They
@@ -469,7 +472,8 @@ formula names are walked from the using cell, at most 64 names deep.
 `complete` is false for INDIRECT, OFFSET, `:` over an expression, `A1#`, calls
 to named functions or LET-bound LAMBDAs, tables, names that are LAMBDAs or
 named functions, name cycles and the depth cap. NOW, TODAY, RAND, RANDBETWEEN,
-RANDARRAY, CELL and INFO set `volatile`. Off-grid references are dropped;
+RANDARRAY, CELL and INFO set `volatile`, including when found in known named
+functions called directly or passed as values. Off-grid references are dropped;
 constants and empty cells have no precedents; a spilled value has its anchor.
 `function_usage()` counts built-in calls by English name in every formula
 cell, as the backend's `distill` walker does: LET counts, LAMBDA and named

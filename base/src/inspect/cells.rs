@@ -144,12 +144,10 @@ impl Model<'_> {
             .is_some_and(|cell| cell.get_formula().is_some()))
     }
 
-    /// Forgets every formula result, so that no result of an earlier
-    /// calculation can be read: formula cells hold
-    /// [`CellResult::NotCalculated`] until the next calculation. The
-    /// calculation is invalidated, so the next one is full, incremental
-    /// calls included. Cells a formula spills into keep their values until
-    /// the next calculation rewrites them.
+    /// Sets scalar formula cells and array formula anchors to
+    /// [`CellResult::NotCalculated`]. Other cells in the spill range keep their
+    /// values until the next calculation rewrites them. The next calculation
+    /// is full, including when requested through the incremental API.
     pub fn clear_formula_results(&mut self) {
         self.forget_formula_values();
         self.invalidate_calculation();

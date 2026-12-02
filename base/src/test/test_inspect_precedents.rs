@@ -342,6 +342,83 @@ fn criteria_ranges_include_the_cells_read_at_shifted_offsets() {
     assert!(!precedents.complete);
 }
 
+#[test]
+fn named_calls_report_body_volatility() {
+    let mut model = new_empty_model();
+    model.add_sheet("Data").unwrap();
+    model
+        .new_named_function(
+            NamedFunctionEntry::new("Roll", "x+RAND()+Sheet1!$B$1")
+                .parameters(vec![NamedFunctionParameter::new("x")]),
+        )
+        .unwrap();
+    model
+        .new_named_function(
+            NamedFunctionEntry::new("Roll", "x*2")
+                .parameters(vec![NamedFunctionParameter::new("x")])
+                .scope(1),
+        )
+        .unwrap();
+    model
+        .new_named_function(
+            NamedFunctionEntry::new("Wrapper", "Roll(x)")
+                .parameters(vec![NamedFunctionParameter::new("x")]),
+        )
+        .unwrap();
+    model
+        .new_named_function(
+            NamedFunctionEntry::new("Counter", "IF(x>0, Counter(x-1), 0)")
+                .parameters(vec![NamedFunctionParameter::new("x")]),
+        )
+        .unwrap();
+
+    model
+        .new_named_function(
+            NamedFunctionEntry::new("Accum", "a+v+RAND()").parameters(vec![
+                NamedFunctionParameter::new("a"),
+                NamedFunctionParameter::new("v"),
+            ]),
+        )
+        .unwrap();
+    model
+        .new_named_function(
+            NamedFunctionEntry::new("FirstValue", "REDUCE(0,v,Accum)")
+                .parameters(vec![NamedFunctionParameter::new("v")]),
+        )
+        .unwrap();
+
+    for (address, formula, sheet, volatile) in [
+        ("H1", "=rOlL(A1)", 0, true),
+        ("H1", "=Wrapper(A1)", 0, true),
+        ("H1", "=REDUCE(0,A1,Accum)", 0, true),
+        ("H1", "=REDUCE(0,A1,Sheet1!Accum)", 0, true),
+        ("H1", "=FirstValue(A1)", 0, true),
+        ("H1", "=Data!Roll(A1)", 0, false),
+        ("H1", "=Counter(A1)", 0, false),
+        ("H1", "=LET(Roll,LAMBDA(x,x*2),Roll(A1))", 0, false),
+        ("Data!H1", "=Sheet1!Roll(A1)", 1, true),
+        ("Data!H1", "=Wrapper(A1)", 1, false),
+    ] {
+        assert_eq!(
+            precedents_of(&mut model, address, formula),
+            Precedents {
+                ranges: vec![cell(sheet, 1, 1)],
+                complete: false,
+                volatile
+            },
+            "{address}: {formula}"
+        );
+    }
+    assert_eq!(
+        precedents_of(
+            &mut model,
+            "H1",
+            "=LET(Accum,LAMBDA(a,v,a+v),REDUCE(0,A1,Accum))"
+        ),
+        complete(vec![cell(0, 1, 1)])
+    );
+}
+
 /// The precedents `incremental::collect` finds, as `precedents` reports them
 fn collected(model: &Model, sheet: u32, row: i32, column: i32) -> (Vec<CellRange>, bool) {
     let formula = model.workbook.worksheets[sheet as usize]
