@@ -2688,17 +2688,8 @@ impl<'a> Model<'a> {
                     self.set_cell_style(sheet, row, column, &style)?;
                 }
             } else {
-                // The list of currencies is '$', '€' and the local currency
-                let mut currencies = vec!["$", "€"];
-                let currency = &self.locale.currency.symbol;
-                if !currencies.iter().any(|e| e == currency) {
-                    currencies.push(currency);
-                }
-
                 //  We try to parse as number
-                if let Ok((v, number_format)) =
-                    parse_formatted_number(&value, &currencies, self.locale, self.date_system())
-                {
+                if let Some((v, number_format)) = self.parse_number_input(&value) {
                     if let Some(num_fmt) = number_format {
                         // Should not apply the format in the following cases:
                         // - we assign a date to already date-formatted cell
@@ -2740,6 +2731,65 @@ impl<'a> Model<'a> {
             }
         }
         Ok(())
+    }
+
+    fn parse_number_input(&self, value: &str) -> Option<(f64, Option<String>)> {
+        let mut currencies = vec!["$", "€"];
+        let currency = &self.locale.currency.symbol;
+        if !currencies.iter().any(|entry| entry == currency) {
+            currencies.push(currency);
+        }
+        parse_formatted_number(value, &currencies, self.locale, self.date_system()).ok()
+    }
+
+    /// Compare a history entry's authored input against current cell content.
+    /// Number formats and calculated formula results do not identify a write.
+    pub(crate) fn cell_matches_input(
+        &mut self,
+        sheet: u32,
+        row: i32,
+        column: i32,
+        input: &str,
+    ) -> Result<bool, String> {
+        let ws = self.workbook.worksheet(sheet)?;
+        let current = ws.cell(row, column);
+        if input.is_empty() {
+            return Ok(matches!(
+                current.as_deref(),
+                None | Some(Cell::EmptyCell { .. })
+            ));
+        }
+        let text_matches = |text: &str| {
+            matches!(current.as_deref(), Some(Cell::SharedString { si, .. })
+                if self.workbook.shared_strings.get(*si as usize).is_some_and(|s| s == text))
+        };
+        if let Some(text) = input.strip_prefix('\'') {
+            return Ok(text_matches(text));
+        }
+        if let Some(formula) = self.formula_without_prefix(input) {
+            let Some(index) = current.as_deref().and_then(Cell::get_formula) else {
+                return Ok(false);
+            };
+            let expected = ws.shared_formulas.get(index as usize).cloned();
+            let parsed = self.parse_cell_formula(sheet, row, column, formula)?;
+            return Ok(expected.is_some_and(|text| text == to_rc_format(&parsed)));
+        }
+        if let Some((number, _)) = self.parse_number_input(input) {
+            return Ok(
+                matches!(current.as_deref(), Some(Cell::NumberCell { v, .. }) if *v == number),
+            );
+        }
+        if let Ok(boolean) = input.to_lowercase().parse::<bool>() {
+            return Ok(
+                matches!(current.as_deref(), Some(Cell::BooleanCell { v, .. }) if *v == boolean),
+            );
+        }
+        if let Some(error) = get_error_by_name(&input.to_uppercase(), self.language) {
+            return Ok(
+                matches!(current.as_deref(), Some(Cell::ErrorCell { ei, .. }) if *ei == error),
+            );
+        }
+        Ok(text_matches(input))
     }
 
     /// Sets an array formula in an area (CSE formula)
@@ -2964,15 +3014,14 @@ impl<'a> Model<'a> {
         Ok(index)
     }
 
-    fn set_cell_with_formula(
+    fn parse_cell_formula(
         &mut self,
         sheet: u32,
         row: i32,
         column: i32,
         formula: &str,
-        style: i32,
-    ) -> Result<i32, String> {
-        let worksheet = self.workbook.worksheet_mut(sheet)?;
+    ) -> Result<Node, String> {
+        let worksheet = self.workbook.worksheet(sheet)?;
         let cell_reference = CellReferenceRC {
             sheet: worksheet.get_name(),
             row,
@@ -2988,6 +3037,18 @@ impl<'a> Model<'a> {
                 _ => parsed_formula = new_parsed_formula,
             }
         }
+        Ok(parsed_formula)
+    }
+
+    fn set_cell_with_formula(
+        &mut self,
+        sheet: u32,
+        row: i32,
+        column: i32,
+        formula: &str,
+        style: i32,
+    ) -> Result<i32, String> {
+        let parsed_formula = self.parse_cell_formula(sheet, row, column, formula)?;
         let static_result = run_static_analysis_on_node(&parsed_formula);
         let is_dynamic = !matches!(static_result, StaticResult::Scalar);
 
@@ -3013,22 +3074,7 @@ impl<'a> Model<'a> {
         width: i32,
         height: i32,
     ) -> Result<i32, String> {
-        let worksheet = self.workbook.worksheet_mut(sheet)?;
-        let cell_reference = CellReferenceRC {
-            sheet: worksheet.get_name(),
-            row,
-            column,
-        };
-        let mut parsed_formula = self.parser.parse(formula, &cell_reference);
-        // If the formula fails to parse try adding a parenthesis
-        // SUM(A1:A3  => SUM(A1:A3)
-        if let Node::ParseErrorKind { .. } = parsed_formula {
-            let new_parsed_formula = self.parser.parse(&format!("{formula})"), &cell_reference);
-            match new_parsed_formula {
-                Node::ParseErrorKind { .. } => {}
-                _ => parsed_formula = new_parsed_formula,
-            }
-        }
+        let parsed_formula = self.parse_cell_formula(sheet, row, column, formula)?;
         let static_result = run_static_analysis_on_node(&parsed_formula);
 
         let formula_index = self.shared_formula_index(sheet, parsed_formula, static_result)?;

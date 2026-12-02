@@ -1024,3 +1024,315 @@ fn undo_of_range_clear_cannot_overwrite_peer_input_with_an_old_spill_child() {
         assert_spill_owners(&model);
     }
 }
+
+fn replay_peer(model: &UserModel<'_>) -> UserModel<'static> {
+    UserModel::from_bytes(&model.to_bytes(), "en").unwrap()
+}
+
+fn paste_cell(model: &mut UserModel<'_>, from: (i32, i32), to: (i32, i32)) {
+    model.set_selected_cell(from.0, from.1).unwrap();
+    let clipboard = model.copy_to_clipboard().unwrap();
+    model.set_selected_cell(to.0, to.1).unwrap();
+    model
+        .paste_from_clipboard(0, clipboard.range, &clipboard.data, false)
+        .unwrap();
+}
+
+#[test]
+fn undo_removes_explicit_spill_blockers_from_paste_and_fill() {
+    for paused in [false, true] {
+        for peer_replaces in [false, true] {
+            for operation in ["csv", "row fill", "column fill", "clipboard", "typing"] {
+                // Clipboard and typing already record a separate vacant write.
+                // Their peer conflict policy is outside this regression.
+                if peer_replaces && matches!(operation, "clipboard" | "typing") {
+                    continue;
+                }
+                let mut raw = new_empty_model();
+                raw._set("A1", "=SEQUENCE(1,4)");
+                raw._set("C2", "x");
+                raw._set("E1", "x");
+                raw.evaluate();
+                let mut model = UserModel::from_model(raw);
+                if paused {
+                    model.pause_evaluation();
+                }
+                let target = if operation == "column fill" { 4 } else { 3 };
+                match operation {
+                    "csv" => {
+                        model.set_selected_cell(1, 3).unwrap();
+                        model.paste_csv_string(&area(1, 3, 1, 1), "25%").unwrap();
+                    }
+                    "row fill" => model.auto_fill_rows(&area(2, 3, 1, 1), 1).unwrap(),
+                    "column fill" => model.auto_fill_columns(&area(1, 5, 1, 1), 4).unwrap(),
+                    "clipboard" => paste_cell(&mut model, (2, 3), (1, 3)),
+                    _ => model.set_user_input(0, 1, 3, "x").unwrap(),
+                }
+                assert_ne!(value(&model, 1, target), target.to_string());
+                model.flush_send_queue();
+                let mut peer = replay_peer(&model);
+                if peer_replaces {
+                    peer.set_user_input(0, 1, target, "42").unwrap();
+                    model
+                        .apply_external_diffs(&peer.flush_send_queue())
+                        .unwrap();
+                }
+                if paused {
+                    peer.pause_evaluation();
+                }
+                model.undo().unwrap();
+                peer.apply_external_diffs(&model.flush_send_queue())
+                    .unwrap();
+
+                if peer_replaces {
+                    for current in [&model, &peer] {
+                        assert_eq!(
+                            current.model.get_cell_value_by_index(0, 1, target).unwrap(),
+                            crate::cell::CellValue::Number(42.0)
+                        );
+                    }
+                } else {
+                    assert_eq!(
+                        value(&model, 1, target),
+                        target.to_string(),
+                        "{operation} paused={paused}"
+                    );
+                    if paused {
+                        peer.evaluate();
+                    }
+                    assert_eq!(value(&peer, 1, target), target.to_string());
+                }
+                assert_spill_owners(&model);
+                assert_spill_owners(&peer);
+            }
+        }
+    }
+}
+
+#[test]
+fn cse_replay_preserves_blockers_and_restores_complete_arrays() {
+    for paused in [false, true] {
+        for blocker in [None, Some(1), Some(4)] {
+            for operation in ["clear contents", "clear all", "paste", "fill"] {
+                let mut raw = new_empty_model();
+                raw.set_user_array_formula(0, 2, 1, 5, 1, "={1,2,3,4,5}")
+                    .unwrap();
+                for c in 1..=5 {
+                    raw.set_user_input(0, 1, c, "x".to_string()).unwrap();
+                }
+                raw._set("F2", "unrelated");
+                raw.evaluate();
+                let mut model = UserModel::from_model(raw);
+                let mut peer = replay_peer(&model);
+                if paused {
+                    model.pause_evaluation();
+                    peer.pause_evaluation();
+                }
+                let range = area(2, 1, 6, 1);
+                match operation {
+                    "clear contents" => model.range_clear_contents(&range).unwrap(),
+                    "clear all" => model.range_clear_all(&range).unwrap(),
+                    "paste" => {
+                        model.set_selected_cell(1, 1).unwrap();
+                        model.set_selected_range(1, 1, 1, 5).unwrap();
+                        let clipboard = model.copy_to_clipboard().unwrap();
+                        model.set_selected_cell(2, 1).unwrap();
+                        model
+                            .paste_from_clipboard(0, clipboard.range, &clipboard.data, false)
+                            .unwrap();
+                    }
+                    _ => model.auto_fill_rows(&area(1, 1, 5, 1), 2).unwrap(),
+                }
+                peer.apply_external_diffs(&model.flush_send_queue())
+                    .unwrap();
+                if let Some(col) = blocker {
+                    peer.set_user_input(0, 2, col, "42").unwrap();
+                    model
+                        .apply_external_diffs(&peer.flush_send_queue())
+                        .unwrap();
+                }
+                for _ in 0..2 {
+                    model.undo().unwrap();
+                    peer.apply_external_diffs(&model.flush_send_queue())
+                        .unwrap();
+                    for current in [&mut model, &mut peer] {
+                        if let Some(col) = blocker {
+                            assert_eq!(value(current, 2, col), "42");
+                            if operation.starts_with("clear") {
+                                assert_eq!(value(current, 2, 6), "unrelated");
+                            }
+                            let ws = current.model.workbook.worksheet(0).unwrap();
+                            for c in 1..=5 {
+                                assert!(!matches!(
+                                    ws.cell(2, c).as_deref(),
+                                    Some(Cell::ArrayFormula { .. } | Cell::SpillCell { .. })
+                                ));
+                            }
+                        } else {
+                            for c in 1..=5 {
+                                assert_eq!(
+                                    value(current, 2, c),
+                                    c.to_string(),
+                                    "operation={operation} paused={paused}"
+                                );
+                            }
+                        }
+                        current.evaluate();
+                        if let Some(col) = blocker {
+                            assert_eq!(value(current, 2, col), "42");
+                        }
+                        assert_spill_owners(current);
+                    }
+                    model.redo().unwrap();
+                    peer.apply_external_diffs(&model.flush_send_queue())
+                        .unwrap();
+                    if let Some(col) = blocker {
+                        for current in [&model, &peer] {
+                            assert_eq!(value(current, 2, col), "42");
+                            if operation.starts_with("clear") {
+                                assert_eq!(value(current, 2, 6), "");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn clear_all_undo_styles_converge_when_peer_input_arrives_in_either_order() {
+    let mut raw = new_empty_model();
+    raw._set("A2", "=SEQUENCE(1,5)");
+    raw.evaluate();
+    let mut model = UserModel::from_model(raw);
+    let range = area(2, 1, 5, 1);
+    model.update_range_style(&range, "font.b", "true").unwrap();
+    model.range_clear_all(&range).unwrap();
+    model.flush_send_queue();
+    let mut peer = replay_peer(&model);
+    peer.set_user_input(0, 2, 4, "42").unwrap();
+    model.pause_evaluation();
+    peer.pause_evaluation();
+    model.undo().unwrap();
+    peer.apply_external_diffs(&model.flush_send_queue())
+        .unwrap();
+    model
+        .apply_external_diffs(&peer.flush_send_queue())
+        .unwrap();
+    for current in [&mut model, &mut peer] {
+        assert_eq!(value(current, 2, 4), "42");
+        assert_eq!(value(current, 2, 1), "1");
+        current.evaluate();
+        assert_eq!(value(current, 2, 1), "#SPILL!");
+        for c in 1..=5 {
+            assert!(
+                current.get_cell_style(0, 2, c).unwrap().font.b,
+                "column={c}"
+            );
+        }
+    }
+}
+
+#[test]
+fn remerge_without_cell_diffs_retires_live_spill_children_on_both_models() {
+    let mut model = UserModel::from_model(new_empty_model());
+    let merge = area(2, 3, 2, 1);
+    model.merge_cells(&merge).unwrap();
+    model.set_user_input(0, 2, 1, "=SEQUENCE(1,5)").unwrap();
+    model.pause_evaluation();
+    model.unmerge_cells(&merge).unwrap();
+    model.evaluate();
+    assert_eq!(value(&model, 2, 4), "4");
+    model.flush_send_queue();
+    let mut peer = replay_peer(&model);
+    peer.pause_evaluation();
+    model.undo().unwrap();
+    peer.apply_external_diffs(&model.flush_send_queue())
+        .unwrap();
+    for current in [&mut model, &mut peer] {
+        assert_eq!(current.get_merged_cells(0).unwrap().len(), 1);
+        assert_eq!(value(current, 2, 1), "1");
+        assert_eq!(value(current, 2, 4), "");
+        assert_spill_owners(current);
+        current.evaluate();
+        assert_eq!(value(current, 2, 1), "#SPILL!");
+    }
+}
+
+#[test]
+fn retired_spill_children_cannot_replay_stale_dynamic_links() {
+    let mut raw = new_empty_model();
+    raw._set("Z1", "https://old.example");
+    raw._set("C2", "=HYPERLINK($Z$1,\"linked\")");
+    raw._set("A1", "=SEQUENCE(1,5)");
+    raw.evaluate();
+    let mut model = UserModel::from_model(raw);
+    paste_cell(&mut model, (2, 3), (1, 3));
+    model.flush_send_queue();
+    let mut peer = replay_peer(&model);
+    peer.set_user_input(0, 1, 1, "42").unwrap();
+    peer.set_user_input(0, 1, 26, "https://new.example")
+        .unwrap();
+    model
+        .apply_external_diffs(&peer.flush_send_queue())
+        .unwrap();
+    model.pause_evaluation();
+    model.undo().unwrap();
+    model.redo().unwrap();
+    assert!(!model.model.links.contains_key(&(0, 1, 3)));
+    assert!(model.model.links.contains_key(&(0, 2, 3)));
+    model.evaluate();
+    assert_eq!(
+        model.model.links.get(&(0, 1, 3)),
+        Some(&Link::External {
+            target: "https://new.example".into(),
+            tooltip: None,
+        })
+    );
+}
+
+#[test]
+fn cse_replacement_undo_restores_children_from_new_and_legacy_diffs() {
+    for legacy in [false, true] {
+        let mut raw = new_empty_model();
+        raw.set_user_array_formula(0, 2, 1, 3, 1, "={1,2,3}")
+            .unwrap();
+        raw.evaluate();
+        let mut model = UserModel::from_model(raw);
+        model
+            .set_user_array_formula(0, 2, 1, 3, 1, "={4,5,6}")
+            .unwrap();
+        if legacy {
+            let diffs = &mut model.history.undo_stack.last_mut().unwrap().diffs;
+            let Diff::SetArrayValue { old_values, .. } = &mut diffs[0] else {
+                panic!("expected array history");
+            };
+            old_values[0][1..].fill(None);
+        }
+        model.flush_send_queue();
+        let mut peer = replay_peer(&model);
+        model.pause_evaluation();
+        peer.pause_evaluation();
+        model.undo().unwrap();
+        peer.apply_external_diffs(&model.flush_send_queue())
+            .unwrap();
+        assert_spill_owners(&model);
+        assert_spill_owners(&peer);
+        assert_eq!(value(&model, 2, 3), "3");
+        assert!(matches!(
+            peer.model
+                .workbook
+                .worksheet(0)
+                .unwrap()
+                .cell(2, 3)
+                .as_deref(),
+            Some(Cell::SpillCell { a: (2, 1), .. })
+        ));
+        if !legacy {
+            assert_eq!(value(&peer, 2, 3), "3");
+        }
+        peer.evaluate();
+        assert_eq!(value(&peer, 2, 3), "3");
+    }
+}

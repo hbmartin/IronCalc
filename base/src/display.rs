@@ -252,6 +252,7 @@ pub(crate) struct MutationJournal {
     history: bool,
     content_written: bool,
     replaying: bool,
+    previous_merges: HashMap<u32, Vec<MergedCell>>,
     protected_scalar_anchors: HashSet<Position>,
     ownership_groups: HashMap<(Position, i32, i32), bool>,
 }
@@ -489,13 +490,18 @@ impl Model<'_> {
         if self.workbook.worksheet(sheet)?.merged_cells == merges {
             return Ok(false);
         }
+        let ws = self.workbook.worksheet_mut(sheet)?;
+        let previous = std::mem::replace(&mut ws.merged_cells, merges);
         if let Some(journal) = &self.evaluation.display.journal {
-            journal
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .content_written = true;
+            let mut records = journal.lock().unwrap_or_else(|e| e.into_inner());
+            records.content_written = true;
+            if records.replaying {
+                records
+                    .previous_merges
+                    .entry(ws.sheet_id)
+                    .or_insert(previous);
+            }
         }
-        self.workbook.worksheet_mut(sheet)?.merged_cells = merges;
         self.invalidate_calculation();
         Ok(true)
     }
@@ -943,20 +949,19 @@ impl Model<'_> {
         let mut anchors = HashSet::new();
         let mut old_extents = Vec::new();
         let mut children = Vec::new();
+        let previous_merges;
         {
-            let records = journal.lock().unwrap_or_else(|e| e.into_inner());
-            if !records.replaying || records.cells.is_empty() {
+            let mut records = journal.lock().unwrap_or_else(|e| e.into_inner());
+            if !records.replaying
+                || (records.cells.is_empty() && records.previous_merges.is_empty())
+            {
                 return;
             }
+            previous_merges = std::mem::take(&mut records.previous_merges);
             let sheets = sheets.get_or_init(|| self.display_sheets());
             for (&p, entry) in &records.cells {
                 let current = sheets.cell(self, p);
-                if let Some(Cell::ArrayFormula {
-                    r,
-                    kind: ArrayKind::Dynamic,
-                    ..
-                }) = entry.before.as_ref()
-                {
+                if let Some(Cell::ArrayFormula { r, .. }) = entry.before.as_ref() {
                     old_extents.push((p, *r));
                 }
                 for cell in entry.before.iter().chain(current.as_deref()) {
@@ -970,26 +975,59 @@ impl Model<'_> {
             }
         }
         let sheets = sheets.get_or_init(|| self.display_sheets());
+        for (id, previous) in previous_merges {
+            let Some(sheet) = sheets.index(id) else {
+                continue;
+            };
+            let ws = &self.workbook.worksheets[sheet];
+            let key = |m: &MergedCell| (m.row, m.column, m.width, m.height);
+            let previous: HashSet<_> = previous.iter().map(key).collect();
+            for merge in ws
+                .merged_cells
+                .iter()
+                .filter(|m| !previous.contains(&key(m)))
+            {
+                for row in merge.row..=merge.last_row() {
+                    for (_, cell) in
+                        ws.sheet_data
+                            .cells_in_row_between(row, merge.column, merge.last_column())
+                    {
+                        if let Cell::SpillCell { a, .. } = &*cell {
+                            if matches!(
+                                ws.cell(a.0, a.1).as_deref(),
+                                Some(Cell::ArrayFormula {
+                                    kind: ArrayKind::Dynamic,
+                                    ..
+                                })
+                            ) {
+                                anchors.insert((id, a.0, a.1));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let _writes = self.observe_writes(WriteIntent::PreserveOwner);
         for p @ (id, row, column) in anchors {
             let Some(sheet) = sheets.index(id) else {
                 continue;
             };
             let ws = &mut self.workbook.worksheets[sheet];
-            let extent = match ws.cell(row, column).as_deref() {
-                Some(Cell::ArrayFormula {
-                    kind: ArrayKind::Dynamic,
-                    r,
-                    ..
-                }) => *r,
+            let (extent, kind) = match ws.cell(row, column).as_deref() {
+                Some(Cell::ArrayFormula { kind, r, .. }) => (*r, kind.clone()),
                 _ => continue,
             };
-            if !complete_spill(p, extent, |r, c| {
-                ws.merged_cell_containing(r, c).is_none()
-                    && matches!(ws.cell(r, c).as_deref(), Some(Cell::SpillCell { a, .. }) if *a == (row, column))
-            }) {
+            if ws.merge_intersects_spill_children(row, column, extent)
+                || !complete_spill(
+                    p,
+                    extent,
+                    |r, c| matches!(ws.cell(r, c).as_deref(), Some(Cell::SpillCell { a, .. }) if *a == (row, column)),
+                )
+            {
                 ws.clear_spill_children((row, column), extent);
-                if let Some(Cell::ArrayFormula { r, .. }) = ws.cell_mut(row, column) {
+                if kind == ArrayKind::Cse {
+                    let _ = ws.cell_clear_contents(row, column);
+                } else if let Some(Cell::ArrayFormula { r, .. }) = ws.cell_mut(row, column) {
                     *r = (1, 1);
                 }
             }
@@ -1171,7 +1209,12 @@ impl Model<'_> {
         records.protected_scalar_anchors = protected;
     }
 
-    pub(crate) fn apply_display_delta(&mut self, delta: &DisplayDelta, undo: bool) {
+    pub(crate) fn apply_display_delta(
+        &mut self,
+        delta: &DisplayDelta,
+        undo: bool,
+        skips: impl Fn(u32, i32, i32) -> bool,
+    ) {
         if delta.cells.is_empty() && delta.links.is_empty() {
             return;
         }
@@ -1215,7 +1258,7 @@ impl Model<'_> {
             let Some(sheet) = sheets.index(key.0) else {
                 continue;
             };
-            if protected.contains(key) {
+            if protected.contains(key) || skips(sheet as u32, key.1, key.2) {
                 continue;
             }
             let ws = &self.workbook.worksheets[sheet];
@@ -1259,41 +1302,46 @@ impl Model<'_> {
 
         // A rectangle is eligible only when each child survives or will be
         // restored to this owner. Check the proposed writes before publishing any.
-        let mut blocked = HashSet::new();
-        if eligible.iter().any(|(_, _, target)| matches!(target,
-            Some(CachedCell::Formula(_, Some((ArrayKind::Dynamic, extent)))) if *extent != (1, 1)
-        )) {
-            let proposed: HashMap<_, _> = eligible.iter().map(|(p, _, target)| (*p, *target)).collect();
+        let mut blocked = HashMap::new();
+        if eligible.iter().any(|(_, _, target)| {
+            matches!(target,
+                Some(CachedCell::Formula(_, Some((_, extent)))) if *extent != (1, 1)
+            )
+        }) {
+            let proposed: HashMap<_, _> = eligible
+                .iter()
+                .map(|(p, _, target)| (*p, *target))
+                .collect();
             for &(key, sheet, target) in &eligible {
-                let Some(CachedCell::Formula(_, Some((ArrayKind::Dynamic, extent)))) = target else {
+                let Some(CachedCell::Formula(_, Some((kind, extent)))) = target else {
                     continue;
                 };
-                if !complete_spill(key, *extent, |r, c| {
-                    let ws = &self.workbook.worksheets[sheet];
-                    if ws.merged_cell_containing(r, c).is_some() {
-                        return false;
-                    }
-                    let child = (key.0, r, c);
-                    if let Some(target) = proposed.get(&child) {
-                        matches!(target, Some(CachedCell::Spill(Cell::SpillCell { a, .. })) if *a == (key.1, key.2))
-                    } else {
-                        matches!(ws.cell(r, c).as_deref(), Some(Cell::SpillCell { a, .. }) if *a == (key.1, key.2))
-                    }
-                }) {
-                    blocked.insert(key);
+                let ws = &self.workbook.worksheets[sheet];
+                if ws.merge_intersects_spill_children(key.1, key.2, *extent)
+                    || !complete_spill(key, *extent, |r, c| {
+                        let child = (key.0, r, c);
+                        if let Some(target) = proposed.get(&child) {
+                            matches!(target, Some(CachedCell::Spill(Cell::SpillCell { a, .. })) if *a == (key.1, key.2))
+                        } else {
+                            matches!(ws.cell(r, c).as_deref(), Some(Cell::SpillCell { a, .. }) if *a == (key.1, key.2))
+                        }
+                    })
+                {
+                    blocked.insert(key, kind);
                 }
             }
         }
 
         for (key, sheet, target) in eligible {
             match target {
-                Some(CachedCell::Formula(value, Some((ArrayKind::Dynamic, _)))) if blocked.contains(&key) => {
+                Some(CachedCell::Formula(value, Some((ArrayKind::Dynamic, _)))) if blocked.contains_key(&key) => {
                     self.restore_cached_cell(sheet as u32, key.1, key.2, &CachedCell::Formula(
                         value.clone(), Some((ArrayKind::Dynamic, (1, 1)))
                     ));
                 }
-                Some(CachedCell::Spill(Cell::SpillCell { a, .. })) if !self.workbook.worksheets[sheet]
-                    .cell(a.0, a.1)
+                Some(CachedCell::Formula(_, Some((ArrayKind::Cse, _)))) if blocked.contains_key(&key) => {}
+                Some(CachedCell::Spill(Cell::SpillCell { a, .. })) if blocked.contains_key(&(key.0, a.0, a.1))
+                    || !self.workbook.worksheets[sheet].cell(a.0, a.1)
                     .is_some_and(|anchor| matches!(&*anchor,
                         Cell::ArrayFormula { r, .. } if spill_contains(*a, *r, (key.1, key.2))
                     )) => {}
@@ -1310,12 +1358,19 @@ impl Model<'_> {
             }
         }
         for (key, before, after) in &delta.links {
-            if protected.contains(key) {
+            if protected.contains(key)
+                || blocked
+                    .get(key)
+                    .is_some_and(|kind| **kind == ArrayKind::Cse)
+            {
                 continue;
             }
             let Some(sheet) = sheets.index(key.0) else {
                 continue;
             };
+            if skips(sheet as u32, key.1, key.2) {
+                continue;
+            }
             let position = (sheet as u32, key.1, key.2);
             if let Some(link) = if undo { before } else { after } {
                 if self.workbook.worksheets[sheet]
@@ -1830,15 +1885,21 @@ impl DisplayDelta {
         }
 
         let mut affected = affected.into_iter();
+        let link_positions: HashSet<_> = self.links.iter().map(|(p, _, _)| *p).collect();
+        let mut removed_links = HashSet::new();
         self.cells.retain(|(position, _, _)| {
             let remove = affected.next().unwrap_or_default() || retired.contains(position);
             if remove {
                 self.owners.remove(position);
+                if link_positions.contains(position) {
+                    removed_links.insert(*position);
+                }
             }
             !remove
         });
-        self.links
-            .retain(|(p, _, _)| !conflicts.contains(*p) && !retired.contains(p));
+        self.links.retain(|(p, _, _)| {
+            !conflicts.contains(*p) && !retired.contains(p) && !removed_links.contains(p)
+        });
     }
 
     pub(crate) fn intersects(&self, conflicts: &DisplayConflicts) -> bool {
@@ -2000,7 +2061,7 @@ mod ownership_tests {
                     ..Default::default()
                 };
                 let before = raw.to_bytes();
-                raw.apply_display_delta(&delta, undo);
+                raw.apply_display_delta(&delta, undo, |_, _, _| false);
                 assert_eq!(raw.to_bytes(), before);
             }
         }
@@ -2022,9 +2083,9 @@ mod ownership_tests {
                 ..Default::default()
             };
             let before = raw.to_bytes();
-            raw.apply_display_delta(&delta, !undo);
+            raw.apply_display_delta(&delta, !undo, |_, _, _| false);
             assert_eq!(raw.to_bytes(), before);
-            raw.apply_display_delta(&delta, undo);
+            raw.apply_display_delta(&delta, undo, |_, _, _| false);
             assert!(!matches!(
                 raw.workbook.worksheets[0].cell(1, 2).as_deref(),
                 Some(Cell::SpillCell { .. })
@@ -2055,7 +2116,7 @@ mod ownership_tests {
                 ..Default::default()
             };
             let bytes = raw.to_bytes();
-            raw.apply_display_delta(&delta, undo);
+            raw.apply_display_delta(&delta, undo, |_, _, _| false);
             assert_eq!(raw.to_bytes(), bytes);
             assert_eq!(raw.links.get(&(0, 1, 1)), Some(&link));
         }

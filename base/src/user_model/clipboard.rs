@@ -64,7 +64,7 @@ pub(super) struct ClipboardPastePlan {
 /// Encoded ordinary array edits omit transient children; clipboard history
 /// captures whole groups so a paused undo can restore their original ownership.
 pub(super) enum SpillCapture {
-    Omit,
+    OmitDynamic,
     Preserve,
 }
 
@@ -1081,8 +1081,10 @@ impl<'a> UserModel<'a> {
                 (area.column..area.column + area.width)
                     .map(|c| {
                         let cell = ws.cell(r, c).map(Cow::into_owned);
-                        if matches!(spills, SpillCapture::Omit)
-                            && matches!(cell, Some(Cell::SpillCell { .. }))
+                        if matches!(spills, SpillCapture::OmitDynamic)
+                            && matches!(&cell, Some(Cell::SpillCell { a, .. })
+                                if matches!(ws.cell(a.0, a.1).as_deref(),
+                                    Some(Cell::ArrayFormula { kind: ArrayKind::Dynamic, .. })))
                         {
                             None
                         } else {
