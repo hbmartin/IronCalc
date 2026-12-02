@@ -315,6 +315,33 @@ fn dynamic_constructs_mark_incomplete() {
     );
 }
 
+#[test]
+fn criteria_ranges_include_the_cells_read_at_shifted_offsets() {
+    let mut model = new_empty_model();
+    let precedents = precedents_of(&mut model, "D1", "=SUMIF(B1,1,C1:C2)");
+    assert!(precedents.complete);
+    assert!(precedents.ranges.iter().any(|range| {
+        range.contains(CellReferenceIndex {
+            sheet: 0,
+            row: 2,
+            column: 2,
+        })
+    }));
+
+    let precedents = precedents_of(&mut model, "D1", "=SUMIF(XFC1,1,A2:C2)");
+    assert!(precedents.complete);
+    assert!(precedents.ranges.iter().any(|range| {
+        range.contains(CellReferenceIndex {
+            sheet: 0,
+            row: 1,
+            column: crate::constants::LAST_COLUMN,
+        })
+    }));
+
+    let precedents = precedents_of(&mut model, "D1", "=LET(r,B1,SUMIF(r,1,C1:C2))");
+    assert!(!precedents.complete);
+}
+
 /// The precedents `incremental::collect` finds, as `precedents` reports them
 fn collected(model: &Model, sheet: u32, row: i32, column: i32) -> (Vec<CellRange>, bool) {
     let formula = model.workbook.worksheets[sheet as usize]
@@ -323,8 +350,8 @@ fn collected(model: &Model, sheet: u32, row: i32, column: i32) -> (Vec<CellRange
         .get_formula()
         .unwrap();
     let node = &model.parsed_formulas[sheet as usize][formula as usize].0;
-    let mut refs = Vec::new();
-    let dynamic = collect(node, (sheet, row, column), &mut refs);
+    let dependencies = collect(model, node, (sheet, row, column));
+    let dynamic = dependencies.volatile || dependencies.unresolved;
     let on_grid = |r: &CellRange| {
         (r.sheet as usize) < model.workbook.worksheets.len()
             && r.first_row >= 1
@@ -332,7 +359,8 @@ fn collected(model: &Model, sheet: u32, row: i32, column: i32) -> (Vec<CellRange
             && r.first_column >= 1
             && r.last_column <= 16_384
     };
-    let mut ranges: Vec<CellRange> = refs
+    let mut ranges: Vec<CellRange> = dependencies
+        .refs
         .into_iter()
         .map(|r| match r {
             Ref::Cell(s, r, c) => cell(s, r, c),

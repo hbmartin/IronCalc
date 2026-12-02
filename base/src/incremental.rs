@@ -1,9 +1,11 @@
 //! Conservative dependency invalidation, adapted from upstream PR #1435.
 //! Demand evaluation decides runtime cycles; range edges never imply a cycle.
 use crate::{
-    evaluation::{scalar_calculation_cell, IterationBaseline, KeyBuild},
+    constants::{LAST_COLUMN, LAST_ROW},
+    evaluation::{scalar_calculation_cell, FormulaIdentity, IterationBaseline, KeyBuild},
     expressions::{parser::Node, types::CellReferenceIndex},
     functions::Function,
+    inspect::for_each_child,
     model::Model,
     types::{
         CalculationFailure, CalculationOutcome, CalculationPath, CalculationReport,
@@ -152,7 +154,8 @@ pub(crate) struct DependencyIndex {
     by_column: HashMap<(u32, i32), IntervalIndex>,
     wide: Vec<(Rectangle, usize)>,
     ranges: Vec<Vec<Key>>,
-    volatile: HashSet<Key>,
+    always_dirty: HashSet<Key>,
+    has_unresolved_reads: bool,
     has_arrays: bool,
 }
 pub(crate) fn is_volatile(kind: &Function) -> bool {
@@ -168,17 +171,10 @@ pub(crate) fn is_volatile(kind: &Function) -> bool {
         )
 }
 
-/// Collects what a formula at `cell` refers to. Returns true when the
-/// references can only be known by evaluating (the formula is volatile).
-pub(crate) fn collect(node: &Node, cell: Key, refs: &mut Vec<Ref>) -> bool {
-    let (row0, column0) = (cell.1, cell.2);
-    let many = |nodes: &[Node], refs: &mut Vec<Ref>| {
-        let mut volatile = false;
-        for n in nodes {
-            volatile |= collect(n, cell, refs);
-        }
-        volatile
-    };
+/// A cell or rectangle written directly in the formula.
+fn static_reference(node: &Node, (_, row0, column0): Key) -> Option<Ref> {
+    let row_at = |row, absolute| if absolute { row } else { row + row0 };
+    let col_at = |column, absolute| if absolute { column } else { column + column0 };
     match node {
         Node::ReferenceKind {
             sheet_index,
@@ -187,89 +183,183 @@ pub(crate) fn collect(node: &Node, cell: Key, refs: &mut Vec<Ref>) -> bool {
             row,
             column,
             ..
-        } => {
-            let r = if *absolute_row { *row } else { row + row0 };
-            let c = if *absolute_column {
-                *column
-            } else {
-                column + column0
-            };
-            refs.push(Ref::Cell(*sheet_index, r, c));
-            false
-        }
+        } => Some(Ref::Cell(
+            *sheet_index,
+            row_at(*row, *absolute_row),
+            col_at(*column, *absolute_column),
+        )),
         Node::RangeKind {
             sheet_index,
             absolute_row1,
             absolute_column1,
-            row1,
-            column1,
             absolute_row2,
             absolute_column2,
+            row1,
+            column1,
             row2,
             column2,
             ..
         } => {
-            let r1 = if *absolute_row1 { *row1 } else { row1 + row0 };
-            let r2 = if *absolute_row2 { *row2 } else { row2 + row0 };
-            let c1 = if *absolute_column1 {
-                *column1
-            } else {
-                column1 + column0
-            };
-            let c2 = if *absolute_column2 {
-                *column2
-            } else {
-                column2 + column0
-            };
-            refs.push(Ref::Range(
+            let r1 = row_at(*row1, *absolute_row1);
+            let r2 = row_at(*row2, *absolute_row2);
+            let c1 = col_at(*column1, *absolute_column1);
+            let c2 = col_at(*column2, *absolute_column2);
+            Some(Ref::Range(
                 *sheet_index,
                 r1.min(r2),
                 c1.min(c2),
                 r1.max(r2),
                 c1.max(c2),
-            ));
-            false
+            ))
         }
-        Node::OpRangeKind { left, right } => {
-            // A1:INDEX(...) is only known when evaluated
-            collect(left, cell, refs);
-            collect(right, cell, refs);
-            true
-        }
-        Node::OpConcatenateKind { left, right }
-        | Node::OpSumKind { left, right, .. }
-        | Node::OpProductKind { left, right, .. }
-        | Node::OpPowerKind { left, right }
-        | Node::CompareKind { left, right, .. } => {
-            let a = collect(left, cell, refs);
-            collect(right, cell, refs) || a
-        }
-        Node::FunctionKind { kind, args } => many(args, refs) || is_volatile(kind),
-        Node::LambdaDefKind { body, .. } => collect(body, cell, refs),
-        Node::LambdaCallKind { lambda, args } => {
-            let a = collect(lambda, cell, refs);
-            many(args, refs) || a
-        }
-        Node::NamedFunctionKind { args, .. } => {
-            many(args, refs);
-            true
-        }
-        // A name or table may point anywhere, and can change
-        Node::DefinedNameKind { .. } | Node::TableNameKind(_) => true,
-        Node::ImplicitIntersection { child, .. }
-        | Node::SpillRangeOperator { child }
-        | Node::UnaryKind { right: child, .. } => collect(child, cell, refs),
-        Node::BooleanKind(_)
-        | Node::NumberKind(_)
-        | Node::StringKind(_)
-        | Node::WrongReferenceKind { .. }
-        | Node::WrongRangeKind { .. }
-        | Node::ArrayKind(_)
-        | Node::NamedVariableKind { .. }
-        | Node::ErrorKind(_)
-        | Node::ParseErrorKind { .. }
-        | Node::EmptyArgKind => false,
+        _ => None,
     }
+}
+
+impl Ref {
+    pub(crate) fn bounds(&self) -> Rectangle {
+        match *self {
+            Ref::Cell(s, r, c) => (s, r, c, r, c),
+            Ref::Range(s, r1, c1, r2, c2) => (s, r1, c1, r2, c2),
+        }
+    }
+}
+
+/// The conditional aggregates walk the driving range and read each criteria
+/// range at the same offsets. Their reads may extend past a criteria range's
+/// written bounds. Add that footprint when the inputs are direct references;
+/// return true if the footprint needs runtime information.
+pub(crate) fn criteria_reads(
+    kind: &Function,
+    args: &[Node],
+    cell: Key,
+    mut add: impl FnMut(Ref),
+) -> bool {
+    let (driver, first, step) = match kind {
+        Function::Countifs if args.len() >= 4 && args.len().is_multiple_of(2) => (0, 2, 2),
+        Function::Sumif | Function::Averageif if args.len() == 3 => (2, 0, 3),
+        Function::Sumifs | Function::Averageifs | Function::Minifs | Function::Maxifs
+            if args.len() >= 3 && !args.len().is_multiple_of(2) =>
+        {
+            (0, 1, 2)
+        }
+        _ => return false,
+    };
+    let Some(driving_range) = static_reference(&args[driver], cell) else {
+        return true;
+    };
+    let (driver_sheet, top, left, bottom, right) = driving_range.bounds();
+    let clips_to_used_area =
+        (top == 1 && bottom == LAST_ROW) || (left == 1 && right == LAST_COLUMN);
+    let mut unresolved = false;
+    for criteria_range in args[first..].iter().step_by(step) {
+        if let Some(reference) = static_reference(criteria_range, cell) {
+            let (sheet, r1, c1, r2, c2) = reference.bounds();
+            // The driving sheet's used area limits the reads in other
+            // sheets and can grow after an edit outside the written ranges.
+            unresolved |= clips_to_used_area && sheet != driver_sheet;
+            let first_row = r1.max(1);
+            let first_column = c1.max(1);
+            let last_row = (r1 + (bottom - top)).min(LAST_ROW);
+            let last_column = (c1 + (right - left)).min(LAST_COLUMN);
+            if (last_row > r2 || last_column > c2)
+                && first_row <= last_row
+                && first_column <= last_column
+            {
+                add(Ref::Range(
+                    sheet,
+                    first_row,
+                    first_column,
+                    last_row,
+                    last_column,
+                ));
+            }
+        } else {
+            unresolved = true;
+        }
+    }
+    unresolved
+}
+
+#[derive(Default)]
+pub(crate) struct FormulaDependencies {
+    pub(crate) refs: Vec<Ref>,
+    pub(crate) volatile: bool,
+    pub(crate) unresolved: bool,
+}
+
+/// Collects the formula's statically bounded reads separately from either
+/// reason the formula must run again on every calculation.
+pub(crate) fn collect(model: &Model<'_>, node: &Node, cell: Key) -> FormulaDependencies {
+    let mut dependencies = FormulaDependencies::default();
+    collect_node(model, node, cell, &mut Vec::new(), &mut dependencies);
+    dependencies
+}
+
+fn collect_node<'n>(
+    model: &Model<'_>,
+    node: &'n Node,
+    cell: Key,
+    bound: &mut Vec<&'n str>,
+    dependencies: &mut FormulaDependencies,
+) {
+    if let Some(reference) = static_reference(node, cell) {
+        dependencies.refs.push(reference);
+        return;
+    }
+    match node {
+        Node::FunctionKind {
+            kind: Function::Let,
+            args,
+        } if args.len() >= 3 && !args.len().is_multiple_of(2) => {
+            let depth = bound.len();
+            let (bindings, body) = args.split_at(args.len() - 1);
+            for [variable, value] in bindings.as_chunks::<2>().0 {
+                if let Node::NamedVariableKind { name, .. } = variable {
+                    bound.push(name);
+                }
+                collect_node(model, value, cell, bound, dependencies);
+            }
+            collect_node(model, &body[0], cell, bound, dependencies);
+            bound.truncate(depth);
+            return;
+        }
+        Node::LambdaDefKind { parameters, body } => {
+            let depth = bound.len();
+            bound.extend(parameters.iter().map(|parameter| parameter.name.as_str()));
+            collect_node(model, body, cell, bound, dependencies);
+            bound.truncate(depth);
+            return;
+        }
+        Node::FunctionKind { kind, args } => {
+            if matches!(kind, Function::Indirect | Function::Offset) {
+                dependencies.unresolved = true;
+            } else {
+                dependencies.volatile |= is_volatile(kind);
+            }
+            dependencies.unresolved |= criteria_reads(kind, args, cell, |reference| {
+                dependencies.refs.push(reference)
+            });
+        }
+        Node::OpRangeKind { .. }
+        | Node::SpillRangeOperator { .. }
+        | Node::NamedFunctionKind { .. }
+        | Node::DefinedNameKind { .. }
+        | Node::TableNameKind(_) => dependencies.unresolved = true,
+        Node::NamedVariableKind { name, id: None }
+            if !model.parsed_named_functions.is_empty() && !bound.contains(&name.as_str()) =>
+        {
+            // A free variable may be a named function passed as a value, e.g.
+            // REDUCE(0, A1, MyFn). Its body may read cells absent from the call.
+            dependencies.unresolved |= model
+                .get_parsed_named_function(name, Some(cell.0))
+                .is_some();
+        }
+        _ => {}
+    }
+    for_each_child(node, &mut |child| {
+        collect_node(model, child, cell, bound, dependencies)
+    });
 }
 
 // A balanced immutable interval tree. Each node caches its subtree's maximum
@@ -373,7 +463,7 @@ impl DependencyIndex {
     /// The plan for `edits`, sorted but possibly repeated: the formulas that
     /// depend on an edit or on a volatile formula, or are one.
     fn plan(&self, edits: &[Key]) -> RecalcPlan {
-        let seeds = edits.iter().chain(&self.volatile).copied();
+        let seeds = edits.iter().chain(&self.always_dirty).copied();
         let mut dirty: Vec<Key> = self
             .downstream(seeds)
             .into_iter()
@@ -419,12 +509,13 @@ impl Model<'_> {
                     continue;
                 };
                 let key = (sheet as u32, row, column);
-                let mut refs = Vec::new();
-                if collect(node, key, &mut refs) {
-                    index.volatile.insert(key);
+                let dependencies = collect(self, node, key);
+                if dependencies.volatile || dependencies.unresolved {
+                    index.always_dirty.insert(key);
                 }
+                index.has_unresolved_reads |= dependencies.unresolved;
                 index.formulas.insert(key, Arc::clone(node));
-                for reference in refs {
+                for reference in dependencies.refs {
                     match reference {
                         Ref::Cell(s, r, c) => {
                             index.by_cell.entry((s, r, c)).or_default().push(key);
@@ -671,12 +762,10 @@ impl Model<'_> {
             }
         };
         let dirty = &plan.dirty;
-        // With iteration enabled, the baseline is the converged iteration:
-        // it stands only if no cycle has a dirty input or result.
         let iteration = self.iteration_baseline();
         if let Some(baseline) = &iteration {
-            if self.edits_reach_cycles(&index, baseline, dirty) {
-                return Err(self.fall_back(IncrementalFallback::EditsReachCycles, Some(index)));
+            if let Some(reason) = self.iteration_fallback(&index, baseline, &plan) {
+                return Err(self.fall_back(reason, Some(index)));
             }
         }
         for cell in dirty {
@@ -760,6 +849,46 @@ impl Model<'_> {
             .cloned()
     }
 
+    fn iteration_fallback(
+        &mut self,
+        index: &Arc<DependencyIndex>,
+        baseline: &Arc<IterationBaseline>,
+        plan: &RecalcPlan,
+    ) -> Option<IncrementalFallback> {
+        if baseline.members.is_empty() {
+            return None;
+        }
+        // A deleted cycle member is still in the edits, even when it no longer
+        // contributes to the dirty formula set.
+        if plan
+            .edits
+            .iter()
+            .any(|key| baseline.members.binary_search(key).is_ok())
+            || self.edits_reach_cycles(index, baseline, &plan.dirty)
+        {
+            return Some(IncrementalFallback::EditsReachCycles);
+        }
+        // A formula that no longer reads a cycle can disappear from its
+        // downstream graph. An unresolved reader can enter the cycle through
+        // a different member without any change to the cycle's own inputs.
+        let topology_changed = plan.edits.iter().any(|&(sheet, row, column)| {
+            let original = baseline
+                .formulas
+                .binary_search_by_key(&(sheet, row, column), |&(key, _)| key)
+                .ok()
+                .map(|position| baseline.formulas[position].1);
+            let current = self
+                .workbook
+                .worksheets
+                .get(sheet as usize)
+                .and_then(|worksheet| worksheet.cell(row, column))
+                .and_then(|cell| FormulaIdentity::of(&cell));
+            original != current
+        });
+        (index.has_unresolved_reads || topology_changed)
+            .then_some(IncrementalFallback::IterationReuseUnsafe)
+    }
+
     /// Whether a dirty cell is on a cycle of `baseline` or downstream of one.
     fn edits_reach_cycles(
         &mut self,
@@ -767,9 +896,6 @@ impl Model<'_> {
         baseline: &Arc<IterationBaseline>,
         dirty: &[Key],
     ) -> bool {
-        if baseline.members.is_empty() {
-            return false;
-        }
         let cached = (self.evaluation.cycle_reach.as_ref())
             .filter(|reach| {
                 ptr::eq(reach.index.as_ptr(), Arc::as_ptr(index))
