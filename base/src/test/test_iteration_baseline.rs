@@ -1,0 +1,391 @@
+#![allow(clippy::unwrap_used)]
+//! Incremental calculation with iteration enabled: a converged iteration
+//! stands as the baseline while the edits reach none of its cycles.
+
+use std::sync::Arc;
+
+use crate::expressions::types::Area;
+use crate::test::test_recalc_plan::{assert_matches_full, Lcg};
+use crate::test::util::new_empty_model;
+use crate::types::{CalculationPath, IncrementalFallback};
+use crate::Model;
+
+type Key = (u32, i32, i32);
+
+fn iterative(cells: &[(&str, &str)]) -> Model<'static> {
+    let mut m = new_empty_model();
+    for (cell, value) in cells {
+        m._set(cell, value);
+    }
+    m.set_iterative_calculation(true, 200, 1e-12).unwrap();
+    assert!(
+        m.evaluation_report().converged,
+        "{:?}",
+        m.evaluation_report()
+    );
+    m
+}
+
+fn path(m: &mut Model, edits: &[Key]) -> CalculationPath {
+    let outcome = m.calculate_incremental(edits);
+    assert_eq!(&outcome.report, m.evaluation_report());
+    outcome.path
+}
+
+fn fallback(reason: IncrementalFallback) -> CalculationPath {
+    CalculationPath::Fallback { reason }
+}
+
+fn incremental(recomputed: usize) -> CalculationPath {
+    CalculationPath::Incremental {
+        recomputed,
+        index_rebuilt: false,
+    }
+}
+
+fn area(row: i32, column: i32) -> Area {
+    Area {
+        sheet: 0,
+        row,
+        column,
+        width: 1,
+        height: 1,
+    }
+}
+
+const A1: Key = (0, 1, 1);
+const B1: Key = (0, 1, 2);
+const D1: Key = (0, 1, 4);
+const F1: Key = (0, 1, 6);
+
+#[test]
+fn iterative_acyclic_workbooks_use_incremental() {
+    let cells = [("A1", "1"), ("B1", "=A1*2"), ("C1", "=B1+1")];
+    let mut m = iterative(&cells);
+    let report = m.evaluation_report().clone();
+    assert_eq!(report.iterations, 1);
+    assert!(m.evaluation.iteration_baseline.is_some());
+    let full_evaluations = m.evaluation.full_evaluations;
+    // The first pass builds the index.
+    assert!(matches!(
+        path(&mut m, &[A1]),
+        CalculationPath::Incremental { recomputed: 2, .. }
+    ));
+    for value in 2..6 {
+        m._set("A1", &value.to_string());
+        assert_eq!(path(&mut m, &[A1]), incremental(2));
+        assert_eq!(m.evaluation_report(), &report);
+        let mut fresh = iterative(&[("A1", &value.to_string()), cells[1], cells[2]]);
+        assert!(fresh.calculate().converged());
+        assert_matches_full(&m, &fresh, &format!("A1 = {value}"));
+    }
+    assert_eq!(m.evaluation.full_evaluations, full_evaluations);
+}
+
+#[test]
+fn edits_outside_cycles_reuse_the_converged_baseline() {
+    let cells = [
+        ("A1", "=A1/2+10"),
+        ("B1", "3"),
+        ("C1", "=B1*2"),
+        ("D1", "=A1+1"),
+    ];
+    let mut m = iterative(&cells);
+    let report = m.evaluation_report().clone();
+    assert!(report.iterations > 2 && report.had_circular_references);
+    assert_eq!(
+        m.evaluation.iteration_baseline.as_ref().unwrap().members,
+        vec![A1]
+    );
+    let full_evaluations = m.evaluation.full_evaluations;
+    for value in [7, 8, 9] {
+        m._set("B1", &value.to_string());
+        assert!(matches!(
+            path(&mut m, &[B1]),
+            CalculationPath::Incremental { recomputed: 1, .. }
+        ));
+        assert_eq!(m.evaluation_report(), &report);
+        assert_eq!(m._get_text("C1"), (value * 2).to_string());
+        let mut fresh = iterative(&[cells[0], ("B1", &value.to_string()), cells[2], cells[3]]);
+        assert!(fresh.calculate().converged());
+        assert_matches_full(&m, &fresh, &format!("B1 = {value}"));
+    }
+    assert_eq!(m.evaluation.full_evaluations, full_evaluations);
+    // Forks stand on the same baseline.
+    let mut fork = m.fork_evaluation_session().unwrap();
+    assert!(Arc::ptr_eq(
+        fork.evaluation.iteration_baseline.as_ref().unwrap(),
+        m.evaluation.iteration_baseline.as_ref().unwrap()
+    ));
+    fork._set("B1", "1");
+    assert_eq!(path(&mut fork, &[B1]), incremental(1));
+    assert_eq!(fork.evaluation_report(), &report);
+}
+
+#[test]
+fn edits_reaching_cycles_fall_back_with_reason() {
+    let cells = [
+        ("A1", "=A1/2+B1"),
+        ("B1", "10"),
+        ("C1", "=A1*2"),
+        ("D1", "5"),
+        ("E1", "=D1+C1"),
+        ("F1", "1"),
+        ("G1", "=F1*3"),
+    ];
+    let mut m = iterative(&cells);
+    let check = |m: &Model, edited: &[(&str, &str)]| {
+        let mut state: Vec<(&str, &str)> = cells.to_vec();
+        for &(cell, value) in edited {
+            state.iter_mut().find(|(c, _)| *c == cell).unwrap().1 = value;
+        }
+        let mut fresh = iterative(&state);
+        assert!(fresh.calculate().converged());
+        assert_matches_full(m, &fresh, &format!("{edited:?}"));
+    };
+    // B1 feeds the cycle.
+    m._set("B1", "20");
+    assert_eq!(
+        path(&mut m, &[B1]),
+        fallback(IncrementalFallback::EditsReachCycles)
+    );
+    check(&m, &[("B1", "20")]);
+    // E1 depends on the cycle as well as on D1.
+    m._set("D1", "6");
+    assert_eq!(
+        path(&mut m, &[D1]),
+        fallback(IncrementalFallback::EditsReachCycles)
+    );
+    check(&m, &[("B1", "20"), ("D1", "6")]);
+    // G1 does not.
+    m._set("F1", "2");
+    assert_eq!(path(&mut m, &[F1]), incremental(1));
+    check(&m, &[("B1", "20"), ("D1", "6"), ("F1", "2")]);
+    assert_eq!(m._get_text("G1"), "6");
+}
+
+#[test]
+fn cycle_formed_by_edit_falls_back_and_matches_full_iteration() {
+    let mut m = iterative(&[("A1", "5"), ("B1", "=A1/2+1"), ("C1", "=B1*2"), ("D1", "1")]);
+    assert!(m
+        .evaluation
+        .iteration_baseline
+        .as_ref()
+        .unwrap()
+        .members
+        .is_empty());
+    m._set("D1", "2");
+    assert!(matches!(
+        path(&mut m, &[D1]),
+        CalculationPath::Incremental { recomputed: 0, .. }
+    ));
+    // A1 and B1 now read each other.
+    m._set("A1", "=B1/2+1");
+    assert_eq!(
+        path(&mut m, &[A1]),
+        fallback(IncrementalFallback::CycleDetected)
+    );
+    assert!(m.evaluation_report().converged);
+    assert!(m.evaluation_report().had_circular_references);
+    let cycle = [
+        ("A1", "=B1/2+1"),
+        ("B1", "=A1/2+1"),
+        ("C1", "=B1*2"),
+        ("D1", "2"),
+    ];
+    let mut fresh = iterative(&cycle);
+    assert!(fresh.calculate().converged());
+    assert_matches_full(&m, &fresh, "cycle formed");
+    assert_eq!(
+        m.evaluation.iteration_baseline.as_ref().unwrap().members,
+        vec![A1, B1]
+    );
+    // The new cycle is the baseline now: D1 is still outside it.
+    let report = m.evaluation_report().clone();
+    m._set("D1", "3");
+    assert_eq!(path(&mut m, &[D1]), incremental(0));
+    assert_eq!(m.evaluation_report(), &report);
+}
+
+#[test]
+fn range_clear_on_cyclic_baseline_keeps_iteration_baseline() {
+    let mut m = iterative(&[
+        ("A1", "=A1/2+A2"),
+        ("A2", "4"),
+        ("B1", "5"),
+        ("C1", "=B1*2"),
+    ]);
+    let report = m.evaluation_report().clone();
+    let baseline = m.evaluation.iteration_baseline.clone().unwrap();
+    m.range_clear_contents(&area(1, 2)).unwrap();
+    assert!(!m.evaluation_report().converged);
+    assert!(Arc::ptr_eq(
+        m.evaluation.iteration_baseline.as_ref().unwrap(),
+        &baseline
+    ));
+    let full_evaluations = m.evaluation.full_evaluations;
+    assert!(matches!(
+        path(&mut m, &[]),
+        CalculationPath::Incremental { recomputed: 1, .. }
+    ));
+    assert_eq!(m.evaluation_report(), &report);
+    assert_eq!(m._get_text("C1"), "0");
+    assert_eq!(m.evaluation.full_evaluations, full_evaluations);
+
+    // Clearing the cycle's input is an edit that reaches it.
+    m.range_clear_contents(&area(2, 1)).unwrap();
+    assert_eq!(
+        path(&mut m, &[]),
+        fallback(IncrementalFallback::EditsReachCycles)
+    );
+    assert_eq!(m._get_text("A1"), "0");
+}
+
+#[test]
+fn iteration_baseline_is_retired_by_settings_and_direct_mutation() {
+    let mut m = iterative(&[("A1", "=A1/2+10"), ("B1", "3"), ("C1", "=B1*2")]);
+    let baseline = |m: &Model| m.evaluation.iteration_baseline.clone();
+    assert!(baseline(&m).is_some());
+
+    // The switch invalidates the report, and the baseline with it.
+    m.set_require_two_iterative_passes(false);
+    assert!(baseline(&m).is_none());
+    assert_eq!(
+        path(&mut m, &[B1]),
+        fallback(IncrementalFallback::NotEvaluated)
+    );
+    let current = baseline(&m).unwrap();
+    assert!(!current.require_two);
+
+    // A direct settings write: the fingerprint check comes first.
+    m.workbook.settings.iterative_calculation.maximum_iterations = 150;
+    assert_eq!(
+        path(&mut m, &[B1]),
+        fallback(IncrementalFallback::SettingsChanged)
+    );
+    let current = baseline(&m).unwrap();
+    assert_eq!(current.settings.maximum_iterations, 150);
+    assert!(matches!(
+        path(&mut m, &[B1]),
+        CalculationPath::Incremental { recomputed: 1, .. }
+    ));
+
+    // A crate-internal write that bypasses the setter.
+    m.evaluation.require_two_iterative_passes = true;
+    assert_eq!(
+        path(&mut m, &[B1]),
+        fallback(IncrementalFallback::IterationBaselineUnavailable)
+    );
+    assert!(baseline(&m).unwrap().require_two);
+
+    // The deferred setter invalidates the calculation.
+    assert!(m
+        .set_iterative_calculation_deferred(true, 120, 1e-12)
+        .unwrap());
+    assert!(baseline(&m).is_none());
+    assert_eq!(
+        path(&mut m, &[B1]),
+        fallback(IncrementalFallback::NotEvaluated)
+    );
+    assert!(baseline(&m).is_some());
+
+    // A structural change invalidates it too.
+    m.insert_rows(0, 10, 1).unwrap();
+    assert!(baseline(&m).is_none());
+
+    // A calculation without iteration retires it.
+    let mut acyclic = iterative(&[("A1", "1"), ("B1", "=A1+1")]);
+    assert!(baseline(&acyclic).is_some());
+    acyclic
+        .set_iterative_calculation(false, 100, 0.001)
+        .unwrap();
+    assert!(acyclic.evaluation_report().converged);
+    assert!(baseline(&acyclic).is_none());
+    acyclic._set("A1", "2");
+    assert!(matches!(
+        path(&mut acyclic, &[A1]),
+        CalculationPath::Incremental { recomputed: 1, .. }
+    ));
+    assert!(baseline(&acyclic).is_none());
+}
+
+/// Inputs in `A1:A6`; a cycle fed by A1, an isolated cycle in B2 with a
+/// dependent that A2 also feeds, acyclic formulas on A3:A6, seeded RAND, and
+/// F1, whose formula is rewritten, sometimes into a cycle of its own.
+fn randomized_workbook(inputs: &[Option<f64>; 6], f1: &str, seed: u64) -> Model<'static> {
+    let mut m = new_empty_model();
+    for (row, value) in inputs.iter().enumerate() {
+        if let Some(value) = value {
+            m.update_cell_with_number(0, row as i32 + 1, 1, *value)
+                .unwrap();
+        }
+    }
+    m._set("B1", "=B1/2+A1");
+    m._set("B2", "=B2/3+7");
+    m._set("B3", "=B2+A2");
+    m._set("C1", "=A3*2");
+    m._set("C2", "=C1+A4");
+    m._set("C3", "=SUM(A3:A5)");
+    m._set("C4", "=A6*RAND()");
+    m._set("C5", "=IF(A5>500,C1,C2)+C4");
+    m._set("F1", f1);
+    m.set_iterative_calculation(true, 200, 1e-9).unwrap();
+    m.set_random_seed(Some(seed));
+    m
+}
+
+#[test]
+fn randomized_iterative_incremental_matches_full() {
+    let formulas = ["=A3+1", "=F1/2+A4", "=C3*2"];
+    let edit_sets: [&[i32]; 6] = [&[1], &[2], &[3], &[3, 4], &[5, 6], &[4, 5, 6]];
+    let mut inputs = [
+        Some(1.0),
+        Some(2.0),
+        Some(3.0),
+        Some(4.0),
+        Some(600.0),
+        Some(6.0),
+    ];
+    let mut f1 = formulas[0];
+    let mut m = randomized_workbook(&inputs, f1, 0);
+    assert!(m.calculate().converged());
+    let mut random = Lcg(7);
+    let mut paths = std::collections::BTreeMap::new();
+    for step in 1..=150 {
+        let mut edits: Vec<Key> = Vec::new();
+        for &row in edit_sets[random.next(edit_sets.len() as u64) as usize] {
+            let value = random.next(1000) as f64;
+            inputs[row as usize - 1] = Some(value);
+            m.update_cell_with_number(0, row, 1, value).unwrap();
+            edits.push((0, row, 1));
+        }
+        match random.next(10) {
+            0 => {
+                let row = 1 + random.next(6) as i32;
+                inputs[row as usize - 1] = None;
+                m.range_clear_contents(&area(row, 1)).unwrap();
+            }
+            1 => {
+                f1 = formulas[random.next(formulas.len() as u64) as usize];
+                m._set("F1", f1);
+                edits.push(F1);
+            }
+            _ => {}
+        }
+        m.set_random_seed(Some(step));
+        let outcome = m.calculate_incremental(&edits);
+        let name = match outcome.path {
+            CalculationPath::Incremental { .. } => "incremental",
+            CalculationPath::Fallback { reason } => reason.code(),
+            _ => "full",
+        };
+        *paths.entry(name).or_insert(0) += 1;
+        let mut fresh = randomized_workbook(&inputs, f1, step);
+        assert!(fresh.calculate().converged());
+        assert_matches_full(&m, &fresh, &format!("step {step}"));
+    }
+    for expected in ["incremental", "edits_reach_cycles", "cycle_detected"] {
+        assert!(paths.contains_key(expected), "{paths:?}");
+    }
+    assert!(paths["incremental"] > 30, "{paths:?}");
+}

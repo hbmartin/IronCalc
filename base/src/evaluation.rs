@@ -46,6 +46,7 @@ use crate::calc_result::CalcResult;
 use crate::constants::{LAST_COLUMN, LAST_ROW};
 use crate::expressions::token::Error;
 use crate::expressions::types::CellReferenceIndex;
+use crate::incremental::DependencyIndex;
 use crate::inspect::{ApiError, ApiErrorKind};
 use crate::model::Model;
 use crate::types::{
@@ -76,6 +77,41 @@ impl SettingsFingerprint {
             maximum_change_bits: iterative.maximum_change.to_bits(),
             date_system: settings.date_system,
         }
+    }
+}
+
+/// The converged result of the last full iterative calculation, which an
+/// incremental calculation may stand on while iteration stays enabled.
+///
+/// Why that is exact: the dirty cells are everything statically downstream
+/// of the edits and of the volatile formulas, and a formula whose
+/// references are only known by evaluating it is volatile. A cell that
+/// feeds a cycle is upstream of its members, so if none of the cells the
+/// cycles reach is dirty, no cycle has a changed input. An iterative
+/// evaluation would then repeat every pass of every cycle as it ran before:
+/// the same values, the same number of iterations, the same residual. A
+/// dirty cell outside the cycles reads them as they converged, which is
+/// what the last pass of a full iteration gives it. A cycle the edits
+/// create runs through dirty cells only, and the pass, which does not
+/// iterate, finds it and falls back.
+pub(crate) struct IterationBaseline {
+    /// The settings it converged under.
+    pub(crate) settings: IterativeCalculation,
+    /// `require_two_iterative_passes` when it converged.
+    pub(crate) require_two: bool,
+    /// Every cell found on a loop in any pass, sorted.
+    pub(crate) members: Vec<CellKey>,
+    /// The report of the calculation.
+    pub(crate) report: CalculationReport,
+}
+
+impl IterationBaseline {
+    /// Whether it was made under these settings.
+    pub(crate) fn matches(&self, settings: &IterativeCalculation, require_two: bool) -> bool {
+        self.require_two == require_two
+            && self.settings.enabled == settings.enabled
+            && self.settings.maximum_iterations == settings.maximum_iterations
+            && self.settings.maximum_change.to_bits() == settings.maximum_change.to_bits()
     }
 }
 
@@ -515,6 +551,20 @@ pub(crate) struct Evaluation {
     pub(crate) spill_changed: bool,
     pub(crate) runtime_reads: HashMap<CellKey, HashSet<CellKey, KeyBuild>, KeyBuild>,
     pub(crate) random_cells: HashSet<CellKey, KeyBuild>,
+    /// What recent edit sets made dirty under the current dependency index.
+    pub(crate) plans: crate::incremental::PlanCache,
+    /// While an incremental pass records it, the formula cells in the order
+    /// they became `Evaluated` (`Model::mark_evaluated`).
+    pub(crate) completion: Option<Vec<CellKey>>,
+    /// Set by a converged full iterative calculation; retired by any other
+    /// calculation and by invalidation. Forks share it.
+    pub(crate) iteration_baseline: Option<Arc<IterationBaseline>>,
+    /// The cells the cycles of `iteration_baseline` reach, for one index.
+    pub(crate) cycle_reach: Option<crate::incremental::CycleReach>,
+    #[cfg(test)]
+    pub(crate) plan_cache_hits: usize,
+    #[cfg(test)]
+    pub(crate) plan_cache_misses: usize,
     #[cfg(test)]
     pub(crate) full_evaluations: usize,
     #[cfg(test)]
@@ -523,6 +573,9 @@ pub(crate) struct Evaluation {
     pub(crate) dependency_index_builds: usize,
     #[cfg(test)]
     pub(crate) cycle_snapshot_cells: usize,
+    /// Times the recursion got too deep and started to unwind.
+    #[cfg(test)]
+    pub(crate) unwinds: usize,
 }
 
 /// An owned guard lets evaluation borrow the model mutably while ensuring that
@@ -608,6 +661,14 @@ impl Default for Evaluation {
             spill_changed: false,
             runtime_reads: HashMap::default(),
             random_cells: HashSet::default(),
+            plans: crate::incremental::PlanCache::default(),
+            completion: None,
+            iteration_baseline: None,
+            cycle_reach: None,
+            #[cfg(test)]
+            plan_cache_hits: 0,
+            #[cfg(test)]
+            plan_cache_misses: 0,
             #[cfg(test)]
             full_evaluations: 0,
             #[cfg(test)]
@@ -616,6 +677,8 @@ impl Default for Evaluation {
             dependency_index_builds: 0,
             #[cfg(test)]
             cycle_snapshot_cells: 0,
+            #[cfg(test)]
+            unwinds: 0,
         }
     }
 }
@@ -767,16 +830,20 @@ impl<'a> Model<'a> {
         Ok(true)
     }
 
-    /// Report-only invalidation also retires any retained incremental baseline.
+    /// Report-only invalidation also retires any retained incremental
+    /// baseline, iterative or not.
     pub(crate) fn invalidate_report(&mut self) {
         self.evaluation.report = CalculationReport::default();
         self.evaluation.pending_scalar_clears = None;
+        self.evaluation.iteration_baseline = None;
     }
 
     /// Invalidate caches before a structural mutation, including mutations
     /// that could fail partway through. Resource limits remain unchanged.
     pub(crate) fn invalidate_calculation(&mut self) {
         self.dependency_index = None;
+        self.evaluation.plans.clear();
+        self.evaluation.cycle_reach = None;
         self.evaluation.cells.clear();
         self.evaluation.circular.clear();
         self.evaluation.scalar_only = None;
@@ -799,8 +866,18 @@ impl<'a> Model<'a> {
         self.evaluate_conditional_formatting();
     }
 
-    /// Calculates without rebuilding conditional-formatting/UI caches.
+    /// Calculates without rebuilding conditional-formatting/UI caches. The
+    /// next incremental calculation builds its dependency index anew.
     pub fn evaluate_headless(&mut self) {
+        self.evaluate_full(None);
+    }
+
+    /// The full evaluation. `retain` is a dependency index the caller has
+    /// checked against every edit since it was built: an incremental
+    /// calculation falling back. It is kept, with the plans made for it, if
+    /// the workbook turns out to hold no array; otherwise the index is
+    /// dropped and the next incremental calculation builds one.
+    pub(crate) fn evaluate_full(&mut self, retain: Option<Arc<DependencyIndex>>) {
         let _clock = self.start_calculation();
         let _writes = self.observe_calculation_writes();
         #[cfg(test)]
@@ -808,6 +885,9 @@ impl<'a> Model<'a> {
             self.evaluation.full_evaluations += 1;
         }
         self.dependency_index = None;
+        if retain.is_none() {
+            self.evaluation.plans.clear();
+        }
         self.evaluation.scalar_only = None;
         self.evaluation.settings_fingerprint = None;
         let settings = self.workbook.settings.iterative_calculation.clone();
@@ -817,10 +897,12 @@ impl<'a> Model<'a> {
         if settings.enabled && settings.validate().is_err() {
             self.evaluation.report.converged = false;
             self.evaluation.report.failure = Some(CalculationFailure::InvalidSettings);
+            self.evaluation.plans.clear();
             return;
         }
+        let mut members = Vec::new();
         if settings.enabled {
-            self.evaluate_iteratively(&settings);
+            members = self.evaluate_iteratively(&settings);
         } else {
             self.evaluate_once();
             let cyclic = !self.evaluation.circular.is_empty();
@@ -836,6 +918,14 @@ impl<'a> Model<'a> {
             self.evaluation.report.converged = false;
             self.evaluation.report.failure = Some(CalculationFailure::RecursionLimit);
         }
+        if settings.enabled && self.evaluation.report.converged {
+            self.evaluation.iteration_baseline = Some(Arc::new(IterationBaseline {
+                settings,
+                require_two: self.evaluation.require_two_iterative_passes,
+                members,
+                report: self.evaluation.report.clone(),
+            }));
+        }
         self.evaluation.scalar_only = Some(self.workbook.worksheets.iter().all(|sheet| {
             sheet
                 .sheet_data
@@ -844,6 +934,11 @@ impl<'a> Model<'a> {
         }));
         self.evaluation.settings_fingerprint =
             Some(SettingsFingerprint::of(&self.workbook.settings));
+        let scalar_only = self.evaluation.scalar_only == Some(true);
+        self.dependency_index = retain.filter(|index| scalar_only && !index.has_arrays());
+        if self.dependency_index.is_none() {
+            self.evaluation.plans.clear();
+        }
         self.record_display_timestamp();
     }
 
@@ -879,10 +974,12 @@ impl<'a> Model<'a> {
     /// from exhausting `maximum_iterations`. A workbook without loops needs one pass.
     /// Cycles require a preceding completed pass by default; the runtime option
     /// `set_require_two_iterative_passes(false)` restores zero-seed comparison.
-    fn evaluate_iteratively(&mut self, settings: &IterativeCalculation) {
+    /// Returns every cell found on a loop in any pass, sorted.
+    fn evaluate_iteratively(&mut self, settings: &IterativeCalculation) -> Vec<CellKey> {
         self.forget_formula_values();
         self.evaluation.iterating = true;
         self.evaluation.iterative_cells.clear();
+        let mut on_loops: HashSet<CellKey, KeyBuild> = HashSet::default();
         let mut previous = HashMap::new();
         // Cycle members in key order, so that which failure is found first,
         // and the residual up to it, do not depend on hashing.
@@ -897,6 +994,7 @@ impl<'a> Model<'a> {
         for iteration in 1..=settings.maximum_iterations {
             self.evaluation.loop_met = false;
             self.evaluate_once();
+            on_loops.extend(self.evaluation.iterative_cells.iter().copied());
             restarts += self.evaluation.restarts_in_last_evaluation;
             self.evaluation.report.iterations = iteration;
             self.evaluation.report.had_circular_references |= self.evaluation.loop_met;
@@ -998,6 +1096,9 @@ impl<'a> Model<'a> {
         }
         self.evaluation.restarts_in_last_evaluation = restarts;
         self.evaluation.iterating = false;
+        let mut on_loops: Vec<CellKey> = on_loops.into_iter().collect();
+        on_loops.sort_unstable();
+        on_loops
     }
 
     /// Runs passes until one completes without a restart. `RestartLog` learns
@@ -1127,6 +1228,10 @@ impl<'a> Model<'a> {
             // to replay and must return a bounded diagnostic instead.
             if state.depth > 1 {
                 state.unwinding = true;
+                #[cfg(test)]
+                {
+                    state.unwinds += 1;
+                }
                 return Err(CalcResult::EmptyCell);
             }
             if !formatting {
@@ -1520,6 +1625,10 @@ impl<'a> Model<'a> {
             // `Evaluating`, and so will every cell above it as the recursion
             // unwinds. They are run again from the top once it has.
             self.evaluation.unwinding = true;
+            #[cfg(test)]
+            {
+                self.evaluation.unwinds += 1;
+            }
             return CalcResult::EmptyCell;
         }
         let result = self.run_top(cell_reference, cell);
@@ -1574,7 +1683,7 @@ impl<'a> Model<'a> {
                         // Not expected: nothing replaces a formula during a
                         // pass. Let go of it rather than loop on it.
                         self.evaluation.stack.pop();
-                        self.evaluation.cells.insert(key(top), CellState::Evaluated);
+                        self.mark_evaluated(key(top));
                     }
                 }
             }
@@ -1630,7 +1739,7 @@ impl<'a> Model<'a> {
         self.evaluation.stack.pop();
         if let Err(message) = stored {
             // Not expected to happen; keep the cell from being evaluated again.
-            self.evaluation.cells.insert(key, CellState::Evaluated);
+            self.mark_evaluated(key);
             return CalcResult::new_error(Error::ERROR, cell_reference, message);
         }
         if self.evaluation.restart.is_some() {
@@ -1638,11 +1747,21 @@ impl<'a> Model<'a> {
             self.evaluation.recursion_limit_hit = !self.evaluation.recursion_failures.is_empty();
             return CalcResult::EmptyCell;
         }
-        self.evaluation.cells.insert(key, CellState::Evaluated);
+        self.mark_evaluated(key);
         // Return what was stored, so that a dependent evaluated in this pass
         // sees the same value it would read from the sheet later: the first
         // element of a spilled array, or the error the result was turned into.
         self.stored_value(cell_reference)
+    }
+
+    /// A formula cell is done for the rest of the pass. The incremental pass
+    /// that records it learns the order cells finish in: evaluated in that
+    /// order next time, every cell finds what it reads already done.
+    fn mark_evaluated(&mut self, key: CellKey) {
+        self.evaluation.cells.insert(key, CellState::Evaluated);
+        if let Some(order) = &mut self.evaluation.completion {
+            order.push(key);
+        }
     }
 
     /// Runs the parsed formula and turns a reference into a value or an array.
