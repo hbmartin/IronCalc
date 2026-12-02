@@ -1,14 +1,14 @@
 #![allow(clippy::unwrap_used)]
 //! Incremental calculation with iteration enabled: a converged iteration
-//! stands as the baseline while the edits reach none of its cycles.
+//! remains usable while the edits cannot affect how any cycle evaluates.
 
 use std::sync::Arc;
 
 use crate::expressions::types::Area;
 use crate::test::test_recalc_plan::{assert_matches_full, Lcg};
 use crate::test::util::new_empty_model;
-use crate::types::{CalculationPath, IncrementalFallback};
-use crate::Model;
+use crate::types::{CalculationPath, IncrementalFallback, NamedFunctionParameter};
+use crate::{Model, NamedFunctionEntry};
 
 type Key = (u32, i32, i32);
 
@@ -309,6 +309,198 @@ fn iteration_baseline_is_retired_by_settings_and_direct_mutation() {
     assert!(baseline(&acyclic).is_none());
 }
 
+#[test]
+fn indirect_reader_can_change_the_entry_to_an_existing_cycle() {
+    let mut source = iterative(&[
+        ("A1", "=INDIRECT(IF(C1=0,\"A2\",\"B2\"))"),
+        ("C1", "0"),
+        ("A2", "=IF(B2=0,1,B2)"),
+        ("B2", "=IF(A2=0,2,A2)"),
+    ]);
+    let edit = [(0, 1, 3)];
+    assert_eq!(source._get_text("A2"), "2");
+    for warm in [false, true] {
+        if warm {
+            assert_eq!(
+                path(&mut source, &edit),
+                fallback(IncrementalFallback::IterationReuseUnsafe)
+            );
+            assert!(source.dependency_index.is_some());
+        }
+        let mut fork = source.fork_evaluation_session().unwrap();
+        let mut full = source.fork_evaluation_session().unwrap();
+        for m in [&mut fork, &mut full] {
+            m._set("C1", "1");
+        }
+        assert_eq!(
+            path(&mut fork, &edit),
+            fallback(IncrementalFallback::IterationReuseUnsafe)
+        );
+        full.calculate().check().unwrap();
+        assert_eq!(fork._get_text("A2"), "1");
+        assert_matches_full(&fork, &full, "cycle entry");
+    }
+}
+
+#[test]
+fn removing_last_cycle_member_retires_convergence_report() {
+    for warm in [false, true] {
+        for clear_range in [false, true] {
+            let mut source = iterative(&[("A1", "=(A1+1)/2"), ("C1", "=2+3")]);
+            if warm {
+                assert!(matches!(
+                    path(&mut source, &[]),
+                    CalculationPath::Incremental { .. }
+                ));
+            }
+            assert!(source.evaluation_report().had_circular_references);
+            let mut fork = source.fork_evaluation_session().unwrap();
+            let mut full = source.fork_evaluation_session().unwrap();
+            for m in [&mut fork, &mut full] {
+                if clear_range {
+                    m.range_clear_contents(&area(1, 1)).unwrap();
+                } else {
+                    m._set("A1", "7");
+                }
+            }
+            let edits: &[Key] = if clear_range { &[] } else { &[A1] };
+            assert_eq!(
+                path(&mut fork, edits),
+                fallback(IncrementalFallback::EditsReachCycles)
+            );
+            full.calculate().check().unwrap();
+            assert_eq!(fork.evaluation_report().iterations, 1);
+            assert!(!fork.evaluation_report().had_circular_references);
+            assert_matches_full(&fork, &full, "cycle removal");
+        }
+    }
+}
+
+#[test]
+fn removing_a_formula_that_entered_a_cycle_recalculates_the_cycle() {
+    let mut source = iterative(&[
+        ("A1", "=B2"),
+        ("A2", "=IF(B2=0,1,B2)"),
+        ("B2", "=IF(A2=0,2,A2)"),
+    ]);
+    assert_eq!(source._get_text("A2"), "1");
+    for warm in [false, true] {
+        if warm {
+            assert!(matches!(
+                path(&mut source, &[]),
+                CalculationPath::Incremental { .. }
+            ));
+        }
+        let mut fork = source.fork_evaluation_session().unwrap();
+        let mut full = source.fork_evaluation_session().unwrap();
+        for m in [&mut fork, &mut full] {
+            m.range_clear_contents(&area(1, 1)).unwrap();
+        }
+        assert_eq!(
+            path(&mut fork, &[]),
+            fallback(IncrementalFallback::IterationReuseUnsafe)
+        );
+        full.calculate().check().unwrap();
+        assert_eq!(fork._get_text("A2"), "2");
+        assert_matches_full(&fork, &full, "removed cycle reader");
+    }
+}
+
+#[test]
+fn named_function_values_refresh_in_noniterative_and_iterative_workers() {
+    for enabled in [false, true] {
+        let mut source = new_empty_model();
+        source
+            .new_named_function(
+                NamedFunctionEntry::new("ReadInput", "acc+value+Sheet1!$C$1").parameters(vec![
+                    NamedFunctionParameter::new("acc"),
+                    NamedFunctionParameter::new("value"),
+                ]),
+            )
+            .unwrap();
+        source._set("A1", "=REDUCE(0,1,Sheet1!ReadInput)");
+        source._set("B1", "=REDUCE(0,1,ReadInput)");
+        source._set("C1", "10");
+        source._set(
+            "D1",
+            "=LET(ReadInput,5,LAMBDA(ReadInput,ReadInput*2)(ReadInput))",
+        );
+        source.set_iterative_calculation(enabled, 100, 0.0).unwrap();
+        let edits = [(0, 1, 3)];
+        assert!(matches!(
+            path(&mut source, &edits),
+            CalculationPath::Incremental {
+                recomputed: 2,
+                index_rebuilt: true
+            }
+        ));
+
+        let mut fork = source.fork_evaluation_session().unwrap();
+        let mut full = source.fork_evaluation_session().unwrap();
+        for m in [&mut fork, &mut full] {
+            m._set("C1", "20");
+        }
+        assert_eq!(path(&mut fork, &edits), incremental(2));
+        full.calculate().check().unwrap();
+        assert_eq!(fork._get_text("A1"), "21");
+        assert_eq!(fork._get_text("B1"), "21");
+        assert_eq!(fork._get_text("D1"), "10");
+        assert_matches_full(&fork, &full, "named function arguments");
+    }
+}
+
+#[test]
+fn conditional_aggregates_index_their_shifted_criteria_reads() {
+    let mut source = iterative(&[
+        ("A1", "=A1/2+10"),
+        ("B1", "1"),
+        ("B2", "0"),
+        ("C1", "=SUMIF(B1,1,D1:D2)"),
+        ("C2", "=COUNTIFS(D1:D2,\">0\",B1,1)"),
+        ("D1", "10"),
+        ("D2", "20"),
+    ]);
+    let edits = [(0, 2, 2)];
+    assert!(matches!(
+        path(&mut source, &edits),
+        CalculationPath::Incremental {
+            recomputed: 2,
+            index_rebuilt: true
+        }
+    ));
+    let mut fork = source.fork_evaluation_session().unwrap();
+    let mut full = source.fork_evaluation_session().unwrap();
+    for m in [&mut fork, &mut full] {
+        m._set("B2", "1");
+    }
+    assert_eq!(path(&mut fork, &edits), incremental(2));
+    full.calculate().check().unwrap();
+    assert_eq!(fork._get_text("C1"), "30");
+    assert_eq!(fork._get_text("C2"), "2");
+    assert_matches_full(&fork, &full, "shifted criteria ranges");
+}
+
+#[test]
+fn open_criteria_ranges_refresh_when_another_column_extends_the_used_area() {
+    let mut model = new_empty_model();
+    model.add_sheet("Data").unwrap();
+    model._set("B1", "=COUNTIFS(A:A,\"\",Data!C:C,5)");
+    model._set("Data!C2", "5");
+    model.set_iterative_calculation(true, 100, 0.0).unwrap();
+    assert_eq!(model._get_text("B1"), "0");
+    let mut full = model.fork_evaluation_session().unwrap();
+    for worker in [&mut model, &mut full] {
+        worker._set("C2", "1");
+    }
+    assert!(matches!(
+        path(&mut model, &[(0, 2, 3)]),
+        CalculationPath::Incremental { recomputed: 1, .. }
+    ));
+    full.calculate().check().unwrap();
+    assert_eq!(model._get_text("B1"), "1");
+    assert_matches_full(&model, &full, "used-area change");
+}
+
 /// Inputs in `A1:A6`; a cycle fed by A1, an isolated cycle in B2 with a
 /// dependent that A2 also feeds, acyclic formulas on A3:A6, seeded RAND, and
 /// F1, whose formula is rewritten, sometimes into a cycle of its own.
@@ -384,7 +576,11 @@ fn randomized_iterative_incremental_matches_full() {
         assert!(fresh.calculate().converged());
         assert_matches_full(&m, &fresh, &format!("step {step}"));
     }
-    for expected in ["incremental", "edits_reach_cycles", "cycle_detected"] {
+    for expected in [
+        "incremental",
+        "edits_reach_cycles",
+        "iteration_reuse_unsafe",
+    ] {
         assert!(paths.contains_key(expected), "{paths:?}");
     }
     assert!(paths["incremental"] > 30, "{paths:?}");

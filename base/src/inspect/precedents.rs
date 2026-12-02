@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use crate::expressions::parser::Node;
 use crate::expressions::types::CellReferenceIndex;
 use crate::functions::Function;
-use crate::incremental::is_volatile;
+use crate::incremental::{criteria_reads, is_volatile};
 use crate::language::get_default_language;
 use crate::names::ParsedDefinedName;
 use crate::types::Cell;
@@ -194,6 +194,11 @@ impl<'m, 'a> Walk<'m, 'a> {
                 for arg in args {
                     self.node(arg, bound);
                 }
+                self.complete &=
+                    !criteria_reads(kind, args, (self.cell.sheet, row0, column0), |reference| {
+                        let (sheet, row1, column1, row2, column2) = reference.bounds();
+                        self.push(sheet, row1, column1, row2, column2);
+                    });
                 if is_volatile(kind) {
                     if matches!(kind, Function::Indirect | Function::Offset) {
                         self.complete = false;

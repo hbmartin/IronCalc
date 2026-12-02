@@ -343,9 +343,10 @@ impl std::error::Error for CalculationFailure {}
 ///    current settings.
 ///
 /// `ArrayFormulas` is also reported when the dependency index finds an array
-/// formula. With iteration enabled, `EditsReachCycles` is then reported when
-/// a cell to recalculate is on a cycle of the converged iteration or
-/// downstream of one. Reasons found by the pass itself are checked in the
+/// formula. With a cyclic iteration baseline, `EditsReachCycles` is then
+/// reported for an edited cycle member or a dirty cell on or downstream of
+/// a cycle. `IterationReuseUnsafe` follows for formula changes or unresolved
+/// reads. Reasons found by the pass itself are checked in the
 /// order `CycleDetected`, `SpillRestart`, `BecameArray`, `SpillChanged`,
 /// `RecursionLimit`.
 ///
@@ -373,6 +374,7 @@ impl std::error::Error for CalculationFailure {}
 ///         | IncrementalFallback::SettingsChanged
 ///         | IncrementalFallback::IterationBaselineUnavailable
 ///         | IncrementalFallback::EditsReachCycles
+///         | IncrementalFallback::IterationReuseUnsafe
 ///         | IncrementalFallback::CycleDetected
 ///         | IncrementalFallback::SpillRestart
 ///         | IncrementalFallback::BecameArray
@@ -404,6 +406,9 @@ pub enum IncrementalFallback {
     /// part in a circular reference, or depend on one: only a new iteration
     /// can calculate them.
     EditsReachCycles,
+    /// Formula topology changed or some cell reads cannot be bounded
+    /// statically, so a converged cyclic iteration cannot safely be reused.
+    IterationReuseUnsafe,
     /// The recalculated cells form a circular reference.
     CycleDetected,
     /// A spill contradicted what a formula read earlier in the pass.
@@ -428,6 +433,7 @@ impl IncrementalFallback {
             IncrementalFallback::SettingsChanged => "settings_changed",
             IncrementalFallback::IterationBaselineUnavailable => "iteration_baseline_unavailable",
             IncrementalFallback::EditsReachCycles => "edits_reach_cycles",
+            IncrementalFallback::IterationReuseUnsafe => "iteration_reuse_unsafe",
             IncrementalFallback::CycleDetected => "cycle_detected",
             IncrementalFallback::SpillRestart => "spill_restart",
             IncrementalFallback::BecameArray => "became_array",
@@ -454,6 +460,9 @@ impl Display for IncrementalFallback {
             }
             IncrementalFallback::EditsReachCycles => {
                 "the edits reach cells in a circular reference"
+            }
+            IncrementalFallback::IterationReuseUnsafe => {
+                "formula changes or unresolved reads require a new circular iteration"
             }
             IncrementalFallback::CycleDetected => {
                 "the recalculated cells form a circular reference"
