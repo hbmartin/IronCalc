@@ -337,23 +337,24 @@ impl<'a> UserModel<'a> {
     }
 
     fn undo_in_display_edit(&mut self) -> Result<(), String> {
-        if let Some(entry) = self.history.undo_stack.last() {
-            self.preflight_context_diffs(&entry.diffs, true)?;
-        }
-        if let Some(diff_list) = self.history.undo() {
-            self.model
-                .begin_spill_replay(Some((&diff_list.display, true)));
-            let arrays =
-                super::array_replay::ArrayReplay::prepare(&mut self.model, &diff_list.diffs, true)?;
-            self.apply_undo_diff_list(&diff_list.diffs, &arrays)?;
+        let Some(entry) = self.history.undo_stack.last() else {
+            return Ok(());
+        };
+        self.preflight_context_diffs(&entry.diffs, true)?;
+        let arrays =
+            super::array_replay::ArrayReplay::prepare(&mut self.model, &entry.diffs, true)?;
+        if let Some(entry) = self.history.undo() {
+            self.model.begin_spill_replay(Some((&entry.display, true)));
+            arrays.retire_dynamic(&mut self.model)?;
+            self.apply_undo_diff_list(&entry.diffs, &arrays)?;
             arrays.finish_undo(&mut self.model)?;
             self.model
-                .apply_display_delta(&diff_list.display, true, |s, r, c| arrays.skips(s, r, c));
+                .apply_display_delta(&entry.display, true, |s, r, c| arrays.skips(s, r, c));
             self.send_queue.push(QueueDiffs {
                 r#type: DiffType::Undo,
-                list: diff_list.diffs.clone(),
+                list: entry.diffs,
             });
-        };
+        }
         Ok(())
     }
 
@@ -368,25 +369,22 @@ impl<'a> UserModel<'a> {
     }
 
     fn redo_in_display_edit(&mut self) -> Result<(), String> {
-        if let Some(entry) = self.history.redo_stack.last() {
-            self.preflight_context_diffs(&entry.diffs, false)?;
-        }
-        if let Some(diff_list) = self.history.redo() {
+        let Some(entry) = self.history.redo_stack.last() else {
+            return Ok(());
+        };
+        self.preflight_context_diffs(&entry.diffs, false)?;
+        let arrays =
+            super::array_replay::ArrayReplay::prepare(&mut self.model, &entry.diffs, false)?;
+        if let Some(entry) = self.history.redo() {
+            self.model.begin_spill_replay(Some((&entry.display, false)));
+            self.apply_diff_list(&entry.diffs, &arrays)?;
             self.model
-                .begin_spill_replay(Some((&diff_list.display, false)));
-            let arrays = super::array_replay::ArrayReplay::prepare(
-                &mut self.model,
-                &diff_list.diffs,
-                false,
-            )?;
-            self.apply_diff_list(&diff_list.diffs, &arrays)?;
-            self.model
-                .apply_display_delta(&diff_list.display, false, |s, r, c| arrays.skips(s, r, c));
+                .apply_display_delta(&entry.display, false, |s, r, c| arrays.skips(s, r, c));
             self.send_queue.push(QueueDiffs {
                 r#type: DiffType::Redo,
-                list: diff_list.diffs.clone(),
+                list: entry.diffs,
             });
-        };
+        }
         Ok(())
     }
 
@@ -432,6 +430,9 @@ impl<'a> UserModel<'a> {
     /// This is not a delivery acknowledgement. Retain the returned bytes until
     /// the receiving model successfully applies them; an error requires retry.
     ///
+    /// History that captures a fixed-size array includes portable cell metadata.
+    /// Upgrade all collaborators before exchanging these batches.
+    ///
     /// This is used together with [apply_external_diffs](UserModel::apply_external_diffs) to keep two remote models
     /// in sync.
     ///
@@ -468,6 +469,9 @@ impl<'a> UserModel<'a> {
     fn apply_external_diffs_in_display_edit(&mut self, diff_list_str: &[u8]) -> Result<(), String> {
         if let Ok(queue_diffs_list) = bitcode::decode::<Vec<QueueDiffs>>(diff_list_str) {
             self.preflight_context_queue(&queue_diffs_list)?;
+            for item in &queue_diffs_list {
+                super::array_replay::validate_wire(&item.list)?;
+            }
             self.model.begin_spill_replay(None);
             let mut conflicts = crate::display::DisplayConflicts::default();
             let result: Result<(), String> = (|| {
@@ -479,6 +483,7 @@ impl<'a> UserModel<'a> {
                         undo,
                     )?;
                     if undo {
+                        arrays.retire_dynamic(&mut self.model)?;
                         for diff in queue_diff.list.iter().rev() {
                             self.apply_external_display_diff(diff, true, &arrays, &mut conflicts)?;
                         }
@@ -2947,7 +2952,8 @@ impl<'a> UserModel<'a> {
         }
     }
 
-    pub(crate) fn push_diff_list(&mut self, diff_list: DiffList) {
+    pub(crate) fn push_diff_list(&mut self, mut diff_list: DiffList) {
+        super::array_replay::record_metadata(&self.model, &mut diff_list, Vec::new());
         self.send_queue.push(QueueDiffs {
             r#type: DiffType::Redo,
             list: diff_list.clone(),

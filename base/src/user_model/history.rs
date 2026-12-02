@@ -25,6 +25,21 @@ pub(crate) struct ColumnData {
 }
 
 #[derive(Clone, Encode, Decode)]
+pub(crate) struct CseMove {
+    pub(super) source_clear: usize,
+    pub(super) target_clear: usize,
+    pub(super) destination_write: usize,
+    pub(super) destination_formula: String,
+}
+
+#[derive(Clone, Default, Encode, Decode)]
+pub(crate) struct CseReplayMetadata {
+    pub(super) formulas: Vec<(u32, i32, String)>,
+    pub(super) strings: Vec<(i32, String)>,
+    pub(super) moves: Vec<CseMove>,
+}
+
+#[derive(Clone, Encode, Decode)]
 pub(crate) enum Diff {
     // Cell diffs
     SetCellValue {
@@ -356,6 +371,55 @@ pub(crate) enum Diff {
         old_value: IterativeCalculation,
         new_value: IterativeCalculation,
     },
+    CseReplay(Box<CseReplayMetadata>),
+}
+
+impl Diff {
+    pub(super) fn visit_old_cells(&self, mut visit: impl FnMut(u32, i32, i32, &Cell)) {
+        match self {
+            Self::SetCellValue {
+                sheet,
+                row,
+                column,
+                old_value,
+                ..
+            } => {
+                if let Some(cell) = old_value.as_ref() {
+                    visit(*sheet, *row, *column, cell);
+                }
+            }
+            Self::SetArrayValue {
+                sheet,
+                row,
+                column,
+                old_values,
+                ..
+            }
+            | Self::RangeClearContents {
+                sheet,
+                row,
+                column,
+                old_value: old_values,
+                ..
+            }
+            | Self::RangeClearAll {
+                sheet,
+                row,
+                column,
+                old_value: old_values,
+                ..
+            } => {
+                for (r, cells) in old_values.iter().enumerate() {
+                    for (c, cell) in cells.iter().enumerate() {
+                        if let Some(cell) = cell {
+                            visit(*sheet, *row + r as i32, *column + c as i32, cell);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 pub(crate) type DiffList = Vec<Diff>;
@@ -480,6 +544,7 @@ mod wire_tests {
                     new_value: IterativeCalculation::default(),
                 },
             ),
+            (53, Diff::CseReplay(Box::default())),
         ];
         for (discriminant, variant) in variants {
             let bytes = bitcode::encode(&variant);

@@ -1336,3 +1336,470 @@ fn cse_replacement_undo_restores_children_from_new_and_legacy_diffs() {
         assert_eq!(value(&peer, 2, 3), "3");
     }
 }
+
+fn cut_cse(model: &mut UserModel<'_>, target: (u32, i32, i32)) {
+    model.set_selected_sheet(0).unwrap();
+    model.set_selected_cell(2, 1).unwrap();
+    model.set_selected_range(2, 1, 3, 3).unwrap();
+    let clip = model.copy_to_clipboard().unwrap();
+    model.set_selected_sheet(target.0).unwrap();
+    model.set_selected_cell(target.1, target.2).unwrap();
+    model
+        .paste_from_clipboard(0, clip.range, &clip.data, true)
+        .unwrap();
+}
+
+#[test]
+fn blocked_cse_cut_preserves_both_arrays_and_stays_pending() {
+    for paused in [false, true] {
+        for (destination, redo_blocker) in [
+            ((0, 5, 1), (0, 5, 2)),
+            ((0, 2, 2), (0, 2, 4)),
+            ((1, 5, 1), (1, 5, 2)),
+        ] {
+            let mut setup = UserModel::from_model(new_empty_model());
+            setup.new_sheet().unwrap();
+            setup
+                .set_user_array_formula(0, 2, 1, 3, 1, "={1,2,3}")
+                .unwrap();
+            setup
+                .set_user_array_formula(0, 3, 1, 3, 1, "={1,2,3}")
+                .unwrap();
+            setup.set_user_input(0, 7, 7, "=A2").unwrap();
+            // Seed the same workbook without its setup history.
+            let mut m = replay_peer(&setup);
+            let mut p = replay_peer(&m);
+            cut_cse(&mut m, destination);
+            p.apply_external_diffs(&m.flush_send_queue()).unwrap();
+            if paused {
+                m.pause_evaluation();
+                p.pause_evaluation();
+            }
+
+            p.set_user_input(0, 2, 1, "42").unwrap();
+            m.apply_external_diffs(&p.flush_send_queue()).unwrap();
+            let bytes = m.to_bytes();
+            let reports = m.model.evaluation_report().clone();
+            assert!(m.undo().unwrap_err().contains("CSE cut is blocked"));
+            assert_eq!(m.to_bytes(), bytes);
+            assert_eq!(m.model.evaluation_report(), &reports);
+            assert!(m.can_undo());
+            assert!(!m.can_redo());
+            assert!(bitcode::decode::<Vec<QueueDiffs>>(&m.flush_send_queue())
+                .unwrap()
+                .is_empty());
+            for row in destination.1..=destination.1 + 1 {
+                assert!(m
+                    .get_cell_content(destination.0, row, destination.2)
+                    .unwrap()
+                    .starts_with('='));
+            }
+            p.set_user_input(0, 2, 1, "").unwrap();
+            m.apply_external_diffs(&p.flush_send_queue()).unwrap();
+            m.undo().unwrap();
+            p.apply_external_diffs(&m.flush_send_queue()).unwrap();
+            for current in [&m, &p] {
+                assert_eq!(current.get_cell_content(0, 2, 1).unwrap(), "={1,2,3}");
+                assert_eq!(current.get_cell_content(0, 3, 1).unwrap(), "={1,2,3}");
+                assert_eq!(current.get_cell_content(0, 7, 7).unwrap(), "=A2");
+                assert_spill_owners(current);
+            }
+
+            let (sheet, row, col) = redo_blocker;
+            p.set_user_input(sheet, row, col, "88").unwrap();
+            m.apply_external_diffs(&p.flush_send_queue()).unwrap();
+            let bytes = m.to_bytes();
+            assert!(m.redo().unwrap_err().contains("CSE cut is blocked"));
+            assert_eq!(m.to_bytes(), bytes);
+            assert!(m.can_redo());
+            assert!(!m.can_undo());
+            p.set_user_input(sheet, row, col, "").unwrap();
+            m.apply_external_diffs(&p.flush_send_queue()).unwrap();
+            m.redo().unwrap();
+            p.apply_external_diffs(&m.flush_send_queue()).unwrap();
+            assert!(m.get_cell_content(0, 2, 1).unwrap().is_empty());
+            assert!(p
+                .get_cell_content(destination.0, destination.1, destination.2)
+                .unwrap()
+                .starts_with('='));
+        }
+    }
+}
+
+#[test]
+fn incoming_cse_cut_undo_keeps_destination_when_source_is_blocked() {
+    let mut raw = new_empty_model();
+    raw.set_user_array_formula(0, 2, 1, 3, 1, "={1,2,3}")
+        .unwrap();
+    raw.set_user_array_formula(0, 3, 1, 3, 1, "={4,5,6}")
+        .unwrap();
+    raw.evaluate();
+    let mut source = UserModel::from_model(raw);
+    cut_cse(&mut source, (0, 5, 1));
+    source.flush_send_queue();
+    let mut peer = replay_peer(&source);
+    peer.set_user_input(0, 2, 2, "42").unwrap();
+    peer.pause_evaluation();
+    source.undo().unwrap();
+    let inverse = source.flush_send_queue();
+    let before = peer.to_bytes();
+    assert!(peer
+        .apply_external_diffs(&inverse)
+        .unwrap_err()
+        .contains("CSE cut is blocked"));
+    assert_eq!(peer.to_bytes(), before);
+    peer.set_user_input(0, 2, 2, "").unwrap();
+    peer.apply_external_diffs(&inverse).unwrap();
+    assert_eq!(peer.get_cell_content(0, 2, 1).unwrap(), "={1,2,3}");
+    assert_eq!(peer.get_cell_content(0, 3, 1).unwrap(), "={4,5,6}");
+    assert_spill_owners(&peer);
+}
+
+#[test]
+fn cse_history_resolves_formula_text_across_peer_tables() {
+    let mut source = UserModel::from_model(new_empty_model());
+    let mut peer = UserModel::from_model(new_empty_model());
+    source
+        .set_user_array_formula(0, 2, 1, 3, 1, "={1,2,3}")
+        .unwrap();
+    peer.set_user_input(0, 1, 7, "=200").unwrap();
+    source
+        .apply_external_diffs(&peer.flush_send_queue())
+        .unwrap();
+    peer.apply_external_diffs(&source.flush_send_queue())
+        .unwrap();
+    let formula_index = |m: &UserModel<'_>| {
+        m.model
+            .workbook
+            .worksheet(0)
+            .unwrap()
+            .cell(2, 1)
+            .unwrap()
+            .get_formula()
+            .unwrap()
+    };
+    assert_ne!(formula_index(&source), formula_index(&peer));
+
+    source.range_clear_contents(&area(2, 1, 3, 1)).unwrap();
+    peer.apply_external_diffs(&source.flush_send_queue())
+        .unwrap();
+    assert!(peer.get_cell_content(0, 2, 1).unwrap().is_empty());
+    source.pause_evaluation();
+    peer.pause_evaluation();
+    source.undo().unwrap();
+    peer.apply_external_diffs(&source.flush_send_queue())
+        .unwrap();
+    assert_eq!(peer.get_cell_content(0, 2, 1).unwrap(), "={1,2,3}");
+    assert_ne!(formula_index(&source), formula_index(&peer));
+    peer.evaluate();
+    assert_eq!(value(&peer, 2, 3), "3");
+    source.redo().unwrap();
+    peer.apply_external_diffs(&source.flush_send_queue())
+        .unwrap();
+    assert!(peer.get_cell_content(0, 2, 1).unwrap().is_empty());
+}
+
+#[test]
+fn ambiguous_legacy_cse_packets_are_rejected_before_earlier_entries() {
+    let mut raw = new_empty_model();
+    raw.set_user_array_formula(0, 2, 1, 1, 1, "=5").unwrap();
+    raw.evaluate();
+    let old = raw
+        .workbook
+        .worksheet(0)
+        .unwrap()
+        .cell(2, 1)
+        .unwrap()
+        .into_owned();
+    let mut peer = UserModel::from_model(raw);
+    let incoming = vec![
+        QueueDiffs {
+            r#type: DiffType::Redo,
+            list: vec![cell_diff(0, "first")],
+        },
+        QueueDiffs {
+            r#type: DiffType::Redo,
+            list: vec![Diff::RangeClearContents {
+                sheet: 0,
+                row: 2,
+                column: 1,
+                width: 1,
+                height: 1,
+                old_value: vec![vec![Some(old)]],
+            }],
+        },
+    ];
+    let before = peer.to_bytes();
+    assert!(peer
+        .apply_external_diffs(&bitcode::encode(&incoming))
+        .unwrap_err()
+        .contains("formula metadata"));
+    assert_eq!(peer.to_bytes(), before);
+    peer.apply_external_diffs(&bitcode::encode(&incoming[..1].to_vec()))
+        .unwrap();
+    assert_eq!(value(&peer, 1, 1), "first");
+}
+
+#[test]
+fn dynamic_children_are_retired_before_undo_restores_cse() {
+    for paused in [false, true] {
+        for paste in [false, true] {
+            let mut raw = new_empty_model();
+            let (anchor, last) = if paste {
+                raw.set_user_array_formula(0, 2, 1, 5, 1, "={10,20,30,40,50}")
+                    .unwrap();
+                raw._set("A4", "=SEQUENCE(1,5)");
+                (1, 5)
+            } else {
+                raw.set_user_array_formula(0, 2, 4, 2, 1, "={40,50}")
+                    .unwrap();
+                raw._set("A2", "=SEQUENCE(1,5)");
+                (4, 5)
+            };
+            raw.evaluate();
+            let mut m = UserModel::from_model(raw);
+            let mut p = replay_peer(&m);
+            if paste {
+                m.set_selected_cell(4, 1).unwrap();
+                m.set_selected_range(4, 1, 4, 5).unwrap();
+                let clip = m.copy_to_clipboard().unwrap();
+                m.set_selected_cell(2, 1).unwrap();
+                m.paste_from_clipboard(0, clip.range, &clip.data, false)
+                    .unwrap();
+            } else {
+                m.range_clear_contents(&area(2, 4, 2, 1)).unwrap();
+            }
+            p.apply_external_diffs(&m.flush_send_queue()).unwrap();
+            assert_eq!(value(&m, 2, last), "5");
+            assert_eq!(value(&p, 2, last), "5");
+            if paused {
+                m.pause_evaluation();
+                p.pause_evaluation();
+            }
+            m.undo().unwrap();
+            p.apply_external_diffs(&m.flush_send_queue()).unwrap();
+            for current in [&mut m, &mut p] {
+                assert!(current
+                    .get_cell_content(0, 2, anchor)
+                    .unwrap()
+                    .starts_with("={"));
+                assert_eq!(value(current, 2, last), "50");
+                assert_spill_owners(current);
+                current.evaluate();
+                if !paste {
+                    assert_eq!(current.get_cell_content(0, 2, 1).unwrap(), "=SEQUENCE(1,5)");
+                    assert_eq!(value(current, 2, 1), "#SPILL!");
+                }
+                assert_eq!(value(current, 2, last), "50");
+            }
+        }
+    }
+}
+
+#[test]
+fn style_replay_normalizes_only_repairable_legacy_cse_children() {
+    for child in ["modern", "legacy", "literal"] {
+        let mut raw = new_empty_model();
+        raw.set_user_array_formula(0, 2, 1, 3, 1, "={1,2,3}")
+            .unwrap();
+        let mut source = UserModel::from_bytes(&raw.to_bytes(), "en").unwrap();
+        source
+            .update_range_style(&area(2, 1, 1, 1), "font.b", "true")
+            .unwrap();
+        if child != "modern" {
+            let index = raw.workbook.shared_strings.len() as i32;
+            raw.workbook.shared_strings.push(if child == "legacy" {
+                String::new()
+            } else {
+                "keep".into()
+            });
+            let ws = raw.workbook.worksheet_mut(0).unwrap();
+            ws.set_cell_with_string(2, 2, index, 0).unwrap();
+            ws.set_cell_with_string(2, 3, index, 0).unwrap();
+        }
+        let mut peer = UserModel::from_bytes(&raw.to_bytes(), "en").unwrap();
+        peer.pause_evaluation();
+        peer.apply_external_diffs(&source.flush_send_queue())
+            .unwrap();
+        assert_eq!(peer.get_cell_content(0, 2, 1).unwrap(), "={1,2,3}");
+        assert!(peer.get_cell_style(0, 2, 1).unwrap().font.b);
+        if child == "literal" {
+            assert_eq!(value(&peer, 2, 2), "keep");
+        } else {
+            let ws = peer.model.workbook.worksheet(0).unwrap();
+            assert!(matches!(
+                ws.cell(2, 2).as_deref(),
+                Some(Cell::SpillCell { a: (2, 1), .. })
+            ));
+            peer.evaluate();
+            assert_eq!(value(&peer, 2, 3), "3");
+        }
+    }
+}
+
+#[test]
+fn cut_snapshot_uses_portable_text_at_the_destination() {
+    let mut source = UserModel::from_model(new_empty_model());
+    let mut peer = UserModel::from_model(new_empty_model());
+    source
+        .set_user_array_formula(0, 2, 1, 3, 1, "={1,2,3}")
+        .unwrap();
+    source
+        .set_user_array_formula(0, 3, 1, 3, 1, "={4,5,6}")
+        .unwrap();
+    source.set_user_input(0, 5, 2, "original").unwrap();
+    peer.set_user_input(0, 1, 7, "unrelated").unwrap();
+    source
+        .apply_external_diffs(&peer.flush_send_queue())
+        .unwrap();
+    peer.apply_external_diffs(&source.flush_send_queue())
+        .unwrap();
+    let text_index = |m: &UserModel<'_>| {
+        let ws = m.model.workbook.worksheet(0).unwrap();
+        match ws.cell(5, 2).unwrap().as_ref() {
+            Cell::SharedString { si, .. } => *si,
+            _ => panic!("expected a string"),
+        }
+    };
+    assert_ne!(text_index(&source), text_index(&peer));
+    cut_cse(&mut source, (0, 5, 1));
+    peer.apply_external_diffs(&source.flush_send_queue())
+        .unwrap();
+    assert_eq!(value(&peer, 5, 2), "2");
+    source.undo().unwrap();
+    peer.apply_external_diffs(&source.flush_send_queue())
+        .unwrap();
+    assert_eq!(value(&peer, 5, 2), "original");
+    assert_eq!(value(&peer, 2, 2), "2");
+}
+
+#[test]
+fn cse_replay_merge_checks_scale_with_indexed_candidates() {
+    use super::rect_index::take_intersection_visits;
+    let mut previous = None;
+    for size in [64, 512] {
+        let mut raw = new_empty_model();
+        for row in 1..=size {
+            raw.set_user_array_formula(0, row, 4, 1, 1, "=1").unwrap();
+        }
+        raw.workbook.worksheet_mut(0).unwrap().merged_cells = (1..=size)
+            .flat_map(|row| {
+                [1, 6]
+                    .into_iter()
+                    .map(move |column| crate::types::MergedCell {
+                        row,
+                        column,
+                        width: 2,
+                        height: 1,
+                    })
+            })
+            .collect();
+        raw.evaluate();
+        let mut m = UserModel::from_model(raw);
+        m.pause_evaluation();
+        m.range_clear_contents(&area(1, 4, 1, size)).unwrap();
+        take_intersection_visits();
+        m.undo().unwrap();
+        m.redo().unwrap();
+        let visits = take_intersection_visits();
+        assert!(visits >= size as usize);
+        if let Some(previous) = previous {
+            assert!(visits < previous * 16, "{previous} vs {visits}");
+        }
+        previous = Some(visits);
+    }
+}
+
+#[test]
+fn a_foreign_array_in_the_cut_target_blocks_redo_before_clearing_the_source() {
+    let mut raw = new_empty_model();
+    raw.set_user_array_formula(0, 2, 1, 3, 1, "={1,2,3}")
+        .unwrap();
+    raw._set("D2", "other content");
+    raw.evaluate();
+    let mut m = UserModel::from_model(raw);
+    m.set_selected_cell(2, 1).unwrap();
+    m.set_selected_range(2, 1, 2, 4).unwrap();
+    let clip = m.copy_to_clipboard().unwrap();
+    m.set_selected_cell(5, 1).unwrap();
+    m.paste_from_clipboard(0, clip.range, &clip.data, true)
+        .unwrap();
+    m.undo().unwrap();
+    let mut p = replay_peer(&m);
+    p.set_user_array_formula(0, 5, 4, 2, 1, "={70,80}").unwrap();
+    m.apply_external_diffs(&p.flush_send_queue()).unwrap();
+    let before = m.to_bytes();
+    assert!(m.redo().unwrap_err().contains("CSE cut is blocked"));
+    assert_eq!(m.to_bytes(), before);
+    assert!(m.can_redo());
+}
+
+#[test]
+fn a_later_value_keeps_its_neighboring_dynamic_spill_during_blocked_cse_undo() {
+    let mut raw = new_empty_model();
+    raw.set_user_array_formula(0, 2, 3, 2, 1, "={40,50}")
+        .unwrap();
+    raw._set("A2", "=SEQUENCE(1,3)");
+    raw.evaluate();
+    let mut m = UserModel::from_model(raw);
+    m.range_clear_contents(&area(2, 3, 2, 1)).unwrap();
+    let mut p = replay_peer(&m);
+    p.set_user_input(0, 2, 4, "42").unwrap();
+    m.apply_external_diffs(&p.flush_send_queue()).unwrap();
+    m.pause_evaluation();
+    m.undo().unwrap();
+    assert_eq!(value(&m, 2, 3), "3");
+    assert_eq!(value(&m, 2, 4), "42");
+    assert_spill_owners(&m);
+}
+
+#[test]
+fn undo_of_cse_creation_remaps_the_replaced_formula_on_the_peer() {
+    let mut source = UserModel::from_model(new_empty_model());
+    let mut peer = UserModel::from_model(new_empty_model());
+    source.set_user_input(0, 2, 1, "=5+6").unwrap();
+    peer.set_user_input(0, 1, 7, "=200").unwrap();
+    source
+        .apply_external_diffs(&peer.flush_send_queue())
+        .unwrap();
+    peer.apply_external_diffs(&source.flush_send_queue())
+        .unwrap();
+    source
+        .set_user_array_formula(0, 2, 1, 3, 1, "={1,2,3}")
+        .unwrap();
+    peer.apply_external_diffs(&source.flush_send_queue())
+        .unwrap();
+    assert_eq!(value(&peer, 2, 3), "3");
+    source.undo().unwrap();
+    peer.apply_external_diffs(&source.flush_send_queue())
+        .unwrap();
+    assert_eq!(peer.get_cell_content(0, 2, 1).unwrap(), "=5+6");
+    assert_eq!(value(&peer, 2, 1), "11");
+    assert_eq!(value(&peer, 2, 3), "");
+}
+
+#[test]
+fn a_peer_merge_blocks_cse_cut_replay_before_either_end_changes() {
+    for undo in [false, true] {
+        let mut raw = new_empty_model();
+        raw.set_user_array_formula(0, 2, 1, 3, 1, "={1,2,3}")
+            .unwrap();
+        raw.set_user_array_formula(0, 3, 1, 3, 1, "={4,5,6}")
+            .unwrap();
+        raw.evaluate();
+        let mut m = UserModel::from_model(raw);
+        cut_cse(&mut m, (0, 5, 1));
+        if !undo {
+            m.undo().unwrap();
+        }
+        let mut p = replay_peer(&m);
+        let blocker = area(if undo { 2 } else { 5 }, 1, 2, 1);
+        p.merge_cells(&blocker).unwrap();
+        m.apply_external_diffs(&p.flush_send_queue()).unwrap();
+        let before = m.to_bytes();
+        let result = if undo { m.undo() } else { m.redo() };
+        assert!(result.unwrap_err().contains("CSE cut is blocked"));
+        assert_eq!(m.to_bytes(), before);
+        assert!(if undo { m.can_undo() } else { m.can_redo() });
+    }
+}

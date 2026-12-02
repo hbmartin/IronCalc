@@ -940,6 +940,21 @@ impl Model<'_> {
         }
     }
 
+    pub(crate) fn repair_cse_children(
+        &mut self,
+        sheet: u32,
+        row: i32,
+        column: i32,
+        extent: (i32, i32),
+    ) -> Result<bool, String> {
+        let workbook = &mut self.workbook;
+        let ws = workbook
+            .worksheets
+            .get_mut(sheet as usize)
+            .ok_or("Invalid CSE sheet")?;
+        ws.repair_cse_children((row, column), extent, &workbook.shared_strings)
+    }
+
     /// Ordinary diffs can restore an anchor without a display supplement, for
     /// example after a peer conflict retired its group from local history.
     fn reconcile_replay_spills(&mut self, sheets: &std::cell::OnceCell<DisplaySheets>) {
@@ -1017,6 +1032,11 @@ impl Model<'_> {
                 Some(Cell::ArrayFormula { kind, r, .. }) => (*r, kind.clone()),
                 _ => continue,
             };
+            if kind == ArrayKind::Cse {
+                let _ =
+                    ws.repair_cse_children((row, column), extent, &self.workbook.shared_strings);
+                continue;
+            }
             if ws.merge_intersects_spill_children(row, column, extent)
                 || !complete_spill(
                     p,
@@ -1025,9 +1045,7 @@ impl Model<'_> {
                 )
             {
                 ws.clear_spill_children((row, column), extent);
-                if kind == ArrayKind::Cse {
-                    let _ = ws.cell_clear_contents(row, column);
-                } else if let Some(Cell::ArrayFormula { r, .. }) = ws.cell_mut(row, column) {
+                if let Some(Cell::ArrayFormula { r, .. }) = ws.cell_mut(row, column) {
                     *r = (1, 1);
                 }
             }
