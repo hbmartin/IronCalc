@@ -1,11 +1,11 @@
 //! Direct precedents of a cell and the functions a workbook uses.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::expressions::parser::Node;
 use crate::expressions::types::CellReferenceIndex;
 use crate::functions::Function;
-use crate::incremental::is_volatile;
+use crate::incremental::{criteria_reads, is_volatile};
 use crate::language::get_default_language;
 use crate::names::ParsedDefinedName;
 use crate::types::Cell;
@@ -75,6 +75,8 @@ struct Walk<'m, 'a> {
     /// The defined names being followed, as (scope, uppercase name),
     /// innermost last
     names: Vec<(Option<u32>, String)>,
+    pending_functions: Vec<(Option<u32>, String)>,
+    scanning_function_body: bool,
 }
 
 impl<'m, 'a> Walk<'m, 'a> {
@@ -86,12 +88,17 @@ impl<'m, 'a> Walk<'m, 'a> {
             complete: true,
             volatile: false,
             names: Vec::new(),
+            pending_functions: Vec::new(),
+            scanning_function_body: false,
         }
     }
 
     /// Adds a rectangle, unless it is off the grid: such a reference is an
     /// error, not a read.
     fn push(&mut self, sheet: u32, row1: i32, column1: i32, row2: i32, column2: i32) {
+        if self.scanning_function_body {
+            return;
+        }
         let first = CellReferenceIndex {
             sheet,
             row: row1.min(row2),
@@ -194,6 +201,11 @@ impl<'m, 'a> Walk<'m, 'a> {
                 for arg in args {
                     self.node(arg, bound);
                 }
+                self.complete &=
+                    !criteria_reads(kind, args, (self.cell.sheet, row0, column0), |reference| {
+                        let (sheet, row1, column1, row2, column2) = reference.bounds();
+                        self.push(sheet, row1, column1, row2, column2);
+                    });
                 if is_volatile(kind) {
                     if matches!(kind, Function::Indirect | Function::Offset) {
                         self.complete = false;
@@ -208,25 +220,24 @@ impl<'m, 'a> Walk<'m, 'a> {
                 self.node(body, bound);
                 bound.truncate(depth);
             }
-            // The body of a named function, or of a LAMBDA a LET variable
-            // holds, is not followed
-            Node::NamedFunctionKind { args, .. } => {
+            Node::NamedFunctionKind { name, args, id } => {
                 self.complete = false;
                 for arg in args {
                     self.node(arg, bound);
+                }
+                if id.is_none() && !bound.contains(name) {
+                    self.pending_functions
+                        .push((Some(self.cell.sheet), name.to_lowercase()));
                 }
             }
             Node::DefinedNameKind { name, scope, .. } => self.defined_name(name, *scope),
             Node::TableNameKind(_) => self.complete = false,
             // A free name is a named function used as a value, or #NAME?
-            Node::NamedVariableKind { name, .. } => {
-                if !bound.contains(name)
-                    && self
-                        .model
-                        .get_parsed_named_function(name, Some(self.cell.sheet))
-                        .is_some()
-                {
+            Node::NamedVariableKind { name, id: None } if !bound.contains(name) => {
+                let scope = Some(self.cell.sheet);
+                if self.model.get_parsed_named_function(name, scope).is_some() {
                     self.complete = false;
+                    self.pending_functions.push((scope, name.to_lowercase()));
                 }
             }
             _ => for_each_child(node, &mut |child| self.node(child, bound)),
@@ -236,7 +247,7 @@ impl<'m, 'a> Walk<'m, 'a> {
     /// Follows a defined name the way the evaluation resolves it.
     fn defined_name(&mut self, name: &str, scope: Option<u32>) {
         let model = self.model;
-        match model.find_parsed_defined_name(name, scope) {
+        match model.get_parsed_defined_name(name, scope) {
             Some(ParsedDefinedName::CellReference(cell)) => {
                 self.push(cell.sheet, cell.row, cell.column, cell.row, cell.column)
             }
@@ -263,16 +274,34 @@ impl<'m, 'a> Walk<'m, 'a> {
             }
             // #NAME?
             Some(ParsedDefinedName::InvalidDefinedNameFormula) => {}
-            // A named function used as a value (`Sheet1!MyFn`), or #NAME?
+            // A qualified named function used as a call or a value, or #NAME?
             None => {
                 if model.get_parsed_named_function(name, scope).is_some() {
                     self.complete = false;
+                    self.pending_functions.push((scope, name.to_lowercase()));
                 }
             }
         }
     }
 
     fn finish(mut self) -> Precedents {
+        // Check named function bodies for volatility only. A body is scanned
+        // once per lookup scope so recursive calls cannot repeat the walk.
+        self.scanning_function_body = true;
+        let mut scanned = HashSet::new();
+        while !self.volatile {
+            let Some((scope, name)) = self.pending_functions.pop() else {
+                break;
+            };
+            let Some((parameters, body)) = self.model.get_parsed_named_function(&name, scope)
+            else {
+                continue;
+            };
+            if scanned.insert((scope, name)) {
+                let mut bound = parameters.iter().map(|p| p.name.clone()).collect();
+                self.node(body, &mut bound);
+            }
+        }
         self.ranges.sort_unstable();
         self.ranges.dedup();
         Precedents {
@@ -307,11 +336,13 @@ impl Model<'_> {
     ///
     /// [`Precedents::complete`] is `false` when some reads are only known by
     /// evaluating: INDIRECT, OFFSET, a range built with `:` from an
-    /// expression (`A1:INDEX(...)`), a spill reference (`A1#`), a call to a
-    /// named function or a LET-bound LAMBDA, a table, a name that is a
-    /// LAMBDA or a named function, and names that use themselves.
+    /// expression (`A1:INDEX(...)`), a spill reference (`A1#`), criteria
+    /// ranges whose bounds cannot be resolved, a call to a named function
+    /// or a LET-bound LAMBDA, a table, a name that is a LAMBDA or a named
+    /// function, and names that use themselves.
     /// [`Precedents::volatile`] is set by NOW, TODAY, RAND, RANDBETWEEN,
-    /// RANDARRAY, CELL and INFO.
+    /// RANDARRAY, CELL and INFO, including calls in a known named function's
+    /// body.
     ///
     /// # Examples
     ///

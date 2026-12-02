@@ -87,7 +87,11 @@ impl Model<'_> {
             .map_err(|message| ApiError::new(ApiErrorKind::UnknownSheet, message, None))?;
         let mut problems = Problems::default();
         self.find_formula_problems(&node, false, offset, &mut problems);
-        if problems.worst.is_none() {
+        if problems
+            .worst
+            .as_ref()
+            .is_none_or(|error| severity(error.kind()) > severity(ApiErrorKind::UnknownFunction))
+        {
             // Names a LET or a LAMBDA binds are fine. Other names must be
             // named functions: the parser has already taken defined names and
             // tables, and built-in functions.
@@ -196,7 +200,7 @@ impl Model<'_> {
             // Resolved like the evaluation does: a defined name, or else a
             // named function
             Node::DefinedNameKind { name, scope, .. } => {
-                let known = self.find_parsed_defined_name(name, *scope).is_some()
+                let known = self.get_parsed_defined_name(name, *scope).is_some()
                     || self.get_parsed_named_function(name, *scope).is_some();
                 if !known {
                     let (kind, what) = if call {

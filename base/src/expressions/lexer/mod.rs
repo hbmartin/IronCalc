@@ -211,9 +211,18 @@ impl<'a> Lexer<'a> {
 
     /// Returns the next token
     pub fn next_token(&mut self) -> TokenType {
+        self.next_token_with_position().1
+    }
+
+    /// Returns the token and its starting character offset in the input.
+    pub(crate) fn next_token_with_position(&mut self) -> (usize, TokenType) {
         self.next_token_position = None;
         self.consume_whitespace();
+        let start = self.position;
+        (start, self.read_token())
+    }
 
+    fn read_token(&mut self) -> TokenType {
         match self.read_next_char() {
             Some(char) => {
                 match char {

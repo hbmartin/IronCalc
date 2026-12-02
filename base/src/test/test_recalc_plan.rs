@@ -54,16 +54,29 @@ pub(crate) fn assert_matches_full(actual: &Model, expected: &Model, context: &st
         expected.evaluation_report(),
         "{context}"
     );
+    assert_eq!(
+        actual.evaluation_report().residual.to_bits(),
+        expected.evaluation_report().residual.to_bits(),
+        "{context}: residual bits"
+    );
     for model in [actual, expected] {
         for cell in model.get_all_cells() {
-            assert_eq!(
-                actual.get_cell_value_by_index(cell.index, cell.row, cell.column),
-                expected.get_cell_value_by_index(cell.index, cell.row, cell.column),
-                "{context}: ({}, {}, {})",
-                cell.index,
-                cell.row,
-                cell.column
-            );
+            let (sheet, row, column) = (cell.index, cell.row, cell.column);
+            let actual_value = actual.get_cell_value_by_index(sheet, row, column);
+            let expected_value = expected.get_cell_value_by_index(sheet, row, column);
+            match (&actual_value, &expected_value) {
+                (Ok(crate::cell::CellValue::Number(a)), Ok(crate::cell::CellValue::Number(b))) => {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "{context}: ({sheet}, {row}, {column})"
+                    );
+                }
+                _ => assert_eq!(
+                    actual_value, expected_value,
+                    "{context}: ({sheet}, {row}, {column})"
+                ),
+            }
         }
     }
 }

@@ -2,8 +2,8 @@
 
 use crate::{
     cell::CellValue,
-    cf_types::CfRuleInput,
-    determinism::seeded_draw,
+    cf_types::{CfRuleInput, ValueOperator},
+    determinism::{seeded_draw, RandomState},
     expressions::types::CellReferenceIndex,
     mock_time::{clock_reads, with_advancing_time},
     test::util::new_empty_model,
@@ -370,6 +370,92 @@ fn seeded_draws_do_not_depend_on_order_history_or_unwinding() {
     assert!(idle.evaluate_incremental_headless(&[]).is_none());
     assert_eq!(snapshot(&busy), expected);
     assert_eq!(snapshot(&idle), expected);
+}
+
+#[test]
+fn seeded_formatting_rules_repeat_across_redraws_and_priority_changes() {
+    let mut model = new_empty_model();
+    let state = RandomState {
+        seed: Some(SEED),
+        calculation: 1,
+        draws: 0,
+    };
+    let draw = |rule, row, column, draw| {
+        let rule_state = state.for_formatting_rule(0, rule);
+        seeded_draw(rule_state.seed.unwrap(), 1, at(row, column), draw)
+    };
+    let first = draw(0, 1, 1, 0);
+    let second = draw(0, 1, 1, 1);
+    let midpoint = (first + second) / 2.0;
+    assert!(midpoint > first.min(second) && midpoint < first.max(second));
+    assert_ne!(first.to_bits(), draw(1, 1, 1, 0).to_bits());
+    model._set("A1", "=RAND()");
+    model.update_cell_with_number(0, 1, 2, midpoint).unwrap();
+    model
+        .update_cell_with_number(0, 1, 3, draw(1, 1, 1, 0))
+        .unwrap();
+    for row in 1..=2 {
+        model
+            .update_cell_with_number(0, row, 4, draw(2, row, 4, row as u32 - 1))
+            .unwrap();
+    }
+
+    let threshold = |operator, formula2| CfRuleInput::CellIs {
+        operator,
+        formula: "RAND()".into(),
+        formula2,
+        format: Dxf {
+            font: Some(DxfFont {
+                b: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        stop_if_true: false,
+    };
+    model
+        .add_conditional_formatting(
+            0,
+            "B1",
+            threshold(ValueOperator::Between, Some("RAND()".into())),
+        )
+        .unwrap();
+    model
+        .add_conditional_formatting(0, "C1", threshold(ValueOperator::Equal, None))
+        .unwrap();
+    model
+        .add_conditional_formatting(0, "D1:D2", bold_rule("RAND()=D1"))
+        .unwrap();
+
+    model.set_random_seed(Some(SEED));
+    model.evaluate();
+    for _ in 0..2 {
+        for (row, column) in [(1, 2), (1, 3), (1, 4), (2, 4)] {
+            assert!(bold_at(&model, row, column), "cell ({row}, {column})");
+        }
+        model.evaluate_conditional_formatting();
+        model.raise_conditional_formatting_priority(0, 0).unwrap();
+    }
+    assert_eq!(
+        number(&model, "A1").to_bits(),
+        seeded_draw(SEED, 1, at(1, 1), 0).to_bits()
+    );
+    assert_eq!(model.get_random_seed(), Some(SEED));
+
+    #[cfg(panic = "unwind")]
+    {
+        model.evaluation.display.cf_hook = Some(|| panic!("redraw interrupted"));
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            model.evaluate_conditional_formatting();
+        }))
+        .is_err());
+        assert_eq!(model.get_random_seed(), Some(SEED));
+    }
+    model.calculate().check().unwrap();
+    assert_eq!(
+        number(&model, "A1").to_bits(),
+        seeded_draw(SEED, 2, at(1, 1), 0).to_bits()
+    );
 }
 
 #[test]

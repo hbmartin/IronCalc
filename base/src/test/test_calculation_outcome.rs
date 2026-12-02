@@ -25,6 +25,7 @@ fn all_fallbacks() -> Vec<IncrementalFallback> {
         SettingsChanged,
         IterationBaselineUnavailable,
         EditsReachCycles,
+        IterationReuseUnsafe,
         CycleDetected,
         SpillRestart,
         BecameArray,
@@ -40,6 +41,7 @@ fn all_fallbacks() -> Vec<IncrementalFallback> {
             | SettingsChanged
             | IterationBaselineUnavailable
             | EditsReachCycles
+            | IterationReuseUnsafe
             | CycleDetected
             | SpillRestart
             | BecameArray
@@ -344,7 +346,7 @@ fn incremental_reports_recomputed_count_and_index_rebuild() {
 fn each_fallback_reason_is_reported() {
     use IncrementalFallback::*;
     type Setup = fn() -> (Model<'static>, Edits);
-    let cases: [(IncrementalFallback, &str, Setup); 14] = [
+    let cases: [(IncrementalFallback, &str, Setup); 15] = [
         (NotEvaluated, "never evaluated", never_evaluated),
         (UnsuccessfulBaseline, "failed baseline", failed_baseline),
         (ArrayFormulas, "spilling baseline", spilling_baseline),
@@ -368,6 +370,18 @@ fn each_fallback_reason_is_reported() {
             EditsReachCycles,
             "iteration edit reaches cycle",
             iteration_edit_reaches_cycle,
+        ),
+        (
+            IterationReuseUnsafe,
+            "changed formula beside a cycle",
+            || {
+                let mut m = new_empty_model();
+                m._set("A1", "=A1/2+10");
+                m._set("B1", "=1");
+                m.set_iterative_calculation(true, 100, 1e-9).unwrap();
+                m._set("B1", "=2");
+                (m, vec![(0, 1, 2)])
+            },
         ),
         (
             CycleDetected,
@@ -567,6 +581,7 @@ fn failure_codes_are_stable_unique_snake_case() {
             "settings_changed",
             "iteration_baseline_unavailable",
             "edits_reach_cycles",
+            "iteration_reuse_unsafe",
             "cycle_detected",
             "spill_restart",
             "became_array",

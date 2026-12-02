@@ -335,7 +335,7 @@ impl<'a> Model<'a> {
             parser: self.parser.clone(),
             locale: self.locale,
             language: self.language,
-            tz: Tz::parse(&self.workbook.settings.tz)?,
+            tz: self.tz.clone(),
             variable_stack: HashMap::new(),
             last_variable_id: 0,
             lambdas: HashMap::new(),
@@ -466,7 +466,9 @@ impl<'a> Model<'a> {
             // A defined name that stands for a reference is that reference,
             // to a single cell as well
             Node::DefinedNameKind { name, scope, .. } => {
-                if let Ok(Some(parsed_defined_name)) = self.get_parsed_defined_name(name, *scope) {
+                if let Some(parsed_defined_name) =
+                    self.get_parsed_defined_name(name, *scope).cloned()
+                {
                     match parsed_defined_name {
                         ParsedDefinedName::CellReference(reference) => {
                             return CalcResult::Range {
@@ -911,7 +913,9 @@ impl<'a> Model<'a> {
             }
             ArrayKind(s) => CalcResult::Array(s.to_owned()),
             DefinedNameKind { name, scope, .. } => {
-                if let Ok(Some(parsed_defined_name)) = self.get_parsed_defined_name(name, *scope) {
+                if let Some(parsed_defined_name) =
+                    self.get_parsed_defined_name(name, *scope).cloned()
+                {
                     match parsed_defined_name {
                         ParsedDefinedName::CellReference(reference) => {
                             self.evaluate_cell(reference)
@@ -3237,20 +3241,20 @@ impl<'a> Model<'a> {
             .set_cell_with_number(row, column, value, style)
     }
 
-    // Helper function that returns a defined name given the name and scope
-    fn get_parsed_defined_name(
+    /// Finds a parsed defined name case-insensitively within the exact scope.
+    pub(crate) fn get_parsed_defined_name(
         &self,
         name: &str,
         scope: Option<u32>,
-    ) -> Result<Option<ParsedDefinedName>, String> {
+    ) -> Option<&ParsedDefinedName> {
         let name_upper = name.to_uppercase();
 
         for (key, df) in &self.parsed_defined_names {
-            if key.1.to_uppercase() == name_upper && key.0 == scope {
-                return Ok(Some(df.clone()));
+            if key.0 == scope && key.1.to_uppercase() == name_upper {
+                return Some(df);
             }
         }
-        Ok(None)
+        None
     }
 
     /// Gets the Excel Value (Bool, Number, String) of a cell

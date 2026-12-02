@@ -804,7 +804,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_primary(&mut self) -> Node {
-        let next_token = self.lexer.next_token();
+        let (token_start, next_token) = self.lexer.next_token_with_position();
         match next_token {
             TokenType::LeftParenthesis => {
                 let t = self.parse_expr();
@@ -1215,7 +1215,7 @@ impl<'a> Parser<'a> {
                 Node::ParseErrorKind {
                     formula: self.lexer.get_formula(),
                     expecting: vec![ExpectedTokens::Other],
-                    position: 0,
+                    position: token_start,
                     message: "Unexpected token: 'COMPARE'".to_string(),
                 }
             }
@@ -1224,7 +1224,7 @@ impl<'a> Parser<'a> {
                 Node::ParseErrorKind {
                     formula: self.lexer.get_formula(),
                     expecting: vec![ExpectedTokens::Other],
-                    position: 0,
+                    position: token_start,
                     message: "Unexpected token: 'SUM'".to_string(),
                 }
             }
@@ -1233,7 +1233,7 @@ impl<'a> Parser<'a> {
                 Node::ParseErrorKind {
                     formula: self.lexer.get_formula(),
                     expecting: vec![ExpectedTokens::Other],
-                    position: 0,
+                    position: token_start,
                     message: "Unexpected token: 'PRODUCT'".to_string(),
                 }
             }
@@ -1242,7 +1242,7 @@ impl<'a> Parser<'a> {
                 Node::ParseErrorKind {
                     formula: self.lexer.get_formula(),
                     expecting: vec![ExpectedTokens::Other],
-                    position: 0,
+                    position: token_start,
                     message: "Unexpected token: 'POWER'".to_string(),
                 }
             }
@@ -1251,7 +1251,7 @@ impl<'a> Parser<'a> {
                 Node::ParseErrorKind {
                     formula: self.lexer.get_formula(),
                     expecting: vec![ExpectedTokens::Other],
-                    position: 0,
+                    position: token_start,
                     message: "Unexpected token: '@'".to_string(),
                 }
             }
@@ -1268,13 +1268,13 @@ impl<'a> Parser<'a> {
             | TokenType::Percent => Node::ParseErrorKind {
                 formula: self.lexer.get_formula(),
                 expecting: vec![ExpectedTokens::Other],
-                position: 0,
+                position: token_start,
                 message: format!("Unexpected token: '{next_token:?}'"),
             },
             TokenType::LeftBracket => Node::ParseErrorKind {
                 formula: self.lexer.get_formula(),
                 expecting: vec![ExpectedTokens::Other],
-                position: 0,
+                position: token_start,
                 message: "Unexpected token: '['".to_string(),
             },
             TokenType::StructuredReference {

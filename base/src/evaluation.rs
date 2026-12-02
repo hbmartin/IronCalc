@@ -83,17 +83,9 @@ impl SettingsFingerprint {
 /// The converged result of the last full iterative calculation, which an
 /// incremental calculation may stand on while iteration stays enabled.
 ///
-/// Why that is exact: the dirty cells are everything statically downstream
-/// of the edits and of the volatile formulas, and a formula whose
-/// references are only known by evaluating it is volatile. A cell that
-/// feeds a cycle is upstream of its members, so if none of the cells the
-/// cycles reach is dirty, no cycle has a changed input. An iterative
-/// evaluation would then repeat every pass of every cycle as it ran before:
-/// the same values, the same number of iterations, the same residual. A
-/// dirty cell outside the cycles reads them as they converged, which is
-/// what the last pass of a full iteration gives it. A cycle the edits
-/// create runs through dirty cells only, and the pass, which does not
-/// iterate, finds it and falls back.
+/// A full iteration may enter a cycle from any of its downstream readers.
+/// Reuse requires unchanged formula topology, bounded reads, and no dirty
+/// input, member, or downstream reader of any cycle observed in this baseline.
 pub(crate) struct IterationBaseline {
     /// The settings it converged under.
     pub(crate) settings: IterativeCalculation,
@@ -101,6 +93,9 @@ pub(crate) struct IterationBaseline {
     pub(crate) require_two: bool,
     /// Every cell found on a loop in any pass, sorted.
     pub(crate) members: Vec<CellKey>,
+    /// Formula identities at the end of a scalar calculation with cycles.
+    /// Sorted by cell so sparse edits can be checked even before an index exists.
+    pub(crate) formulas: Vec<(CellKey, FormulaIdentity)>,
     /// The report of the calculation.
     pub(crate) report: CalculationReport,
 }
@@ -209,6 +204,24 @@ impl FormulaCell {
             }),
             _ => None,
         }
+    }
+}
+
+/// The part of a formula cell that determines its dependencies and whether
+/// it runs among the dynamic anchors or among the ordinary formula roots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FormulaIdentity {
+    index: i32,
+    array_kind: Option<bool>,
+}
+
+impl FormulaIdentity {
+    pub(crate) fn of(cell: &Cell) -> Option<Self> {
+        let formula = FormulaCell::of(cell)?;
+        Some(Self {
+            index: formula.f,
+            array_kind: formula.array.map(|(dynamic, _)| dynamic),
+        })
     }
 }
 
@@ -891,6 +904,7 @@ impl<'a> Model<'a> {
         }
         self.evaluation.scalar_only = None;
         self.evaluation.settings_fingerprint = None;
+        self.evaluation.cycle_reach = None;
         let settings = self.workbook.settings.iterative_calculation.clone();
         self.invalidate_report();
         self.evaluation.recursion_limit_hit = false;
@@ -919,20 +933,18 @@ impl<'a> Model<'a> {
             self.evaluation.report.converged = false;
             self.evaluation.report.failure = Some(CalculationFailure::RecursionLimit);
         }
+        let scalar_only =
+            self.scalar_formula_snapshot(self.evaluation.report.converged && !members.is_empty());
+        self.evaluation.scalar_only = Some(scalar_only.is_some());
         if settings.enabled && self.evaluation.report.converged {
             self.evaluation.iteration_baseline = Some(Arc::new(IterationBaseline {
                 settings,
                 require_two: self.evaluation.require_two_iterative_passes,
                 members,
+                formulas: scalar_only.unwrap_or_default(),
                 report: self.evaluation.report.clone(),
             }));
         }
-        self.evaluation.scalar_only = Some(self.workbook.worksheets.iter().all(|sheet| {
-            sheet
-                .sheet_data
-                .cells()
-                .all(|(_, _, cell)| scalar_calculation_cell(&cell))
-        }));
         self.evaluation.settings_fingerprint =
             Some(SettingsFingerprint::of(&self.workbook.settings));
         let scalar_only = self.evaluation.scalar_only == Some(true);
@@ -941,6 +953,26 @@ impl<'a> Model<'a> {
             self.evaluation.plans.clear();
         }
         self.record_display_timestamp();
+    }
+
+    /// Checks the scalar baseline and optionally captures formula topology in
+    /// the same scan. Array workbooks are handled by the full evaluator.
+    fn scalar_formula_snapshot(&self, capture: bool) -> Option<Vec<(CellKey, FormulaIdentity)>> {
+        let mut formulas = Vec::new();
+        for (sheet, worksheet) in self.workbook.worksheets.iter().enumerate() {
+            for (row, column, cell) in worksheet.sheet_data.cells() {
+                if !scalar_calculation_cell(&cell) {
+                    return None;
+                }
+                if capture {
+                    if let Some(identity) = FormulaIdentity::of(&cell) {
+                        formulas.push(((sheet as u32, row, column), identity));
+                    }
+                }
+            }
+        }
+        formulas.sort_unstable_by_key(|&(key, _)| key);
+        Some(formulas)
     }
 
     /// Whether the cached results were computed under the current settings.

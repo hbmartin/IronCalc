@@ -312,8 +312,8 @@ under. After a direct write to `workbook.settings.iterative_calculation` or
 `workbook.settings.date_system`, the next incremental call runs a full
 evaluation (`SettingsChanged`) and `fork_evaluation_session()` refuses the
 baseline until a calculation. Timezone and locale stay setter-only: evaluation
-reads their parsed values, which only their setters update. Range clears keep
-the recorded settings and stay incremental.
+reads their parsed values, which only their setters update. Forks inherit the
+source's effective timezone. Range clears keep the recorded settings.
 
 `set_iterative_calculation_deferred(enabled, maximum_iterations, maximum_change)
 -> Result<bool, ApiError>` stores settings without calculating. Invalid settings
@@ -362,7 +362,8 @@ meaning, and new variants get new codes.
 | `ArrayFormulas` | `array_formulas` | The baseline or the dependency index has arrays or spills |
 | `SettingsChanged` | `settings_changed` | Settings were written directly since the last calculation |
 | `IterationBaselineUnavailable` | `iteration_baseline_unavailable` | Iteration is enabled, and no converged iteration under the current settings is retained |
-| `EditsReachCycles` | `edits_reach_cycles` | Iteration is enabled and a cell to recalculate is on, or downstream of, a cycle of the converged iteration |
+| `EditsReachCycles` | `edits_reach_cycles` | An edit touched a cycle member, or a dirty formula is on or downstream of a cycle of the converged iteration |
+| `IterationReuseUnsafe` | `iteration_reuse_unsafe` | A cyclic baseline has a formula change or unresolved reads |
 | `CycleDetected` | `cycle_detected` | The pass found a circular reference |
 | `SpillRestart` | `spill_restart` | A spill contradicted an earlier read of the pass |
 | `BecameArray` | `became_array` | A recalculated formula now spills or is blocked |
@@ -370,8 +371,9 @@ meaning, and new variants get new codes.
 | `RecursionLimit` | `recursion_limit` | A recalculated formula reached a recursion limit |
 
 Reasons before the pass are checked in table order through
-`IterationBaselineUnavailable`; `EditsReachCycles` once the cells to recalculate
-are known; reasons after the pass, from `CycleDetected` on. The first that
+`IterationBaselineUnavailable`, followed by `EditsReachCycles` and
+`IterationReuseUnsafe` once the cells to recalculate are known. Reasons after
+the pass start at `CycleDetected`. The first that
 applies is reported, so a direct settings write on a failed baseline reports
 the failure. Through the public API `IterationBaselineUnavailable` is now
 effectively unreachable: everything that retires the converged iteration also
@@ -408,9 +410,12 @@ The calculation number increments once per outermost full or incremental
 calculation (a fallback inside an incremental call takes no second number) and
 restarts at zero whenever a seed is set, even the same one. Reseed per trial to
 make a worker's history irrelevant. Iterative passes repeat their calculation's
-draws; random cells feeding a cycle still report `VolatileCycle`. Draws outside
-a cell's formula, such as conditional-format rules, are numbered in call order
-from the last calculation. `None` restores the platform generator.
+draws. Random cells feeding a cycle still report `VolatileCycle`.
+Conditional-formatting rules use separate streams keyed by the seed, calculation
+number, sheet, and rule's storage index. Draws within a rule are numbered in
+evaluation order, including separate draws for each threshold. Redraws and
+priority changes retain the draw sequence for each rule. `None` restores the
+platform generator.
 
 Both hooks are local runtime options. Setting them invalidates nothing; forks
 inherit them, the seed with its calculation number; loading resets them. They
@@ -467,7 +472,8 @@ formula names are walked from the using cell, at most 64 names deep.
 `complete` is false for INDIRECT, OFFSET, `:` over an expression, `A1#`, calls
 to named functions or LET-bound LAMBDAs, tables, names that are LAMBDAs or
 named functions, name cycles and the depth cap. NOW, TODAY, RAND, RANDBETWEEN,
-RANDARRAY, CELL and INFO set `volatile`. Off-grid references are dropped;
+RANDARRAY, CELL and INFO set `volatile`, including when found in known named
+functions called directly or passed as values. Off-grid references are dropped;
 constants and empty cells have no precedents; a spilled value has its anchor.
 `function_usage()` counts built-in calls by English name in every formula
 cell, as the backend's `distill` walker does: LET counts, LAMBDA and named
@@ -504,34 +510,41 @@ has no arrays, so the next trial does not rebuild it. The public
 `evaluate_headless()` and `calculate()` still drop it: after a direct mutation
 of workbook internals, a public full evaluation still rebuilds everything.
 
-**Iteration baseline.** A full calculation with iteration enabled that
-converges is retained: its settings, the require-two switch, every cell found
-on a loop in any pass, and its report. With iteration enabled, an incremental
-call stands on it. If a cell to recalculate is on a cycle or statically
-downstream of one, it falls back with `EditsReachCycles`. Otherwise a normal,
-non-iterating pass runs and the retained report is reused; a cycle the edits
-create shows up in that pass as `CycleDetected` and falls back to a full
-iteration. This is exact: the cells to recalculate are everything downstream of
-the edits and of the volatile formulas, and a formula whose references are only
-known by evaluating it is volatile. So when none of them reaches a cycle, no
-cycle has a changed input, and a full iteration would repeat every pass as
-before, with the same values, iterations and residual. A recalculated cell
-outside the cycles reads them as they converged, which is what the last pass of
-a full iteration gives it. The retained iteration is retired by any other
-calculation (non-iterative or unconverged), by a settings or require-two
-change, and by report or calculation invalidation. Range clears keep it, and
-forks share it.
+**Iteration baseline.** A converged full iteration retains its settings,
+the require-two switch, the members of every cycle observed during iteration,
+and its report. A scalar cyclic baseline also retains formula identities so
+that a later edit can be checked even before the dependency index is built.
+Forks share the baseline.
+
+An edit to a cycle member, including a range clear or replacement with a
+constant, requires full iteration. A dirty formula on or downstream of a cycle
+also requires full iteration (`EditsReachCycles`). The latter protects the
+order in which a full pass enters the cycle: an early reader can choose a
+different first member even when the cycle's formulas and inputs stay the same.
+Formula additions, replacements, and removals or any unresolved reference
+footprint also require full iteration on a cyclic baseline
+(`IterationReuseUnsafe`). For example, INDIRECT can change where an early
+reader enters a cycle, and removing a formula can remove the reader entirely.
+
+The dependency index recalculates formulas with unresolved reads, including
+named functions passed as values, and walks their dependents just as it does
+for formulas that recalculate because they use RAND, NOW, or another volatile
+function. When a cyclic baseline passes these checks, its cycles are
+unaffected by the edits, so the incremental pass can reuse their results and
+report. A cycle formed during the pass still triggers a full calculation
+(`CycleDetected`). A failed or non-iterative calculation, a settings or
+require-two change, or explicit invalidation retires the baseline.
 
 The `calculation_benchmark` example's second section measures this: nine
-inputs per trial, two forked workers, outputs compared bit for bit between full
-and incremental trials. Its projection has 30,012 formulas on three sheets, the
+inputs per trial and two forked workers. Each trial compares the calculation
+status and the numeric output bits between full and incremental evaluation. Its projection has 30,012 formulas on three sheets, the
 output sheet first, so that evaluating in sheet order recurses through
 3,000-period chains; 18,012 of them depend on the inputs. The variants add a
 loop that some trials close (`occasional`), a self-referencing cell beside the
 chains or fed by an input (`cycle off edits`, `cycle on edits`), iteration, and
 inputs read through seeded `RAND()`. `reverse chain` is 20,000 formulas that
-each read the row below. `BENCH_FILTER` runs the scenarios whose name contains
-it.
+each read the row below. `BENCH_FILTER` must match at least one scenario,
+and `BENCH_TRIALS` must be positive.
 
 Milliseconds per trial, medians of four interleaved runs of 24 trials (two for
 the two slowest), before these changes and after, on a heavily loaded machine:
