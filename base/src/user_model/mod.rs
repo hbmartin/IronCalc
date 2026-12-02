@@ -1,5 +1,6 @@
 #![deny(missing_docs)]
 
+mod array_replay;
 mod autofill;
 mod border;
 mod border_utils;

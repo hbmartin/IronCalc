@@ -137,6 +137,7 @@ impl UserModel<'_> {
         &mut self,
         diff: &Diff,
         undo: bool,
+        arrays: &super::array_replay::ArrayReplay,
         conflicts: &mut crate::display::DisplayConflicts,
     ) -> Result<(), String> {
         use crate::expressions::types::Area;
@@ -333,9 +334,9 @@ impl UserModel<'_> {
             Vec::new()
         };
         let result = if undo {
-            self.apply_undo_diff_list(std::slice::from_ref(diff))
+            self.apply_undo_diff_list(std::slice::from_ref(diff), arrays)
         } else {
-            self.apply_diff_list(std::slice::from_ref(diff))
+            self.apply_diff_list(std::slice::from_ref(diff), arrays)
         };
         if let Some(ref area) = area {
             conflicts.area(&self.model, area);
