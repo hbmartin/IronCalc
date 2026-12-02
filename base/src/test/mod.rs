@@ -5,6 +5,8 @@ mod test_base_decimal;
 mod test_binary_search;
 mod test_calculation_contract;
 mod test_calculation_follow_up;
+mod test_calculation_outcome;
+mod test_calculation_settings;
 mod test_ceiling_floor;
 mod test_cell;
 mod test_cell_clear_contents;

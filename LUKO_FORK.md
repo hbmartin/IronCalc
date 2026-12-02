@@ -249,7 +249,8 @@ in the next incremental call, even when its explicit edit list is empty. Repeate
 clears accumulate; cleared formulas participate in dependency-index rebuilding.
 Pass every other edited cell to incremental calls. Structural model APIs invalidate
 cached state automatically; direct mutations of public workbook internals still
-require explicit full evaluation.
+require explicit full evaluation, except direct writes to the iterative or
+date-system settings, which are detected (see below).
 
 `fork_evaluation_session()` shares immutable parsed formulas and dependency
 indexes while isolating values and scratch state. It preserves dynamic
@@ -297,10 +298,90 @@ This does not increase engine defaults or application worker stacks. Resource
 limit configuration remains a Rust API; binding additions cover the comparison
 switch only.
 
-The public Model iteration setter still evaluates immediately. UserModel
+The public Model iteration setter still evaluates immediately;
+`set_iterative_calculation_deferred` (below) does not. UserModel
 setting changes and undo/redo respect paused evaluation and evaluate at most
 once per diff batch. Resuming evaluation retains the existing behavior: it
 re-enables automatic evaluation without itself triggering a calculation.
+
+## Settings detection, typed outcomes and stable codes
+
+Results record the iterative and date-system settings they were computed
+under. After a direct write to `workbook.settings.iterative_calculation` or
+`workbook.settings.date_system`, the next incremental call runs a full
+evaluation (`SettingsChanged`) and `fork_evaluation_session()` refuses the
+baseline until a calculation. Timezone and locale stay setter-only: evaluation
+reads their parsed values, which only their setters update. Range clears keep
+the recorded settings and stay incremental.
+
+`set_iterative_calculation_deferred(enabled, maximum_iterations, maximum_change)
+-> Result<bool, ApiError>` stores settings without calculating. Invalid settings
+return `ApiErrorKind::InvalidSettings` and change nothing. Settings equal to the
+current ones (tolerance compared bit for bit) return `Ok(false)` and change
+nothing. Otherwise it invalidates the calculation like the UserModel setter and
+returns `Ok(true)`: the report is `NotEvaluated`, forks are refused, and the next
+calculation, incremental or not, is full. `ApiError` (`ironcalc_base::inspect`)
+has a non-exhaustive `kind()` with a stable `code()`, a `message()` and an
+optional `position()`; it implements `Display`, `std::error::Error` and
+`Into<String>`.
+
+`calculate()` runs a headless full evaluation; `calculate_incremental(edited)`
+an incremental one. Both are `#[must_use]` and return a non-exhaustive
+`CalculationOutcome { report, path }`, with `path` one of `Full`,
+`Incremental { recomputed, index_rebuilt }` or `Fallback { reason }`.
+`index_rebuilt` is true on the first incremental call after a full calculation
+and after a formula edit. `check()` returns the report's `CalculationFailure`,
+or `NotEvaluated` for an unsuccessful report naming none. A fallback has already
+run the full evaluation; its report stands. `evaluate()`, `evaluate_headless()`
+and `evaluate_incremental_headless()` keep their signatures and behavior; the
+last returns `None` exactly when `calculate_incremental` reports `Fallback`.
+
+`CalculationFailure` and `IncrementalFallback` have `code()` and a
+human-readable `Display`; `CalculationFailure` is also a `std::error::Error`.
+Both enums are non-exhaustive. Codes are a stable contract: a code never changes
+meaning, and new variants get new codes.
+
+| `CalculationFailure` | Code |
+| --- | --- |
+| `InvalidSettings` | `invalid_settings` |
+| `CircularReference` | `circular_reference` |
+| `IterationLimit` | `iteration_limit` |
+| `NonNumericCycle` | `non_numeric_cycle` |
+| `NonFiniteValue` | `non_finite_value` |
+| `CyclicArray` | `cyclic_array` |
+| `RecursionLimit` | `recursion_limit` |
+| `VolatileCycle` | `volatile_cycle` |
+| `NotEvaluated` | `not_evaluated` |
+
+| `IncrementalFallback` | Code | Reported when |
+| --- | --- | --- |
+| `NotEvaluated` | `not_evaluated` | Nothing calculated since the last invalidation, or no formula results |
+| `UnsuccessfulBaseline` | `unsuccessful_baseline` | The last calculation failed, other than below |
+| `CircularBaseline` | `circular_baseline` | It failed with `CircularReference` or `CyclicArray` |
+| `ArrayFormulas` | `array_formulas` | The baseline or the dependency index has arrays or spills |
+| `SettingsChanged` | `settings_changed` | Settings were written directly since the last calculation |
+| `IterationBaselineUnavailable` | `iteration_baseline_unavailable` | Iteration is enabled |
+| `EditsReachCycles` | `edits_reach_cycles` | Reserved for scoped iteration; not reported yet |
+| `CycleDetected` | `cycle_detected` | The pass found a circular reference |
+| `SpillRestart` | `spill_restart` | A spill contradicted an earlier read of the pass |
+| `BecameArray` | `became_array` | A recalculated formula now spills or is blocked |
+| `SpillChanged` | `spill_changed` | A spill changed outside the recalculated cells |
+| `RecursionLimit` | `recursion_limit` | A recalculated formula reached a recursion limit |
+
+Reasons before the pass are checked in table order through
+`IterationBaselineUnavailable`; reasons after the pass, from `CycleDetected` on.
+The first that applies is reported, so a direct settings write on a failed
+baseline reports the failure.
+
+Iteration compares cycle members in `(sheet, row, column)` order. When several
+members fail, the reported failure and the residual up to it no longer depend
+on hash order. Cycle, volatility and runtime-read sets use the fixed position
+hasher.
+
+`Error::NIMPL` displays as `#N/IMPL!`, its English name, which
+`get_error_by_english_name` and `is_english_error_string` expect; it printed
+`#N/IMPL`. Cell text already showed `#N/IMPL!`. Criteria matching and text
+conversion of the error, which use `Display`, now agree with it.
 
 ## Determinism hooks
 

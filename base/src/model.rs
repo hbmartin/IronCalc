@@ -267,6 +267,12 @@ impl<'a> Model<'a> {
         if !self.evaluation.report.converged || self.evaluation.report.iterations == 0 {
             return Err("evaluate a converged baseline before forking a session".to_string());
         }
+        if !self.settings_match_calculation() {
+            return Err(
+                "calculation settings changed since the last calculation; evaluate before forking"
+                    .to_string(),
+            );
+        }
         let mut evaluation = Evaluation::default();
         evaluation.cells = self.evaluation.cells.clone();
         evaluation.report = self.evaluation.report.clone();
@@ -279,6 +285,7 @@ impl<'a> Model<'a> {
         evaluation.pinned_time = self.evaluation.pinned_time;
         evaluation.random = self.evaluation.random;
         evaluation.scalar_only = self.evaluation.scalar_only;
+        evaluation.settings_fingerprint = self.evaluation.settings_fingerprint;
         Ok(Model {
             workbook: self.workbook.clone(),
             parsed_formulas: self.parsed_formulas.clone(),
