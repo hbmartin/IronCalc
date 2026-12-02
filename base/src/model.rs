@@ -314,6 +314,8 @@ impl<'a> Model<'a> {
         evaluation.max_lambda_depth = self.evaluation.max_lambda_depth;
         evaluation.require_two_iterative_passes = self.evaluation.require_two_iterative_passes;
         evaluation.display_timestamp = self.evaluation.display_timestamp;
+        evaluation.pinned_time = self.evaluation.pinned_time;
+        evaluation.random = self.evaluation.random;
         evaluation.scalar_only = self.evaluation.scalar_only;
         Ok(Model {
             workbook: self.workbook.clone(),

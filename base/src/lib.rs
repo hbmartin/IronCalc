@@ -54,6 +54,7 @@ mod cast;
 mod conditional_formatting;
 mod constants;
 mod cut_paste;
+mod determinism;
 mod display;
 mod evaluation;
 mod functions;
