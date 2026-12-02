@@ -5,7 +5,10 @@ use crate::{
     expressions::{parser::Node, types::CellReferenceIndex},
     functions::Function,
     model::Model,
-    types::{CalculationFailure, CalculationReport},
+    types::{
+        CalculationFailure, CalculationOutcome, CalculationPath, CalculationReport,
+        IncrementalFallback,
+    },
 };
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -14,6 +17,13 @@ use std::sync::Arc;
 type Key = (u32, i32, i32);
 type Rectangle = (u32, i32, i32, i32, i32);
 type IndexedSpan = (i32, i32, usize);
+/// What a successful incremental pass did.
+struct IncrementalPass {
+    /// The formula cells evaluated again, in sorted order.
+    recomputed: Vec<Key>,
+    /// Whether the dependency index was built for this pass.
+    index_rebuilt: bool,
+}
 #[derive(Clone, Debug)]
 enum Ref {
     Cell(u32, i32, i32),
@@ -311,24 +321,115 @@ impl Model<'_> {
 
     /// Incremental calculation without UI caches. Cyclic/array calculations
     /// conservatively retain the full evaluator and its convergence contract.
+    /// [`Model::calculate_incremental`] also says which path was taken and why.
     pub fn evaluate_incremental_headless(
         &mut self,
         edited: &[(u32, i32, i32)],
     ) -> Option<Vec<Key>> {
+        self.incremental_core(edited)
+            .ok()
+            .map(|pass| pass.recomputed)
+    }
+
+    /// Recalculates after edits like [`Model::evaluate_incremental_headless`],
+    /// and returns the report with the path that produced it: the number of
+    /// formulas evaluated again, or why a full evaluation ran instead (see
+    /// [`IncrementalFallback`] for the order in which reasons are checked).
+    /// Supply every edited cell, as for `evaluate_incremental_headless`.
+    #[must_use = "a calculation can fail: inspect the outcome, e.g. with `check()`"]
+    pub fn calculate_incremental(&mut self, edited: &[(u32, i32, i32)]) -> CalculationOutcome {
+        let path = match self.incremental_core(edited) {
+            Ok(pass) => CalculationPath::Incremental {
+                recomputed: pass.recomputed.len(),
+                index_rebuilt: pass.index_rebuilt,
+            },
+            Err(reason) => CalculationPath::Fallback { reason },
+        };
+        CalculationOutcome {
+            report: self.evaluation.report.clone(),
+            path,
+        }
+    }
+
+    /// Runs the full evaluation in place of an incremental pass.
+    fn fall_back(&mut self, reason: IncrementalFallback) -> IncrementalFallback {
+        self.evaluate_headless();
+        reason
+    }
+
+    /// Why the last calculation cannot seed an incremental pass, if it cannot.
+    /// The order is documented on [`IncrementalFallback`].
+    fn baseline_fallback(&self) -> Option<IncrementalFallback> {
+        let evaluation = &self.evaluation;
+        let report = &evaluation.report;
+        // A range clear retires the report but keeps a converged baseline.
+        let retained = report.converged || evaluation.pending_scalar_clears.is_some();
+        let reason = if !retained {
+            match report.failure {
+                Some(CalculationFailure::NotEvaluated) => IncrementalFallback::NotEvaluated,
+                Some(CalculationFailure::CircularReference | CalculationFailure::CyclicArray) => {
+                    IncrementalFallback::CircularBaseline
+                }
+                _ => IncrementalFallback::UnsuccessfulBaseline,
+            }
+        } else if evaluation.scalar_only.is_none()
+            || evaluation.settings_fingerprint.is_none()
+            || evaluation.cells.is_empty()
+        {
+            IncrementalFallback::NotEvaluated
+        } else if evaluation.scalar_only == Some(false) {
+            IncrementalFallback::ArrayFormulas
+        } else if !evaluation.circular.is_empty() {
+            IncrementalFallback::CircularBaseline
+        } else if !self.settings_match_calculation() {
+            // Settings written directly to the public workbook since the last
+            // full evaluation (e.g. disabling iteration) invalidate its results.
+            IncrementalFallback::SettingsChanged
+        } else if self.workbook.settings.iterative_calculation.enabled {
+            IncrementalFallback::IterationBaselineUnavailable
+        } else {
+            return None;
+        };
+        Some(reason)
+    }
+
+    /// Why the results of an incremental pass cannot stand, if they cannot.
+    fn pass_fallback(&self, dirty: &[Key]) -> Option<IncrementalFallback> {
+        let evaluation = &self.evaluation;
+        let became_array = || {
+            dirty.iter().any(|&(s, r, c)| {
+                self.workbook.worksheets[s as usize]
+                    .cell(r, c)
+                    .is_some_and(|cell| !scalar_calculation_cell(&cell))
+            })
+        };
+        if !evaluation.circular.is_empty() {
+            Some(IncrementalFallback::CycleDetected)
+        } else if evaluation.restart.is_some() {
+            Some(IncrementalFallback::SpillRestart)
+        } else if became_array() {
+            Some(IncrementalFallback::BecameArray)
+        } else if evaluation.spill_changed {
+            Some(IncrementalFallback::SpillChanged)
+        } else if evaluation.recursion_limit_hit {
+            Some(IncrementalFallback::RecursionLimit)
+        } else {
+            None
+        }
+    }
+
+    /// The incremental calculation. Every `Err` has run the full evaluation,
+    /// whose report then stands.
+    fn incremental_core(&mut self, edited: &[Key]) -> Result<IncrementalPass, IncrementalFallback> {
         let _clock = self.start_calculation();
         let _writes = self.observe_calculation_writes();
-        if self.workbook.settings.iterative_calculation.enabled
-            || (!self.evaluation.report.converged
-                && self.evaluation.pending_scalar_clears.is_none())
-            || self.evaluation.scalar_only != Some(true)
-            || self.evaluation.cells.is_empty()
-            || !self.evaluation.circular.is_empty()
-        {
-            self.evaluate_headless();
-            return None;
+        if let Some(reason) = self.baseline_fallback() {
+            return Err(self.fall_back(reason));
         }
+        let mut index_rebuilt = false;
         if self.dependency_index.is_none() {
             self.build_dependency_index();
+            index_rebuilt = true;
         }
         let all_edits = match self.evaluation.pending_scalar_clears.take() {
             Some(pending) if !pending.is_empty() => {
@@ -345,7 +446,11 @@ impl Model<'_> {
             _ => Cow::Borrowed(edited),
         };
         let edited = all_edits.as_ref();
-        let mut index = Arc::clone(self.dependency_index.as_ref()?);
+        // Building always stores an index. Should that ever change, fall back
+        // rather than leave the edits uncalculated.
+        let Some(mut index) = self.dependency_index.clone() else {
+            return Err(self.fall_back(IncrementalFallback::NotEvaluated));
+        };
         let structure_changed =
             edited.iter().any(
                 |key| match (index.formulas.get(key), self.incremental_node(*key)) {
@@ -356,11 +461,14 @@ impl Model<'_> {
             );
         if structure_changed {
             self.build_dependency_index();
-            index = Arc::clone(self.dependency_index.as_ref()?);
+            index_rebuilt = true;
+            let Some(rebuilt) = self.dependency_index.clone() else {
+                return Err(self.fall_back(IncrementalFallback::NotEvaluated));
+            };
+            index = rebuilt;
         }
         if index.has_arrays {
-            self.evaluate_headless();
-            return None;
+            return Err(self.fall_back(IncrementalFallback::ArrayFormulas));
         }
         let mut seen = HashSet::new();
         let mut queue: VecDeque<Key> = edited.iter().copied().collect();
@@ -413,19 +521,8 @@ impl Model<'_> {
         }
         self.evaluation.in_pass = false;
         self.evaluation.root = None;
-        let became_array = dirty.iter().any(|&(s, r, c)| {
-            self.workbook.worksheets[s as usize]
-                .cell(r, c)
-                .is_some_and(|cell| !scalar_calculation_cell(&cell))
-        });
-        if self.evaluation.restart.is_some()
-            || !self.evaluation.circular.is_empty()
-            || became_array
-            || self.evaluation.spill_changed
-            || self.evaluation.recursion_limit_hit
-        {
-            self.evaluate_headless();
-            return None;
+        if let Some(reason) = self.pass_fallback(&dirty) {
+            return Err(self.fall_back(reason));
         }
         self.evaluation.report = CalculationReport {
             converged: true,
@@ -436,7 +533,10 @@ impl Model<'_> {
         };
         self.dependency_index = Some(index);
         self.record_display_timestamp();
-        Some(dirty)
+        Ok(IncrementalPass {
+            recomputed: dirty,
+            index_rebuilt,
+        })
     }
 }
 

@@ -46,11 +46,38 @@ use crate::calc_result::CalcResult;
 use crate::constants::{LAST_COLUMN, LAST_ROW};
 use crate::expressions::token::Error;
 use crate::expressions::types::CellReferenceIndex;
+use crate::inspect::{ApiError, ApiErrorKind};
 use crate::model::Model;
 use crate::types::{
-    ArrayKind, CalculationFailure, CalculationReport, Cell, FormulaValue, IterativeCalculation,
-    Worksheet,
+    ArrayKind, CalculationFailure, CalculationOutcome, CalculationPath, CalculationReport, Cell,
+    DateSystem, FormulaValue, IterativeCalculation, WorkbookSettings, Worksheet,
 };
+
+/// The workbook settings that formula evaluation reads directly from
+/// `workbook.settings`. Cached results are only valid for the settings they
+/// were computed under: `Model::workbook` is public, so these can change
+/// without passing through a setter that invalidates the calculation.
+/// Timezone and locale are excluded because evaluation reads the parsed
+/// `Model::tz`/`Model::locale`, which only their setters update.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SettingsFingerprint {
+    iterative_enabled: bool,
+    maximum_iterations: u32,
+    maximum_change_bits: u64,
+    date_system: DateSystem,
+}
+
+impl SettingsFingerprint {
+    pub(crate) fn of(settings: &WorkbookSettings) -> Self {
+        let iterative = &settings.iterative_calculation;
+        SettingsFingerprint {
+            iterative_enabled: iterative.enabled,
+            maximum_iterations: iterative.maximum_iterations,
+            maximum_change_bits: iterative.maximum_change.to_bits(),
+            date_system: settings.date_system,
+        }
+    }
+}
 
 /// The hasher of the maps the evaluation keeps about positions. Their keys are
 /// three small integers and every formula looks several of them up, which
@@ -463,7 +490,7 @@ pub(crate) struct Evaluation {
     /// Set when a read closed a loop during the current iterative calculation.
     /// Without one there is nothing to recalculate.
     pub(crate) loop_met: bool,
-    pub(crate) iterative_cells: HashSet<CellKey>,
+    pub(crate) iterative_cells: HashSet<CellKey, KeyBuild>,
     pub(crate) report: CalculationReport,
     pub(crate) display: crate::display::DisplayState,
     pub(crate) require_two_iterative_passes: bool,
@@ -482,9 +509,12 @@ pub(crate) struct Evaluation {
     pub(crate) recursion_failures: HashSet<CellKey>,
     /// Eligibility of the last complete evaluation, checked before indexing.
     pub(crate) scalar_only: Option<bool>,
+    /// Settings the cached results were computed under. `None` until a full
+    /// evaluation completes; incremental evaluation requires a match.
+    pub(crate) settings_fingerprint: Option<SettingsFingerprint>,
     pub(crate) spill_changed: bool,
-    pub(crate) runtime_reads: HashMap<CellKey, HashSet<CellKey>>,
-    pub(crate) random_cells: HashSet<CellKey>,
+    pub(crate) runtime_reads: HashMap<CellKey, HashSet<CellKey, KeyBuild>, KeyBuild>,
+    pub(crate) random_cells: HashSet<CellKey, KeyBuild>,
     #[cfg(test)]
     pub(crate) full_evaluations: usize,
     #[cfg(test)]
@@ -561,7 +591,7 @@ impl Default for Evaluation {
             unwinding: false,
             iterating: false,
             loop_met: false,
-            iterative_cells: HashSet::new(),
+            iterative_cells: HashSet::default(),
             report: CalculationReport::default(),
             display: crate::display::DisplayState::default(),
             require_two_iterative_passes: true,
@@ -574,9 +604,10 @@ impl Default for Evaluation {
             recursion_limit_hit: false,
             recursion_failures: HashSet::new(),
             scalar_only: None,
+            settings_fingerprint: None,
             spill_changed: false,
-            runtime_reads: HashMap::new(),
-            random_cells: HashSet::new(),
+            runtime_reads: HashMap::default(),
+            random_cells: HashSet::default(),
             #[cfg(test)]
             full_evaluations: 0,
             #[cfg(test)]
@@ -698,6 +729,44 @@ impl<'a> Model<'a> {
         self.evaluation.require_two_iterative_passes
     }
 
+    /// Sets the iterative calculation settings without calculating, unlike
+    /// [`Model::set_iterative_calculation`]. The settings are validated first:
+    /// invalid ones are rejected with [`ApiErrorKind::InvalidSettings`] and
+    /// nothing changes. Settings equal to the current ones (the tolerance
+    /// compared bit for bit) return `Ok(false)` and change nothing either.
+    /// Otherwise the settings are stored, the calculation is invalidated and
+    /// `Ok(true)` is returned: the report is `NotEvaluated`, forking a session
+    /// is refused, and the next calculation, incremental or not, is a full one.
+    pub fn set_iterative_calculation_deferred(
+        &mut self,
+        enabled: bool,
+        maximum_iterations: u32,
+        maximum_change: f64,
+    ) -> Result<bool, ApiError> {
+        let invalid = |message: String| ApiError::new(ApiErrorKind::InvalidSettings, message, None);
+        IterativeCalculation {
+            enabled,
+            maximum_iterations,
+            maximum_change,
+        }
+        .validate()
+        .map_err(invalid)?;
+        let current = &self.workbook.settings.iterative_calculation;
+        if current.enabled == enabled
+            && current.maximum_iterations == maximum_iterations
+            && current.maximum_change.to_bits() == maximum_change.to_bits()
+        {
+            return Ok(false);
+        }
+        self.set_iterative_calculation_without_evaluation(
+            enabled,
+            maximum_iterations,
+            maximum_change,
+        )
+        .map_err(invalid)?;
+        Ok(true)
+    }
+
     /// Report-only invalidation also retires any retained incremental baseline.
     pub(crate) fn invalidate_report(&mut self) {
         self.evaluation.report = CalculationReport::default();
@@ -711,6 +780,7 @@ impl<'a> Model<'a> {
         self.evaluation.cells.clear();
         self.evaluation.circular.clear();
         self.evaluation.scalar_only = None;
+        self.evaluation.settings_fingerprint = None;
         self.invalidate_report();
         self.evaluation.display.formatting_requested |= self.evaluation.display.edit_depth > 0;
     }
@@ -739,6 +809,7 @@ impl<'a> Model<'a> {
         }
         self.dependency_index = None;
         self.evaluation.scalar_only = None;
+        self.evaluation.settings_fingerprint = None;
         let settings = self.workbook.settings.iterative_calculation.clone();
         self.invalidate_report();
         self.evaluation.recursion_limit_hit = false;
@@ -771,7 +842,26 @@ impl<'a> Model<'a> {
                 .cells()
                 .all(|(_, _, cell)| scalar_calculation_cell(&cell))
         }));
+        self.evaluation.settings_fingerprint =
+            Some(SettingsFingerprint::of(&self.workbook.settings));
         self.record_display_timestamp();
+    }
+
+    /// Whether the cached results were computed under the current settings.
+    pub(crate) fn settings_match_calculation(&self) -> bool {
+        self.evaluation.settings_fingerprint
+            == Some(SettingsFingerprint::of(&self.workbook.settings))
+    }
+
+    /// Evaluates every formula, like [`Model::evaluate_headless`], and returns
+    /// the report. Use [`CalculationOutcome::check`] to reject a failure.
+    #[must_use = "a calculation can fail: inspect the outcome, e.g. with `check()`"]
+    pub fn calculate(&mut self) -> CalculationOutcome {
+        self.evaluate_headless();
+        CalculationOutcome {
+            report: self.evaluation.report.clone(),
+            path: CalculationPath::Full,
+        }
     }
 
     /// Explicit convergence status; reaching the cap is never convergence.
@@ -794,6 +884,9 @@ impl<'a> Model<'a> {
         self.evaluation.iterating = true;
         self.evaluation.iterative_cells.clear();
         let mut previous = HashMap::new();
+        // Cycle members in key order, so that which failure is found first,
+        // and the residual up to it, do not depend on hashing.
+        let mut members: Vec<CellKey> = Vec::new();
         let mut restarts = 0;
         #[cfg(test)]
         {
@@ -824,8 +917,11 @@ impl<'a> Model<'a> {
             let mut change = 0.0_f64;
             let mut failure = None;
             let mut exact_stable = true;
-            let mut current = HashMap::with_capacity(self.evaluation.iterative_cells.len());
-            for &(sheet, row, column) in &self.evaluation.iterative_cells {
+            members.clear();
+            members.extend(self.evaluation.iterative_cells.iter().copied());
+            members.sort_unstable();
+            let mut current = HashMap::with_capacity(members.len());
+            for &(sheet, row, column) in &members {
                 let cell = CellReferenceIndex { sheet, row, column };
                 let position = (sheet, row, column);
                 let before = previous
