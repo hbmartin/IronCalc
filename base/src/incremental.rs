@@ -315,7 +315,7 @@ impl Model<'_> {
         &mut self,
         edited: &[(u32, i32, i32)],
     ) -> Option<Vec<Key>> {
-        let _clock = self.start_calculation_clock();
+        let _clock = self.start_calculation();
         let _writes = self.observe_calculation_writes();
         if self.workbook.settings.iterative_calculation.enabled
             || (!self.evaluation.report.converged

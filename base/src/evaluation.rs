@@ -472,6 +472,10 @@ pub(crate) struct Evaluation {
     /// Instant matching the displayed results, or the initial formatting snapshot.
     /// Retained across redraws and invalidation, but never serialized.
     pub(crate) display_timestamp: Option<i64>,
+    /// Instant used instead of the wall clock (`Model::set_calculation_time`).
+    pub(crate) pinned_time: Option<i64>,
+    /// Seeded draws (`Model::set_random_seed`).
+    pub(crate) random: crate::determinism::RandomState,
     pub(crate) lambda_depth: usize,
     pub(crate) max_lambda_depth: usize,
     pub(crate) recursion_limit_hit: bool,
@@ -563,6 +567,8 @@ impl Default for Evaluation {
             require_two_iterative_passes: true,
             calculation_time: Arc::new(Mutex::new(None)),
             display_timestamp: None,
+            pinned_time: None,
+            random: crate::determinism::RandomState::default(),
             lambda_depth: 0,
             max_lambda_depth: 256,
             recursion_limit_hit: false,
@@ -636,7 +642,11 @@ impl<'a> Model<'a> {
         if timestamp.is_some() {
             return None;
         }
-        *timestamp = Some(retained.unwrap_or_else(crate::model::get_milliseconds_since_epoch));
+        *timestamp = Some(
+            retained
+                .or(self.evaluation.pinned_time)
+                .unwrap_or_else(crate::model::get_milliseconds_since_epoch),
+        );
         Some(CalculationTimeGuard(Arc::clone(
             &self.evaluation.calculation_time,
         )))
@@ -652,7 +662,9 @@ impl<'a> Model<'a> {
             timestamp.is_some(),
             "date evaluation requires an active clock scope"
         );
-        timestamp.unwrap_or_else(crate::model::get_milliseconds_since_epoch)
+        timestamp
+            .or(self.evaluation.pinned_time)
+            .unwrap_or_else(crate::model::get_milliseconds_since_epoch)
     }
 
     /// Publish the active instant only after calculation or initial formatting
@@ -719,7 +731,7 @@ impl<'a> Model<'a> {
 
     /// Calculates without rebuilding conditional-formatting/UI caches.
     pub fn evaluate_headless(&mut self) {
-        let _clock = self.start_calculation_clock();
+        let _clock = self.start_calculation();
         let _writes = self.observe_calculation_writes();
         #[cfg(test)]
         {
@@ -1493,11 +1505,14 @@ impl<'a> Model<'a> {
             self.remove_dynamic_link(&key);
         }
         self.evaluation.depth += 1;
+        // Seeded draws are numbered per formula run, whatever ran before it.
+        let outer_draws = std::mem::take(&mut self.evaluation.random.draws);
         let result = if self.evaluation.circular.contains(&key) {
             circular_reference(cell_reference)
         } else {
             self.compute_formula(cell_reference, cell.f)
         };
+        self.evaluation.random.draws = outer_draws;
         self.evaluation.depth -= 1;
         if self.evaluation.unwinding {
             self.evaluation.recursion_failures.remove(&key);

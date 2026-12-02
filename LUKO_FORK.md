@@ -302,6 +302,36 @@ setting changes and undo/redo respect paused evaluation and evaluate at most
 once per diff batch. Resuming evaluation retains the existing behavior: it
 re-enables automatic evaluation without itself triggering a calculation.
 
+## Determinism hooks
+
+`set_calculation_time(Some(ms))` pins the instant TODAY and NOW use, in
+milliseconds since the Unix epoch; `get_calculation_time()` reads it. Pinned
+calculations never read the wall clock. The pin applies from the next full or
+incremental calculation, shared by its passes, restarts, replays and fallbacks.
+Formatting redraws keep the displayed results' instant. `None` restores the
+wall clock.
+
+`set_random_seed(Some(seed))` makes RAND, RANDBETWEEN and RANDARRAY
+reproducible; `get_random_seed()` reads it. Draws are keyed by cell, not taken
+from a stream: a splitmix64 chain absorbs the seed, calculation number, sheet
+index, row, column and the draw's index within the cell's formula run
+(RANDARRAY in row-major order), and the top 53 bits map to `[0, 1)`. Integer
+arithmetic gives identical bits natively and in wasm. Values do not depend on
+evaluation order, restarts or unwind/replay, so full and incremental
+calculations, and reused and fresh forks, agree given the same seed and edits.
+The calculation number increments once per outermost full or incremental
+calculation (a fallback inside an incremental call takes no second number) and
+restarts at zero whenever a seed is set, even the same one. Reseed per trial to
+make a worker's history irrelevant. Iterative passes repeat their calculation's
+draws; random cells feeding a cycle still report `VolatileCycle`. Draws outside
+a cell's formula, such as conditional-format rules, are numbered in call order
+from the last calculation. `None` restores the platform generator.
+
+Both hooks are local runtime options. Setting them invalidates nothing; forks
+inherit them, the seed with its calculation number; loading resets them. They
+are absent from workbook serialization, history and collaboration. Rust only;
+bindings are unchanged.
+
 ## Compatibility and validation
 
 The internal bitcode workbook format changed with calculation settings.
