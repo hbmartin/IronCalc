@@ -1,5 +1,8 @@
 //! Isolated, sparse preparation. Nothing is published until every operation succeeds.
-use super::clipboard::{ClipboardData, ClipboardPastePlan, ClipboardTuple};
+use super::{
+    clipboard::{ClipboardData, ClipboardPastePlan, ClipboardTuple},
+    rect_index::{Rectangle, RectangleIndex},
+};
 use crate::{
     expressions::types::Area,
     types::{Cell, Workbook, Worksheet},
@@ -14,72 +17,6 @@ pub(super) struct PreparedClipboard<'a> {
     links: Vec<((u32, i32, i32), Option<crate::types::Link>)>,
 }
 
-// Balanced spatial bounds avoid checking every array-owner rectangle per write.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct Rectangle {
-    row: i64,
-    column: i64,
-    bottom: i64,
-    right: i64,
-}
-impl Rectangle {
-    fn of(a: &Area) -> Self {
-        Self {
-            row: i64::from(a.row),
-            column: i64::from(a.column),
-            bottom: i64::from(a.row) + i64::from(a.height),
-            right: i64::from(a.column) + i64::from(a.width),
-        }
-    }
-    fn contains(self, row: i64, column: i64) -> bool {
-        self.row <= row && row < self.bottom && self.column <= column && column < self.right
-    }
-    fn covers(self, other: Self) -> bool {
-        self.row <= other.row
-            && self.column <= other.column
-            && self.bottom >= other.bottom
-            && self.right >= other.right
-    }
-    fn union(self, other: Self) -> Self {
-        Self {
-            row: self.row.min(other.row),
-            column: self.column.min(other.column),
-            bottom: self.bottom.max(other.bottom),
-            right: self.right.max(other.right),
-        }
-    }
-}
-struct RectangleIndex {
-    bounds: Rectangle,
-    children: Option<(Box<Self>, Box<Self>)>,
-}
-impl RectangleIndex {
-    fn build(mut rectangles: Vec<Rectangle>) -> Option<Box<Self>> {
-        let bounds = rectangles.iter().copied().reduce(Rectangle::union)?;
-        let children = if rectangles.len() == 1 {
-            None
-        } else {
-            let rows = bounds.bottom - bounds.row >= bounds.right - bounds.column;
-            rectangles.sort_unstable_by_key(|r| {
-                if rows {
-                    r.row + r.bottom
-                } else {
-                    r.column + r.right
-                }
-            });
-            let right = rectangles.split_off(rectangles.len() / 2);
-            Some((Self::build(rectangles)?, Self::build(right)?))
-        };
-        Some(Box::new(Self { bounds, children }))
-    }
-    fn contains(&self, row: i64, column: i64, visits: &mut usize) -> bool {
-        *visits += 1;
-        self.bounds.contains(row, column)
-            && self.children.as_ref().is_none_or(|(a, b)| {
-                a.contains(row, column, visits) || b.contains(row, column, visits)
-            })
-    }
-}
 #[derive(Default)]
 struct ClipboardFootprintBuilder {
     points: HashSet<(u32, i32, i32)>,
@@ -89,7 +26,7 @@ struct ClipboardFootprintBuilder {
 struct ClipboardFootprint {
     points: HashSet<(u32, i32, i32)>,
     primary: HashMap<u32, Vec<Rectangle>>,
-    indexes: HashMap<u32, Box<RectangleIndex>>,
+    indexes: HashMap<u32, Box<RectangleIndex<()>>>,
     #[cfg(test)]
     visits: std::cell::Cell<usize>,
 }
@@ -126,6 +63,7 @@ impl ClipboardFootprintBuilder {
                         .get(&sheet)
                         .is_some_and(|primary| primary.iter().any(|p| p.covers(*r)))
                 })
+                .map(|r| (r, ()))
                 .collect();
             if let Some(index) = RectangleIndex::build(rectangles) {
                 indexes.insert(sheet, index);

@@ -313,7 +313,8 @@ impl UserModel<'_> {
             | Diff::DeleteConditionalFormatting { .. }
             | Diff::UpdateConditionalFormatting { .. }
             | Diff::SwapConditionalFormattingPriority { .. }
-            | Diff::SetCellLink { .. } => {}
+            | Diff::SetCellLink { .. }
+            | Diff::CseReplay(_) => {}
         }
         if let Some(ref area) = area {
             conflicts.area(&self.model, area);

@@ -81,14 +81,20 @@ impl<'a> UserModel<'a> {
                             .worksheet_mut(*sheet)?
                             .clear_spill_children((*row, *column), (w, h));
                     }
-                    let ws = self.model.workbook.worksheet_mut(*sheet)?;
-                    if replaced_child {
-                        ws.cell_clear_contents(*row, *column)?;
+                    if replaced_child || old_value.is_none() {
+                        self.model
+                            .workbook
+                            .worksheet_mut(*sheet)?
+                            .cell_clear_contents(*row, *column)?;
                     }
                     if let Some(value) = old_value.as_ref() {
-                        ws.restore_replay_cell(*row, *column, value.clone())?;
-                    } else {
-                        ws.cell_clear_contents(*row, *column)?;
+                        arrays.restore_cell(
+                            &mut self.model,
+                            *sheet,
+                            *row,
+                            *column,
+                            value.clone(),
+                        )?;
                     }
                 }
                 Diff::SetArrayValue {
@@ -123,7 +129,7 @@ impl<'a> UserModel<'a> {
                             if let Some(cell) = cell {
                                 let r = *row + ri as i32;
                                 let c = *column + ci as i32;
-                                ws.restore_replay_cell(r, c, cell.clone())?;
+                                arrays.restore_cell(&mut self.model, *sheet, r, c, cell.clone())?;
                             }
                         }
                     }
@@ -173,10 +179,7 @@ impl<'a> UserModel<'a> {
                                 continue;
                             }
                             if let Some(value) = old_value[row_index][col_index].clone() {
-                                self.model
-                                    .workbook
-                                    .worksheet_mut(*sheet)?
-                                    .restore_replay_cell(r, c, value)?;
+                                arrays.restore_cell(&mut self.model, *sheet, r, c, value)?;
                             }
                         }
                     }
@@ -197,10 +200,7 @@ impl<'a> UserModel<'a> {
                             let col_index = (c - *column) as usize;
                             if let Some(value) = old_value[row_index][col_index].clone() {
                                 if !arrays.skips(*sheet, r, c) {
-                                    self.model
-                                        .workbook
-                                        .worksheet_mut(*sheet)?
-                                        .restore_replay_cell(r, c, value)?;
+                                    arrays.restore_cell(&mut self.model, *sheet, r, c, value)?;
                                 }
                                 let style = &old_style[row_index][col_index];
                                 self.model.set_cell_style(*sheet, r, c, style)?;
@@ -711,6 +711,7 @@ impl<'a> UserModel<'a> {
                         }
                     }
                 }
+                Diff::CseReplay(_) => {}
                 Diff::SetMergedCells {
                     sheet,
                     old_value,
@@ -1238,6 +1239,7 @@ impl<'a> UserModel<'a> {
                         }
                     }
                 }
+                Diff::CseReplay(_) => {}
                 Diff::SetMergedCells {
                     sheet,
                     old_value: _,
