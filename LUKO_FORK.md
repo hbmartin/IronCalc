@@ -536,15 +536,15 @@ report. A cycle formed during the pass still triggers a full calculation
 require-two change, or explicit invalidation retires the baseline.
 
 The `calculation_benchmark` example's second section measures this: nine
-inputs per trial, two forked workers, outputs compared bit for bit between full
-and incremental trials. Its projection has 30,012 formulas on three sheets, the
+inputs per trial and two forked workers. Each trial compares the calculation
+status and the numeric output bits between full and incremental evaluation. Its projection has 30,012 formulas on three sheets, the
 output sheet first, so that evaluating in sheet order recurses through
 3,000-period chains; 18,012 of them depend on the inputs. The variants add a
 loop that some trials close (`occasional`), a self-referencing cell beside the
 chains or fed by an input (`cycle off edits`, `cycle on edits`), iteration, and
 inputs read through seeded `RAND()`. `reverse chain` is 20,000 formulas that
-each read the row below. `BENCH_FILTER` runs the scenarios whose name contains
-it.
+each read the row below. `BENCH_FILTER` must match at least one scenario,
+and `BENCH_TRIALS` must be positive.
 
 Milliseconds per trial, medians of four interleaved runs of 24 trials (two for
 the two slowest), before these changes and after, on a heavily loaded machine:
