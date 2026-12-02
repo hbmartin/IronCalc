@@ -139,7 +139,7 @@ fn distinct(edits: &[Key]) -> impl Iterator<Item = &Key> + '_ {
         .map(|(_, key)| key)
 }
 #[derive(Clone, Debug)]
-enum Ref {
+pub(crate) enum Ref {
     Cell(u32, i32, i32),
     Range(u32, i32, i32, i32, i32),
 }
@@ -155,7 +155,7 @@ pub(crate) struct DependencyIndex {
     volatile: HashSet<Key>,
     has_arrays: bool,
 }
-fn is_volatile(kind: &Function) -> bool {
+pub(crate) fn is_volatile(kind: &Function) -> bool {
     kind.is_random()
         || matches!(
             kind,
@@ -170,7 +170,7 @@ fn is_volatile(kind: &Function) -> bool {
 
 /// Collects what a formula at `cell` refers to. Returns true when the
 /// references can only be known by evaluating (the formula is volatile).
-fn collect(node: &Node, cell: Key, refs: &mut Vec<Ref>) -> bool {
+pub(crate) fn collect(node: &Node, cell: Key, refs: &mut Vec<Ref>) -> bool {
     let (row0, column0) = (cell.1, cell.2);
     let many = |nodes: &[Node], refs: &mut Vec<Ref>| {
         let mut volatile = false;
@@ -494,6 +494,36 @@ impl Model<'_> {
     /// formulas evaluated again, or why a full evaluation ran instead (see
     /// [`IncrementalFallback`] for the order in which reasons are checked).
     /// Supply every edited cell, as for `evaluate_incremental_headless`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use ironcalc_base::Model;
+    /// # use ironcalc_base::cell::CellValue;
+    /// # use ironcalc_base::types::{CalculationPath, IncrementalFallback};
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut model = Model::new_empty("model", "en", "UTC", "en")?;
+    /// model.update_cell_with_number(0, 1, 1, 2.0)?;
+    /// model.update_cell_with_formula(0, 1, 2, "=A1*10".to_string())?;
+    /// model.update_cell_with_formula(0, 2, 2, "=7".to_string())?;
+    ///
+    /// // Nothing has been calculated yet: the first call is full.
+    /// let outcome = model.calculate_incremental(&[]);
+    /// outcome.check()?;
+    /// assert_eq!(
+    ///     outcome.path,
+    ///     CalculationPath::Fallback { reason: IncrementalFallback::NotEvaluated }
+    /// );
+    ///
+    /// // Only B1 reads A1.
+    /// model.update_cell_with_number(0, 1, 1, 3.0)?;
+    /// let outcome = model.calculate_incremental(&[(0, 1, 1)]);
+    /// outcome.check()?;
+    /// assert!(matches!(outcome.path, CalculationPath::Incremental { recomputed: 1, .. }));
+    /// assert_eq!(model.get_cell_value_by_index(0, 1, 2)?, CellValue::Number(30.0));
+    /// # Ok(())
+    /// # }
+    /// ```
     #[must_use = "a calculation can fail: inspect the outcome, e.g. with `check()`"]
     pub fn calculate_incremental(&mut self, edited: &[(u32, i32, i32)]) -> CalculationOutcome {
         let path = match self.incremental_core(edited) {
