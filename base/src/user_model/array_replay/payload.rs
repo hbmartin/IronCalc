@@ -12,9 +12,10 @@ use crate::{
 };
 
 fn needs_metadata(diffs: &[Diff]) -> bool {
+    let has_array_write = diffs
+        .iter()
+        .any(|diff| matches!(diff, Diff::SetArrayValue { .. }));
     diffs.iter().any(|diff| {
-        let creates_cse =
-            matches!(diff, Diff::SetArrayValue { new_value, .. } if new_value.starts_with('='));
         let mut needs_metadata = false;
         diff.visit_old_cells(|_, _, _, cell| {
             needs_metadata |= matches!(
@@ -23,7 +24,7 @@ fn needs_metadata(diffs: &[Diff]) -> bool {
                     kind: ArrayKind::Cse,
                     ..
                 }
-            ) || (creates_cse
+            ) || (has_array_write
                 && (cell.has_formula() || matches!(cell, Cell::SharedString { .. })));
         });
         needs_metadata
