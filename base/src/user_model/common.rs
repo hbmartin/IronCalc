@@ -353,8 +353,12 @@ impl<'a> UserModel<'a> {
         if let Some(diff_list) = self.history.undo() {
             self.model
                 .begin_spill_replay(Some((&diff_list.display, true)));
-            self.apply_undo_diff_list(&diff_list.diffs)?;
-            self.model.apply_display_delta(&diff_list.display, true);
+            let arrays =
+                super::array_replay::ArrayReplay::prepare(&mut self.model, &diff_list.diffs, true)?;
+            self.apply_undo_diff_list(&diff_list.diffs, &arrays)?;
+            arrays.finish_undo(&mut self.model)?;
+            self.model
+                .apply_display_delta(&diff_list.display, true, |s, r, c| arrays.skips(s, r, c));
             self.send_queue.push(QueueDiffs {
                 r#type: DiffType::Undo,
                 list: diff_list.diffs.clone(),
@@ -380,8 +384,14 @@ impl<'a> UserModel<'a> {
         if let Some(diff_list) = self.history.redo() {
             self.model
                 .begin_spill_replay(Some((&diff_list.display, false)));
-            self.apply_diff_list(&diff_list.diffs)?;
-            self.model.apply_display_delta(&diff_list.display, false);
+            let arrays = super::array_replay::ArrayReplay::prepare(
+                &mut self.model,
+                &diff_list.diffs,
+                false,
+            )?;
+            self.apply_diff_list(&diff_list.diffs, &arrays)?;
+            self.model
+                .apply_display_delta(&diff_list.display, false, |s, r, c| arrays.skips(s, r, c));
             self.send_queue.push(QueueDiffs {
                 r#type: DiffType::Redo,
                 list: diff_list.diffs.clone(),
@@ -473,13 +483,19 @@ impl<'a> UserModel<'a> {
             let result: Result<(), String> = (|| {
                 for queue_diff in queue_diffs_list {
                     let undo = matches!(queue_diff.r#type, DiffType::Undo);
+                    let arrays = super::array_replay::ArrayReplay::prepare(
+                        &mut self.model,
+                        &queue_diff.list,
+                        undo,
+                    )?;
                     if undo {
                         for diff in queue_diff.list.iter().rev() {
-                            self.apply_external_display_diff(diff, true, &mut conflicts)?;
+                            self.apply_external_display_diff(diff, true, &arrays, &mut conflicts)?;
                         }
+                        arrays.finish_undo(&mut self.model)?;
                     } else {
                         for diff in &queue_diff.list {
-                            self.apply_external_display_diff(diff, false, &mut conflicts)?;
+                            self.apply_external_display_diff(diff, false, &arrays, &mut conflicts)?;
                         }
                     }
                 }
@@ -2432,7 +2448,7 @@ impl<'a> UserModel<'a> {
                 width,
                 height,
             },
-            super::clipboard::SpillCapture::Omit,
+            super::clipboard::SpillCapture::OmitDynamic,
         )?;
         self.model
             .set_user_array_formula(sheet, row, column, width, height, formula)?;

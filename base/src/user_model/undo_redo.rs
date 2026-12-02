@@ -9,11 +9,16 @@ use crate::{
     UserModel,
 };
 
+use super::array_replay::ArrayReplay;
 use crate::user_model::common::selected_sheet_after_move;
 use crate::user_model::history::Diff;
 
 impl<'a> UserModel<'a> {
-    pub(super) fn apply_undo_diff_list(&mut self, diff_list: &[Diff]) -> Result<(), String> {
+    pub(super) fn apply_undo_diff_list(
+        &mut self,
+        diff_list: &[Diff],
+        arrays: &ArrayReplay,
+    ) -> Result<(), String> {
         let mut needs_evaluation = false;
         for diff in diff_list.iter().rev() {
             match diff {
@@ -21,9 +26,36 @@ impl<'a> UserModel<'a> {
                     sheet,
                     row,
                     column,
-                    new_value: _,
+                    new_value,
                     old_value,
                 } => {
+                    if arrays.skips(*sheet, *row, *column) {
+                        continue;
+                    }
+                    let replaced_child = match old_value.as_ref() {
+                        Some(Cell::SpillCell { a: owner, .. }) => {
+                            match self
+                                .model
+                                .workbook
+                                .worksheet(*sheet)?
+                                .cell(*row, *column)
+                                .as_deref()
+                            {
+                                None | Some(Cell::EmptyCell { .. }) => false,
+                                Some(Cell::SpillCell { a, .. }) if a == owner => false,
+                                _ => {
+                                    if !self
+                                        .model
+                                        .cell_matches_input(*sheet, *row, *column, new_value)?
+                                    {
+                                        continue;
+                                    }
+                                    true
+                                }
+                            }
+                        }
+                        _ => false,
+                    };
                     needs_evaluation = true;
                     // If the current cell is a dynamic ArrayFormula anchor, its
                     // spill cells are not tracked in the diff (they are created
@@ -49,33 +81,14 @@ impl<'a> UserModel<'a> {
                             .worksheet_mut(*sheet)?
                             .clear_spill_children((*row, *column), (w, h));
                     }
-                    match *old_value.clone() {
-                        Some(value) => {
-                            self.model
-                                .workbook
-                                .worksheet_mut(*sheet)?
-                                .restore_replay_cell(*row, *column, value)?;
-                        }
-                        None => {
-                            if spill_dims.is_some() {
-                                // The spill cells were already cleared above; only
-                                // the anchor itself remains.  range_clear_all would
-                                // re-expand to the full spill range and erase cells
-                                // that were just restored by earlier diffs in this
-                                // same undo operation (e.g. the cut source that
-                                // overlaps the paste target's spill area).
-                                let _ = self
-                                    .model
-                                    .workbook
-                                    .worksheet_mut(*sheet)?
-                                    .cell_clear_contents(*row, *column);
-                            } else {
-                                self.model
-                                    .workbook
-                                    .worksheet_mut(*sheet)?
-                                    .cell_clear_contents(*row, *column)?;
-                            }
-                        }
+                    let ws = self.model.workbook.worksheet_mut(*sheet)?;
+                    if replaced_child {
+                        ws.cell_clear_contents(*row, *column)?;
+                    }
+                    if let Some(value) = old_value.as_ref() {
+                        ws.restore_replay_cell(*row, *column, value.clone())?;
+                    } else {
+                        ws.cell_clear_contents(*row, *column)?;
                     }
                 }
                 Diff::SetArrayValue {
@@ -87,6 +100,15 @@ impl<'a> UserModel<'a> {
                     new_value: _,
                     old_values,
                 } => {
+                    if arrays.blocks_range(&Area {
+                        sheet: *sheet,
+                        row: *row,
+                        column: *column,
+                        width: *width,
+                        height: *height,
+                    }) {
+                        continue;
+                    }
                     needs_evaluation = true;
                     // Clear all cells in the array formula range (anchor + spill cells).
                     let ws = self.model.workbook.worksheet_mut(*sheet)?;
@@ -101,10 +123,7 @@ impl<'a> UserModel<'a> {
                             if let Some(cell) = cell {
                                 let r = *row + ri as i32;
                                 let c = *column + ci as i32;
-                                self.model
-                                    .workbook
-                                    .worksheet_mut(*sheet)?
-                                    .restore_replay_cell(r, c, cell.clone())?;
+                                ws.restore_replay_cell(r, c, cell.clone())?;
                             }
                         }
                     }
@@ -150,6 +169,9 @@ impl<'a> UserModel<'a> {
                         for c in *column..*column + *width {
                             let row_index = (r - *row) as usize;
                             let col_index = (c - *column) as usize;
+                            if arrays.skips(*sheet, r, c) {
+                                continue;
+                            }
                             if let Some(value) = old_value[row_index][col_index].clone() {
                                 self.model
                                     .workbook
@@ -174,15 +196,14 @@ impl<'a> UserModel<'a> {
                             let row_index = (r - *row) as usize;
                             let col_index = (c - *column) as usize;
                             if let Some(value) = old_value[row_index][col_index].clone() {
-                                let restored = self
-                                    .model
-                                    .workbook
-                                    .worksheet_mut(*sheet)?
-                                    .restore_replay_cell(r, c, value)?;
-                                if restored {
-                                    let style = &old_style[row_index][col_index];
-                                    self.model.set_cell_style(*sheet, r, c, style)?;
+                                if !arrays.skips(*sheet, r, c) {
+                                    self.model
+                                        .workbook
+                                        .worksheet_mut(*sheet)?
+                                        .restore_replay_cell(r, c, value)?;
                                 }
+                                let style = &old_style[row_index][col_index];
+                                self.model.set_cell_style(*sheet, r, c, style)?;
                             }
                         }
                     }
@@ -679,12 +700,17 @@ impl<'a> UserModel<'a> {
                     column,
                     old_value,
                     new_value: _,
-                } => match old_value.as_ref() {
-                    Some(link) => self
-                        .model
-                        .set_cell_link(*sheet, *row, *column, link.clone())?,
-                    None => self.model.delete_cell_link(*sheet, *row, *column)?,
-                },
+                } => {
+                    if !arrays.skips(*sheet, *row, *column) {
+                        match old_value.as_ref() {
+                            Some(link) => {
+                                self.model
+                                    .set_cell_link(*sheet, *row, *column, link.clone())?
+                            }
+                            None => self.model.delete_cell_link(*sheet, *row, *column)?,
+                        }
+                    }
+                }
                 Diff::SetMergedCells {
                     sheet,
                     old_value,
@@ -706,7 +732,11 @@ impl<'a> UserModel<'a> {
     }
 
     /// Applies diff list
-    pub(super) fn apply_diff_list(&mut self, diff_list: &[Diff]) -> Result<(), String> {
+    pub(super) fn apply_diff_list(
+        &mut self,
+        diff_list: &[Diff],
+        arrays: &ArrayReplay,
+    ) -> Result<(), String> {
         let mut needs_evaluation = false;
         for diff in diff_list {
             match diff {
@@ -717,6 +747,10 @@ impl<'a> UserModel<'a> {
                     new_value,
                     old_value: _,
                 } => {
+                    if arrays.skips(*sheet, *row, *column) {
+                        continue;
+                    }
+                    arrays.before_forward_cell(&mut self.model, *sheet, *row, *column)?;
                     needs_evaluation = true;
                     self.model
                         .set_user_input(*sheet, *row, *column, new_value.to_string())?;
@@ -730,6 +764,15 @@ impl<'a> UserModel<'a> {
                     new_value,
                     old_values: _,
                 } => {
+                    if arrays.blocks_range(&Area {
+                        sheet: *sheet,
+                        row: *row,
+                        column: *column,
+                        width: *width,
+                        height: *height,
+                    }) {
+                        continue;
+                    }
                     needs_evaluation = true;
                     self.model.set_user_array_formula(
                         *sheet, *row, *column, *width, *height, new_value,
@@ -782,7 +825,7 @@ impl<'a> UserModel<'a> {
                         width: *width,
                         height: *height,
                     };
-                    self.model.range_clear_contents(&area)?;
+                    arrays.clear_range(&mut self.model, &area, false)?;
                     needs_evaluation = true;
                 }
                 Diff::RangeClearAll {
@@ -801,7 +844,7 @@ impl<'a> UserModel<'a> {
                         width: *width,
                         height: *height,
                     };
-                    self.model.range_clear_all(&area)?;
+                    arrays.clear_range(&mut self.model, &area, true)?;
                     needs_evaluation = true;
                 }
                 Diff::SetCellStyle {
@@ -1184,12 +1227,17 @@ impl<'a> UserModel<'a> {
                     column,
                     old_value: _,
                     new_value,
-                } => match new_value.as_ref() {
-                    Some(link) => self
-                        .model
-                        .set_cell_link(*sheet, *row, *column, link.clone())?,
-                    None => self.model.delete_cell_link(*sheet, *row, *column)?,
-                },
+                } => {
+                    if !arrays.skips(*sheet, *row, *column) {
+                        match new_value.as_ref() {
+                            Some(link) => {
+                                self.model
+                                    .set_cell_link(*sheet, *row, *column, link.clone())?
+                            }
+                            None => self.model.delete_cell_link(*sheet, *row, *column)?,
+                        }
+                    }
+                }
                 Diff::SetMergedCells {
                     sheet,
                     old_value: _,

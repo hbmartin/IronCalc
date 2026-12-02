@@ -1,8 +1,10 @@
 //! Synthetic display-history scaling benchmark; no timing assertions.
 //! Run: cargo run --release -p ironcalc_base --example display_edit_benchmark
 //! Pass -- --spills for spill size, sample, retained bytes, edit ns, and replay ns.
+//! Pass -- --merge-replay for operation, spill size, merge count, sample, undo
+//! ns, and redo ns. Add a sample number to run only that sample.
 #![allow(clippy::unwrap_used, clippy::print_stdout)]
-use ironcalc_base::{ClipboardData, Model, UserModel};
+use ironcalc_base::{expressions::types::Area, types::MergedCell, ClipboardData, Model, UserModel};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     sync::atomic::{AtomicUsize, Ordering},
@@ -76,6 +78,74 @@ fn spill_history() {
     }
 }
 
+fn merge_replay(samples: impl IntoIterator<Item = usize> + Clone) {
+    for rows in [100, 1_000] {
+        let formula = format!("=SEQUENCE({rows},100)");
+        for merges in [0, 100, 1_000] {
+            let mut raw = Model::new_empty("merge replay", "en", "UTC", "en").unwrap();
+            raw.workbook.worksheets[0].merged_cells = (0..merges)
+                .map(|row| MergedCell {
+                    row: row + 1,
+                    column: 102,
+                    width: 2,
+                    height: 1,
+                })
+                .collect();
+            raw.set_user_input(0, 1, 1, formula.clone()).unwrap();
+            raw.evaluate();
+            let saved = raw.to_bytes();
+            for (operation, clear) in [("rewrite", false), ("clear", true)] {
+                for sample in samples.clone() {
+                    let mut model = UserModel::from_bytes(&saved, "en").unwrap();
+                    if clear {
+                        model
+                            .range_clear_contents(&Area {
+                                sheet: 0,
+                                row: 1,
+                                column: 1,
+                                width: 100,
+                                height: rows,
+                            })
+                            .unwrap();
+                    } else {
+                        model.set_user_input(0, 1, 1, &formula).unwrap();
+                    }
+                    model.pause_evaluation();
+                    let mut undo = 0;
+                    let mut redo = 0;
+                    for _ in 0..3 {
+                        let start = Instant::now();
+                        model.undo().unwrap();
+                        undo += start.elapsed().as_nanos();
+                        assert_eq!(
+                            model.get_formatted_cell_value(0, rows, 100).unwrap(),
+                            (rows * 100).to_string()
+                        );
+                        let start = Instant::now();
+                        model.redo().unwrap();
+                        redo += start.elapsed().as_nanos();
+                        let expected = if clear {
+                            String::new()
+                        } else {
+                            (rows * 100).to_string()
+                        };
+                        assert_eq!(
+                            model.get_formatted_cell_value(0, rows, 100).unwrap(),
+                            expected
+                        );
+                    }
+                    println!(
+                        "{operation},{},{merges},{sample},{},{}",
+                        rows * 100,
+                        undo / 3,
+                        redo / 3
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn populated(rows: i32) -> UserModel<'static> {
     let mut raw = Model::new_empty("display benchmark", "en", "UTC", "en").unwrap();
     for row in 1..=rows {
@@ -86,6 +156,18 @@ fn populated(rows: i32) -> UserModel<'static> {
     model
 }
 fn main() {
+    if let Some(option) = std::env::args()
+        .skip_while(|arg| arg != "--merge-replay")
+        .nth(1)
+    {
+        let sample = option.parse::<usize>().unwrap();
+        merge_replay(sample..=sample);
+        return;
+    }
+    if std::env::args().any(|arg| arg == "--merge-replay") {
+        merge_replay(1..=10);
+        return;
+    }
     if std::env::args().any(|arg| arg == "--spills") {
         spill_history();
         return;

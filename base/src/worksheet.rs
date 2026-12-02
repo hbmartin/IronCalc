@@ -68,7 +68,7 @@ impl Worksheet {
         row: i32,
         column: i32,
         cell: Cell,
-    ) -> Result<bool, String> {
+    ) -> Result<(), String> {
         if let Cell::SpillCell { a: owner, .. } = &cell {
             let available = match self.cell(row, column).as_deref() {
                 None | Some(Cell::EmptyCell { .. }) => true,
@@ -76,11 +76,10 @@ impl Worksheet {
                 _ => false,
             };
             if !available || self.merged_cell_containing(row, column).is_some() {
-                return Ok(false);
+                return Ok(());
             }
         }
-        self.update_cell(row, column, cell)?;
-        Ok(true)
+        self.update_cell(row, column, cell)
     }
 
     // See: get_style_for_cell
@@ -255,6 +254,21 @@ impl Worksheet {
         // TODO: cleanup check if the old cell style is still in use
     }
 
+    pub(crate) fn reset_explicit_style(&mut self, row: i32, column: i32) -> Result<(), String> {
+        let inherited = self.get_row_column_style(row, column);
+        match self.cell(row, column).as_deref() {
+            Some(Cell::EmptyCell { .. }) => {
+                let _writes = self.sheet_data.style_writes();
+                self.sheet_data.remove_cell(row, column);
+            }
+            Some(cell) if cell.get_style() != inherited => {
+                self.set_cell_style(row, column, inherited)?
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     pub fn set_cell_with_formula(
         &mut self,
         row: i32,
@@ -411,6 +425,23 @@ impl Worksheet {
     /// Returns the merged cell containing (row, column), if any
     pub fn merged_cell_containing(&self, row: i32, column: i32) -> Option<&MergedCell> {
         self.merged_cells.iter().find(|m| m.contains(row, column))
+    }
+
+    pub(crate) fn merge_intersects_spill_children(
+        &self,
+        row: i32,
+        column: i32,
+        (width, height): (i32, i32),
+    ) -> bool {
+        width > 0
+            && height > 0
+            && width <= LAST_COLUMN.saturating_sub(column).saturating_add(1)
+            && height <= LAST_ROW.saturating_sub(row).saturating_add(1)
+            && (width > 1 || height > 1)
+            && self.merged_cells.iter().any(|merge| {
+                (width > 1 && merge.intersects(row, column + 1, width - 1, 1))
+                    || (height > 1 && merge.intersects(row + 1, column, width, height - 1))
+            })
     }
 
     /// Returns true if (row, column) is inside a merged range but is not its anchor
