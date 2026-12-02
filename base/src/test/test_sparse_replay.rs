@@ -1803,3 +1803,284 @@ fn a_peer_merge_blocks_cse_cut_replay_before_either_end_changes() {
         assert!(if undo { m.can_undo() } else { m.can_redo() });
     }
 }
+
+#[test]
+fn blocked_historical_cse_keeps_the_entire_live_peer_array() {
+    for paused in [false, true] {
+        for peer_array in [None, Some(false), Some(true)] {
+            let mut raw = new_empty_model();
+            raw._set("A2", "scalar");
+            raw.set_user_array_formula(0, 2, 2, 2, 1, "={2,3}").unwrap();
+            raw.evaluate();
+            let mut model = UserModel::from_model(raw);
+            let mut peer = replay_peer(&model);
+            model.range_clear_contents(&area(2, 1, 3, 1)).unwrap();
+            peer.apply_external_diffs(&model.flush_send_queue())
+                .unwrap();
+            match peer_array {
+                Some(true) => peer
+                    .set_user_array_formula(0, 2, 1, 2, 1, "={41,42}")
+                    .unwrap(),
+                Some(false) => {
+                    peer.set_user_input(0, 2, 3, "99").unwrap();
+                    peer.set_user_input(0, 2, 1, "=SEQUENCE(1,2,41)").unwrap();
+                }
+                None => {}
+            }
+            model
+                .apply_external_diffs(&peer.flush_send_queue())
+                .unwrap();
+            if paused {
+                model.pause_evaluation();
+                peer.pause_evaluation();
+            }
+            model.undo().unwrap();
+            peer.apply_external_diffs(&model.flush_send_queue())
+                .unwrap();
+            for current in [&mut model, &mut peer] {
+                let expected = match peer_array {
+                    Some(true) => ["41", "42", ""],
+                    Some(false) => ["41", "42", "99"],
+                    None => ["scalar", "2", "3"],
+                };
+                assert_eq!(
+                    [
+                        value(current, 2, 1),
+                        value(current, 2, 2),
+                        value(current, 2, 3)
+                    ],
+                    expected
+                );
+                assert_spill_owners(current);
+                current.evaluate();
+                assert_eq!(
+                    [
+                        value(current, 2, 1),
+                        value(current, 2, 2),
+                        value(current, 2, 3)
+                    ],
+                    expected
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn array_assignment_checks_its_whole_footprint_in_both_directions() {
+    for old_cse in [false, true] {
+        for conflict_before in [None, Some("undo"), Some("redo")] {
+            let mut raw = new_empty_model();
+            if old_cse {
+                raw.set_user_array_formula(0, 1, 1, 1, 1, "=1").unwrap();
+            } else {
+                raw._set("A1", "before");
+            }
+            raw.evaluate();
+            let mut model = UserModel::from_model(raw);
+            let mut peer = replay_peer(&model);
+            model
+                .set_user_array_formula(0, 1, 1, 2, 1, "local text")
+                .unwrap();
+            peer.apply_external_diffs(&model.flush_send_queue())
+                .unwrap();
+            if conflict_before == Some("undo") {
+                peer.set_user_input(0, 1, 2, "peer text").unwrap();
+                model
+                    .apply_external_diffs(&peer.flush_send_queue())
+                    .unwrap();
+            }
+
+            model.undo().unwrap();
+            peer.apply_external_diffs(&model.flush_send_queue())
+                .unwrap();
+            for current in [&model, &peer] {
+                let restored = if old_cse { "1" } else { "before" };
+                let expected = if conflict_before == Some("undo") {
+                    ["local text", "peer text"]
+                } else {
+                    [restored, ""]
+                };
+                assert_eq!([value(current, 1, 1), value(current, 1, 2)], expected);
+            }
+            if conflict_before == Some("redo") {
+                peer.set_user_input(0, 1, 2, "peer text").unwrap();
+                model
+                    .apply_external_diffs(&peer.flush_send_queue())
+                    .unwrap();
+            }
+            model.redo().unwrap();
+            peer.apply_external_diffs(&model.flush_send_queue())
+                .unwrap();
+            for current in [&model, &peer] {
+                let expected = match conflict_before {
+                    Some("undo") => ["local text", "peer text"],
+                    Some("redo") => [if old_cse { "1" } else { "before" }, "peer text"],
+                    _ => ["local text", "local text"],
+                };
+                assert_eq!([value(current, 1, 1), value(current, 1, 2)], expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn incoming_cse_rewrite_checks_the_snapshot_from_the_preceding_clear() {
+    let mut raw = new_empty_model();
+    raw._set("C1", "7");
+    raw.set_user_array_formula(0, 3, 1, 2, 1, "=C1*{1,2}")
+        .unwrap();
+    raw.evaluate();
+    let mut model = UserModel::from_model(raw);
+    let mut peer = replay_peer(&model);
+    let mut control = replay_peer(&model);
+    peer.range_clear_contents(&area(3, 1, 2, 1)).unwrap();
+    peer.set_user_input(0, 3, 1, "keep").unwrap();
+    peer.set_user_input(0, 3, 2, "peer text").unwrap();
+
+    model.set_selected_cell(1, 3).unwrap();
+    let clip = model.copy_to_clipboard().unwrap();
+    model.set_selected_cell(1, 4).unwrap();
+    model
+        .paste_from_clipboard(0, clip.range, &clip.data, true)
+        .unwrap();
+    let diffs = model.flush_send_queue();
+    peer.apply_external_diffs(&diffs).unwrap();
+    control.apply_external_diffs(&diffs).unwrap();
+
+    assert_eq!(
+        [value(&peer, 3, 1), value(&peer, 3, 2)],
+        ["keep", "peer text"]
+    );
+    assert_eq!([value(&control, 3, 1), value(&control, 3, 2)], ["7", "14"]);
+    assert_eq!(control.get_cell_content(0, 3, 1).unwrap(), "=D1*{1,2}");
+    for current in [&peer, &control] {
+        assert_eq!([value(current, 1, 3), value(current, 1, 4)], ["", "7"]);
+        assert_spill_owners(current);
+    }
+}
+
+#[test]
+fn non_formula_array_replay_uses_portable_old_text() {
+    let mut model = UserModel::from_model(new_empty_model());
+    let mut peer = UserModel::from_model(new_empty_model());
+    peer.set_user_input(0, 1, 4, "unrelated").unwrap();
+    model.set_user_input(0, 1, 1, "before").unwrap();
+    peer.apply_external_diffs(&model.flush_send_queue())
+        .unwrap();
+
+    model
+        .set_user_array_formula(0, 1, 1, 2, 1, "after")
+        .unwrap();
+    peer.apply_external_diffs(&model.flush_send_queue())
+        .unwrap();
+    assert_eq!(value(&peer, 1, 2), "after");
+    model.undo().unwrap();
+    peer.apply_external_diffs(&model.flush_send_queue())
+        .unwrap();
+    assert_eq!(
+        [value(&peer, 1, 1), value(&peer, 1, 2), value(&peer, 1, 4)],
+        ["before", "", "unrelated"]
+    );
+    model.redo().unwrap();
+    peer.apply_external_diffs(&model.flush_send_queue())
+        .unwrap();
+    assert_eq!(value(&peer, 1, 2), "after");
+}
+
+#[test]
+fn undo_of_bare_equals_cse_uses_the_array_parser() {
+    for paused in [false, true] {
+        let mut raw = new_empty_model();
+        raw.set_user_array_formula(0, 1, 1, 2, 1, "={1,2}").unwrap();
+        raw.evaluate();
+        let mut model = UserModel::from_model(raw);
+        let mut peer = replay_peer(&model);
+        model.set_user_array_formula(0, 1, 1, 2, 1, "=").unwrap();
+        peer.apply_external_diffs(&model.flush_send_queue())
+            .unwrap();
+        assert_eq!(value(&model, 1, 2), "#ERROR!");
+        if paused {
+            model.pause_evaluation();
+            peer.pause_evaluation();
+        }
+        model.undo().unwrap();
+        peer.apply_external_diffs(&model.flush_send_queue())
+            .unwrap();
+        for current in [&model, &peer] {
+            assert_eq!(current.get_cell_content(0, 1, 1).unwrap(), "={1,2}");
+            assert_eq!(value(current, 1, 2), "2");
+            assert_spill_owners(current);
+        }
+        model.redo().unwrap();
+        peer.apply_external_diffs(&model.flush_send_queue())
+            .unwrap();
+        for current in [&mut model, &mut peer] {
+            current.evaluate();
+            assert_eq!(value(current, 1, 2), "#ERROR!");
+        }
+    }
+}
+
+#[test]
+fn cse_clear_preserves_a_different_formula_with_the_same_peer_index() {
+    let mut source = UserModel::from_model(new_empty_model());
+    let mut peer = UserModel::from_model(new_empty_model());
+    peer.set_user_input(0, 1, 4, "=2").unwrap();
+    source.set_user_array_formula(0, 1, 1, 2, 1, "=1").unwrap();
+    peer.apply_external_diffs(&source.flush_send_queue())
+        .unwrap();
+    peer.set_user_array_formula(0, 1, 1, 2, 1, "=2").unwrap();
+    let index = |m: &UserModel<'_>| {
+        m.model
+            .workbook
+            .worksheet(0)
+            .unwrap()
+            .cell(1, 1)
+            .unwrap()
+            .get_formula()
+    };
+    assert_eq!(index(&source), index(&peer));
+    source.range_clear_contents(&area(1, 1, 2, 1)).unwrap();
+    peer.apply_external_diffs(&source.flush_send_queue())
+        .unwrap();
+    assert_eq!([value(&peer, 1, 1), value(&peer, 1, 2)], ["2", "2"]);
+}
+
+#[test]
+fn array_replay_missing_portable_old_text_rejects_the_whole_payload() {
+    let mut raw = new_empty_model();
+    raw._set("C1", "before");
+    let old = raw
+        .workbook
+        .worksheet(0)
+        .unwrap()
+        .cell(1, 3)
+        .unwrap()
+        .into_owned();
+    let mut peer = UserModel::from_model(raw);
+    let incoming = vec![
+        QueueDiffs {
+            r#type: DiffType::Redo,
+            list: vec![cell_diff(0, "first")],
+        },
+        QueueDiffs {
+            r#type: DiffType::Redo,
+            list: vec![Diff::SetArrayValue {
+                sheet: 0,
+                row: 1,
+                column: 3,
+                width: 2,
+                height: 1,
+                new_value: "after".into(),
+                old_values: vec![vec![Some(old), None]],
+            }],
+        },
+    ];
+    let before = peer.to_bytes();
+    let error = peer
+        .apply_external_diffs(&bitcode::encode(&incoming))
+        .unwrap_err();
+    assert!(error.contains("formula metadata"));
+    assert_eq!(peer.to_bytes(), before);
+}

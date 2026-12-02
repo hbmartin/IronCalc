@@ -3027,12 +3027,7 @@ impl<'a> Model<'a> {
             return Ok(text_matches(text));
         }
         if let Some(formula) = self.formula_without_prefix(input) {
-            let Some(index) = current.as_deref().and_then(Cell::get_formula) else {
-                return Ok(false);
-            };
-            let expected = ws.shared_formulas.get(index as usize).cloned();
-            let parsed = self.parse_cell_formula(sheet, row, column, formula)?;
-            return Ok(expected.is_some_and(|text| text == to_rc_format(&parsed)));
+            return self.cell_matches_formula_body(sheet, row, column, formula);
         }
         if let Some((number, _)) = self.parse_number_input(input) {
             return Ok(
@@ -3050,6 +3045,22 @@ impl<'a> Model<'a> {
             );
         }
         Ok(text_matches(input))
+    }
+
+    pub(crate) fn cell_matches_formula_body(
+        &mut self,
+        sheet: u32,
+        row: i32,
+        column: i32,
+        formula: &str,
+    ) -> Result<bool, String> {
+        let ws = self.workbook.worksheet(sheet)?;
+        let Some(index) = ws.cell(row, column).as_deref().and_then(Cell::get_formula) else {
+            return Ok(false);
+        };
+        let expected = ws.shared_formulas.get(index as usize).cloned();
+        let parsed = self.parse_cell_formula(sheet, row, column, formula)?;
+        Ok(expected.is_some_and(|text| text == to_rc_format(&parsed)))
     }
 
     /// Sets an array formula in an area (CSE formula)
