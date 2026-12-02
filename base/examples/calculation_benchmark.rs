@@ -7,12 +7,12 @@
 //! and recalculates, fully or incrementally. Timings are indicative only; the
 //! deterministic columns (fallbacks, cells recomputed, index rebuilds, failed
 //! trials and the full-versus-incremental output comparison) are what a
-//! regression check should read. `BENCH_TRIALS` sets the trials per worker (default 12),
-//! `BENCH_ONLY=mc` skips the first section and `BENCH_FILTER` runs only the
-//! Monte Carlo scenarios whose name contains it.
+//! regression check should read. `BENCH_TRIALS` sets a positive trial count per
+//! worker (default 12), `BENCH_ONLY=mc` skips the first section and `BENCH_FILTER`
+//! runs only the Monte Carlo scenarios whose name contains it.
 #![allow(clippy::unwrap_used, clippy::print_stdout, clippy::expect_used)]
 use ironcalc_base::cell::CellValue;
-use ironcalc_base::types::CalculationPath;
+use ironcalc_base::types::{CalculationFailure, CalculationPath};
 use ironcalc_base::Model;
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -85,7 +85,7 @@ struct Scenario {
     outputs: Vec<Key>,
     seeded: bool,
     /// Some trials are expected to fail (a circular reference).
-    allow_failures: bool,
+    allow_circular_reference: bool,
 }
 
 /// What the projection holds beside the model and its outputs.
@@ -198,7 +198,7 @@ fn projection(shape: Shape) -> Scenario {
         inputs: (1..=9).map(|row| (inputs, row, 1)).collect(),
         outputs: read,
         seeded,
-        allow_failures: occasional.is_some() && !iterative,
+        allow_circular_reference: occasional.is_some() && !iterative,
     }
 }
 
@@ -222,7 +222,7 @@ fn reverse_chain(rows: i32) -> Scenario {
         inputs: (1..=9).map(|row| (0, row, 3)).collect(),
         outputs: vec![(0, 1, 1)],
         seeded: false,
-        allow_failures: false,
+        allow_circular_reference: false,
     }
 }
 
@@ -247,19 +247,19 @@ fn trial_values(worker: u64, trial: u64, count: usize) -> Vec<f64> {
 struct WorkerResult {
     ms: f64,
     outputs: Vec<u64>,
-    failed: usize,
+    failures: Vec<Option<&'static str>>,
     fallbacks: BTreeMap<&'static str, usize>,
     incremental: usize,
     recomputed: usize,
     index_rebuilds: usize,
 }
 
-/// The bits of a number; anything else is a failure, unless failures are
-/// expected, when it reads as a marker.
-fn read_number(m: &Model, (sheet, row, column): Key, allow_failures: bool) -> u64 {
+/// Reads numeric output as bits and represents nonnumeric output from a
+/// failed trial with a marker.
+fn read_number(m: &Model, (sheet, row, column): Key, trial_failed: bool) -> u64 {
     match m.get_cell_value_by_index(sheet, row, column).unwrap() {
         CellValue::Number(value) => value.to_bits(),
-        _ if allow_failures => u64::MAX,
+        _ if trial_failed => u64::MAX,
         other => panic!("({sheet},{row},{column}) is not a number: {other:?}"),
     }
 }
@@ -290,10 +290,18 @@ fn run_worker(
         } else {
             m.calculate()
         };
-        if !outcome.converged() {
-            assert!(scenario.allow_failures, "{}: {:?}", scenario.name, outcome);
-            result.failed += 1;
+        let failure = outcome.check().err();
+        if let Some(failure) = &failure {
+            assert!(
+                scenario.allow_circular_reference
+                    && *failure == CalculationFailure::CircularReference,
+                "{}: worker {worker}, trial {trial}: {outcome:?}",
+                scenario.name
+            );
         }
+        result
+            .failures
+            .push(failure.as_ref().map(CalculationFailure::code));
         match outcome.path {
             CalculationPath::Incremental {
                 recomputed,
@@ -308,11 +316,12 @@ fn run_worker(
             }
             _ => {}
         }
-        let allow = scenario.allow_failures;
-        let outputs = scenario.outputs.iter();
-        result
-            .outputs
-            .extend(outputs.map(|&cell| read_number(&m, cell, allow)));
+        result.outputs.extend(
+            scenario
+                .outputs
+                .iter()
+                .map(|&cell| read_number(&m, cell, failure.is_some())),
+        );
     }
     result.ms = start.elapsed().as_secs_f64() * 1000.0 / trials as f64;
     result
@@ -363,6 +372,44 @@ fn checksum(results: &[WorkerResult]) -> u64 {
         }
     }
     hash
+}
+
+/// Compare each trial before reporting a successful benchmark row.
+fn assert_matching_trials(
+    scenario: &str,
+    outputs: &[Key],
+    full: &[WorkerResult],
+    incremental: &[WorkerResult],
+) {
+    assert_eq!(full.len(), incremental.len(), "{scenario}: worker count");
+    for (worker, (full, incremental)) in full.iter().zip(incremental).enumerate() {
+        let trials = full.failures.len();
+        assert_eq!(
+            trials,
+            incremental.failures.len(),
+            "{scenario}: worker {worker}"
+        );
+        for result in [full, incremental] {
+            assert_eq!(
+                result.outputs.len(),
+                trials * outputs.len(),
+                "{scenario}: worker {worker}: output count"
+            );
+        }
+        for trial in 0..trials {
+            assert_eq!(
+                full.failures[trial], incremental.failures[trial],
+                "{scenario}: worker {worker}, trial {trial}: full and incremental status"
+            );
+            for (offset, cell) in outputs.iter().enumerate() {
+                let index = trial * outputs.len() + offset;
+                assert_eq!(
+                    full.outputs[index], incremental.outputs[index],
+                    "{scenario}: worker {worker}, trial {trial}, output {cell:?}: full and incremental bits"
+                );
+            }
+        }
+    }
 }
 
 fn monte_carlo(trials: u64) {
@@ -445,6 +492,10 @@ fn monte_carlo(trials: u64) {
         ),
     ];
     let filter = std::env::var("BENCH_FILTER").unwrap_or_default();
+    assert!(
+        scenarios.iter().any(|(name, _)| name.contains(&filter)),
+        "BENCH_FILTER matches no scenario: {filter:?}"
+    );
     for (name, build) in scenarios {
         if !name.contains(filter.as_str()) {
             continue;
@@ -489,20 +540,19 @@ fn monte_carlo(trials: u64) {
             format!("{:.0}", recomputed as f64 / passes as f64)
         };
         let rebuilds: usize = incremental.iter().map(|r| r.index_rebuilds).sum();
-        let failed: usize = incremental.iter().map(|r| r.failed).sum();
-        assert_eq!(failed, full.iter().map(|r| r.failed).sum::<usize>());
-        let matches = full
+        let failed = incremental
             .iter()
-            .zip(&incremental)
-            .all(|(f, i)| f.outputs == i.outputs);
+            .flat_map(|r| &r.failures)
+            .flatten()
+            .count();
+        assert_matching_trials(name, &scenario.outputs, &full, &incremental);
         println!(
             "{name},{formulas},2,{trials},{:.2},{:.2},{fallbacks},{avg},{rebuilds},{failed},\
-             {:016x},{matches}",
+             {:016x},true",
             mean(&full),
             mean(&incremental),
             checksum(&incremental),
         );
-        assert!(matches, "{name}: incremental outputs differ from full");
     }
 }
 
@@ -511,6 +561,7 @@ fn main() {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(12);
+    assert!(trials > 0, "BENCH_TRIALS must be greater than zero");
     if std::env::var("BENCH_ONLY").is_ok_and(|only| only == "mc") {
         monte_carlo(trials);
         return;
@@ -531,4 +582,43 @@ fn main() {
         println!("{kind},{rows},{edits},{full:.3},{incremental:.3},{fallbacks}");
     }
     monte_carlo(trials);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "(0,1,1) is not a number")]
+    fn converged_trial_requires_numeric_outputs_when_circular_failures_are_expected() {
+        let mut model = Model::new_empty("benchmark", "en", "UTC", "en").unwrap();
+        model.set_user_input(0, 1, 1, "=1/0".into()).unwrap();
+        model.evaluate_headless();
+        assert!(model.evaluation_report().converged);
+        let scenario = Scenario {
+            name: "expected cycle",
+            model,
+            inputs: Vec::new(),
+            outputs: vec![(0, 1, 1)],
+            seeded: false,
+            allow_circular_reference: true,
+        };
+        let worker = scenario.model.fork_evaluation_session().unwrap();
+        run_worker(worker, &scenario, &[], 0, 1, false);
+    }
+    #[test]
+    #[should_panic(expected = "worker 0, trial 0: full and incremental status")]
+    fn matching_failure_totals_can_hide_a_failure_on_the_wrong_trial() {
+        let full = WorkerResult {
+            failures: vec![Some("circular_reference"), None],
+            outputs: vec![7, 7],
+            ..WorkerResult::default()
+        };
+        let incremental = WorkerResult {
+            failures: vec![None, Some("circular_reference")],
+            outputs: vec![7, 7],
+            ..WorkerResult::default()
+        };
+        assert_matching_trials("status comparison", &[(0, 1, 1)], &[full], &[incremental]);
+    }
 }
