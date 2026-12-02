@@ -267,6 +267,12 @@ impl<'a> Model<'a> {
         if !self.evaluation.report.converged || self.evaluation.report.iterations == 0 {
             return Err("evaluate a converged baseline before forking a session".to_string());
         }
+        if !self.settings_match_calculation() {
+            return Err(
+                "calculation settings changed since the last calculation; evaluate before forking"
+                    .to_string(),
+            );
+        }
         let mut evaluation = Evaluation::default();
         evaluation.cells = self.evaluation.cells.clone();
         evaluation.report = self.evaluation.report.clone();
@@ -276,7 +282,13 @@ impl<'a> Model<'a> {
         evaluation.max_lambda_depth = self.evaluation.max_lambda_depth;
         evaluation.require_two_iterative_passes = self.evaluation.require_two_iterative_passes;
         evaluation.display_timestamp = self.evaluation.display_timestamp;
+        evaluation.pinned_time = self.evaluation.pinned_time;
+        evaluation.random = self.evaluation.random;
         evaluation.scalar_only = self.evaluation.scalar_only;
+        evaluation.settings_fingerprint = self.evaluation.settings_fingerprint;
+        evaluation.plans = self.evaluation.plans.clone();
+        evaluation.iteration_baseline = self.evaluation.iteration_baseline.clone();
+        evaluation.cycle_reach = self.evaluation.cycle_reach.clone();
         Ok(Model {
             workbook: self.workbook.clone(),
             parsed_formulas: self.parsed_formulas.clone(),
@@ -3051,7 +3063,7 @@ impl<'a> Model<'a> {
         Ok(index)
     }
 
-    fn parse_cell_formula(
+    pub(crate) fn parse_cell_formula(
         &mut self,
         sheet: u32,
         row: i32,
@@ -3455,7 +3467,10 @@ impl<'a> Model<'a> {
             .take()
             .unwrap_or_default();
         pending.extend(cleared);
+        // The clears are edits: a converged iterative baseline still stands.
+        let iteration_baseline = self.evaluation.iteration_baseline.take();
         self.invalidate_report();
+        self.evaluation.iteration_baseline = iteration_baseline;
         self.evaluation.pending_scalar_clears = Some(pending);
         self.evaluation.display.formatting_requested |= self.evaluation.display.edit_depth > 0;
         Ok(())

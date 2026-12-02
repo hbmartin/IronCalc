@@ -273,6 +273,258 @@ pub enum CalculationFailure {
     NotEvaluated,
 }
 
+impl CalculationFailure {
+    /// A stable snake_case identifier, suitable for logs and wire formats.
+    /// Codes never change meaning; new failure kinds get new codes.
+    pub fn code(&self) -> &'static str {
+        match self {
+            CalculationFailure::InvalidSettings => "invalid_settings",
+            CalculationFailure::CircularReference => "circular_reference",
+            CalculationFailure::IterationLimit => "iteration_limit",
+            CalculationFailure::NonNumericCycle => "non_numeric_cycle",
+            CalculationFailure::NonFiniteValue => "non_finite_value",
+            CalculationFailure::CyclicArray => "cyclic_array",
+            CalculationFailure::RecursionLimit => "recursion_limit",
+            CalculationFailure::VolatileCycle => "volatile_cycle",
+            CalculationFailure::NotEvaluated => "not_evaluated",
+        }
+    }
+}
+
+impl Display for CalculationFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            CalculationFailure::InvalidSettings => "the iterative calculation settings are invalid",
+            CalculationFailure::CircularReference => {
+                "the workbook has a circular reference and iterative calculation is disabled"
+            }
+            CalculationFailure::IterationLimit => {
+                "the circular references did not settle within the maximum number of iterations"
+            }
+            CalculationFailure::NonNumericCycle => {
+                "a circular reference produced a value that is neither a number nor a Boolean"
+            }
+            CalculationFailure::NonFiniteValue => {
+                "a circular reference produced a non-finite number"
+            }
+            CalculationFailure::CyclicArray => {
+                "a circular reference passes through an array formula or a spill"
+            }
+            CalculationFailure::RecursionLimit => "a recursion limit was reached",
+            CalculationFailure::VolatileCycle => {
+                "a circular reference depends on a random function"
+            }
+            CalculationFailure::NotEvaluated => "the workbook has not been calculated",
+        })
+    }
+}
+
+impl std::error::Error for CalculationFailure {}
+
+/// Why an incremental calculation ran a full evaluation instead. The full
+/// evaluation has already run when a reason is reported; its result is in
+/// the calculation report. New reasons may be added: callers must include a
+/// wildcard arm when matching this enum outside the engine crate.
+///
+/// Reasons found before the pass are checked in this order, and the first
+/// that applies is reported:
+///
+/// 1. The last calculation is not a usable baseline (its report is
+///    unsuccessful and no range clear retained it): `NotEvaluated` when
+///    nothing was calculated since the last invalidation, `CircularBaseline`
+///    when it failed with `CircularReference` or `CyclicArray`, and
+///    `UnsuccessfulBaseline` for any other failure.
+/// 2. `NotEvaluated`: the baseline holds no calculated formulas.
+/// 3. `ArrayFormulas`: the baseline contains array formulas or spills.
+/// 4. `CircularBaseline`: cells of the baseline are still marked circular.
+/// 5. `SettingsChanged`: the settings were written directly since then.
+/// 6. `IterationBaselineUnavailable`: iterative calculation is enabled, and
+///    the last calculation was not a converged iterative one under the
+///    current settings.
+///
+/// `ArrayFormulas` is also reported when the dependency index finds an array
+/// formula. With iteration enabled, `EditsReachCycles` is then reported when
+/// a cell to recalculate is on a cycle of the converged iteration or
+/// downstream of one. Reasons found by the pass itself are checked in the
+/// order `CycleDetected`, `SpillRestart`, `BecameArray`, `SpillChanged`,
+/// `RecursionLimit`.
+///
+/// ```
+/// use ironcalc_base::types::IncrementalFallback;
+/// fn retry_later(reason: IncrementalFallback) -> bool {
+///     match reason {
+///         IncrementalFallback::SettingsChanged => true,
+///         _ => false,
+///     }
+/// }
+/// assert!(retry_later(IncrementalFallback::SettingsChanged));
+/// ```
+///
+/// Even matching every current variant requires a wildcard arm:
+///
+/// ```compile_fail,E0004
+/// use ironcalc_base::types::IncrementalFallback;
+/// fn inspect(reason: IncrementalFallback) {
+///     match reason {
+///         IncrementalFallback::NotEvaluated
+///         | IncrementalFallback::UnsuccessfulBaseline
+///         | IncrementalFallback::ArrayFormulas
+///         | IncrementalFallback::CircularBaseline
+///         | IncrementalFallback::SettingsChanged
+///         | IncrementalFallback::IterationBaselineUnavailable
+///         | IncrementalFallback::EditsReachCycles
+///         | IncrementalFallback::CycleDetected
+///         | IncrementalFallback::SpillRestart
+///         | IncrementalFallback::BecameArray
+///         | IncrementalFallback::SpillChanged
+///         | IncrementalFallback::RecursionLimit => (),
+///     }
+/// }
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum IncrementalFallback {
+    /// No completed calculation to start from: the model is new, loaded or
+    /// invalidated, or the last calculation left no formula results.
+    NotEvaluated,
+    /// The last calculation did not succeed.
+    UnsuccessfulBaseline,
+    /// The workbook has array formulas or spills, which only the full
+    /// evaluation supports.
+    ArrayFormulas,
+    /// The last calculation found circular references it could not resolve.
+    CircularBaseline,
+    /// The iterative or date-system settings differ from those of the last
+    /// calculation, typically after a direct write to `workbook.settings`.
+    SettingsChanged,
+    /// Iterative calculation is enabled, but there is no converged iterative
+    /// calculation under the current settings to start from.
+    IterationBaselineUnavailable,
+    /// Iterative calculation is enabled and the edits reach cells that take
+    /// part in a circular reference, or depend on one: only a new iteration
+    /// can calculate them.
+    EditsReachCycles,
+    /// The recalculated cells form a circular reference.
+    CycleDetected,
+    /// A spill contradicted what a formula read earlier in the pass.
+    SpillRestart,
+    /// A recalculated formula now returns an array or a blocked spill.
+    BecameArray,
+    /// A spill changed outside the recalculated cells.
+    SpillChanged,
+    /// A recalculated formula reached a recursion limit.
+    RecursionLimit,
+}
+
+impl IncrementalFallback {
+    /// A stable snake_case identifier, suitable for logs and wire formats.
+    /// Codes never change meaning; new reasons get new codes.
+    pub fn code(&self) -> &'static str {
+        match self {
+            IncrementalFallback::NotEvaluated => "not_evaluated",
+            IncrementalFallback::UnsuccessfulBaseline => "unsuccessful_baseline",
+            IncrementalFallback::ArrayFormulas => "array_formulas",
+            IncrementalFallback::CircularBaseline => "circular_baseline",
+            IncrementalFallback::SettingsChanged => "settings_changed",
+            IncrementalFallback::IterationBaselineUnavailable => "iteration_baseline_unavailable",
+            IncrementalFallback::EditsReachCycles => "edits_reach_cycles",
+            IncrementalFallback::CycleDetected => "cycle_detected",
+            IncrementalFallback::SpillRestart => "spill_restart",
+            IncrementalFallback::BecameArray => "became_array",
+            IncrementalFallback::SpillChanged => "spill_changed",
+            IncrementalFallback::RecursionLimit => "recursion_limit",
+        }
+    }
+}
+
+impl Display for IncrementalFallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            IncrementalFallback::NotEvaluated => "no completed calculation to start from",
+            IncrementalFallback::UnsuccessfulBaseline => "the last calculation did not succeed",
+            IncrementalFallback::ArrayFormulas => "the workbook has array formulas or spills",
+            IncrementalFallback::CircularBaseline => {
+                "the last calculation found circular references"
+            }
+            IncrementalFallback::SettingsChanged => {
+                "the calculation settings changed since the last calculation"
+            }
+            IncrementalFallback::IterationBaselineUnavailable => {
+                "iterative calculation is enabled without a converged iteration to start from"
+            }
+            IncrementalFallback::EditsReachCycles => {
+                "the edits reach cells in a circular reference"
+            }
+            IncrementalFallback::CycleDetected => {
+                "the recalculated cells form a circular reference"
+            }
+            IncrementalFallback::SpillRestart => {
+                "a spill contradicted a value read earlier in the pass"
+            }
+            IncrementalFallback::BecameArray => "a recalculated formula now returns an array",
+            IncrementalFallback::SpillChanged => "a spill changed outside the recalculated cells",
+            IncrementalFallback::RecursionLimit => {
+                "a recalculated formula reached a recursion limit"
+            }
+        })
+    }
+}
+
+/// How a calculation reached its report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CalculationPath {
+    /// Every formula was evaluated.
+    Full,
+    /// Only the formulas the edits reach were evaluated again.
+    Incremental {
+        /// How many formula cells were evaluated again.
+        recomputed: usize,
+        /// Whether the dependency index was built for this calculation: the
+        /// first incremental calculation after a full one, or after an edit
+        /// added, removed or replaced a formula.
+        index_rebuilt: bool,
+    },
+    /// An incremental calculation ran a full evaluation instead.
+    Fallback {
+        /// Why the incremental path could not be used.
+        reason: IncrementalFallback,
+    },
+}
+
+/// The result of [`Model::calculate`](crate::Model::calculate) or
+/// [`Model::calculate_incremental`](crate::Model::calculate_incremental):
+/// the calculation report and the path that produced it.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct CalculationOutcome {
+    /// The report, as [`Model::evaluation_report`](crate::Model::evaluation_report)
+    /// returns it after the calculation.
+    pub report: CalculationReport,
+    /// How the report was reached.
+    pub path: CalculationPath,
+}
+
+impl CalculationOutcome {
+    /// Whether the calculation succeeded. Results must not be used otherwise.
+    pub fn converged(&self) -> bool {
+        self.report.converged
+    }
+
+    /// `Ok` when the calculation succeeded, otherwise its failure. A report
+    /// that did not converge without naming a failure counts as `NotEvaluated`.
+    pub fn check(&self) -> Result<(), CalculationFailure> {
+        if self.report.converged {
+            return Ok(());
+        }
+        Err(self
+            .report
+            .failure
+            .clone()
+            .unwrap_or(CalculationFailure::NotEvaluated))
+    }
+}
+
 #[derive(Encode, Decode, Debug, PartialEq, Clone)]
 pub struct WorkbookSettings {
     pub tz: String,

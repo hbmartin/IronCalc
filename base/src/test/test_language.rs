@@ -1,6 +1,14 @@
 #![allow(clippy::unwrap_used)]
 
-use crate::{functions::Function, language::get_language, test::util::new_empty_model, Model};
+use crate::{
+    expressions::token::{
+        get_error_by_english_name, get_error_by_name, is_english_error_string, Error,
+    },
+    functions::Function,
+    language::get_language,
+    test::util::new_empty_model,
+    Model,
+};
 
 pub fn new_german_empty_model<'a>() -> Model<'a> {
     Model::new_empty("model", "en", "UTC", "de").unwrap()
@@ -111,4 +119,48 @@ fn every_function_name_reads_back_as_the_same_function() {
             );
         }
     }
+}
+
+#[test]
+fn error_display_equals_english_localized_name_for_all_variants() {
+    let errors = [
+        Error::REF,
+        Error::NAME,
+        Error::VALUE,
+        Error::DIV,
+        Error::NA,
+        Error::NUM,
+        Error::ERROR,
+        Error::NIMPL,
+        Error::SPILL,
+        Error::CALC,
+        Error::CIRC,
+        Error::NULL,
+    ];
+    // Fails to compile when a variant is added without being listed above.
+    for error in &errors {
+        match error {
+            Error::REF
+            | Error::NAME
+            | Error::VALUE
+            | Error::DIV
+            | Error::NA
+            | Error::NUM
+            | Error::ERROR
+            | Error::NIMPL
+            | Error::SPILL
+            | Error::CALC
+            | Error::CIRC
+            | Error::NULL => {}
+        }
+    }
+    let english = get_language("en").unwrap();
+    for error in errors {
+        let shown = error.to_string();
+        assert_eq!(shown, error.to_localized_error_string(english));
+        assert!(is_english_error_string(&shown), "{shown}");
+        assert_eq!(get_error_by_english_name(&shown), Some(error.clone()));
+        assert_eq!(get_error_by_name(&shown, english), Some(error));
+    }
+    assert_eq!(Error::NIMPL.to_string(), "#N/IMPL!");
 }

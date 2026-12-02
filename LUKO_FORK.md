@@ -239,9 +239,10 @@ trees. Each matched rectangle expands its dependents once per recalculation.
 Wide ranges retain a separate containment path. Dense dependency graphs can
 still require quadratic work.
 
-Incremental evaluation supports scalar formulas and 1×1 dynamic anchors.
-Iterations, genuine arrays, blocked spills, spill changes and unsuccessful
-baselines use full headless evaluation. Array eligibility is cached before
+Incremental evaluation supports scalar formulas and 1×1 dynamic anchors, with
+iteration enabled or not (see "Monte Carlo performance" for iterative
+workbooks). Edits that reach a cycle, genuine arrays, blocked spills, spill
+changes and unsuccessful baselines use full headless evaluation. Array eligibility is cached before
 index construction, avoiding repeated index builds during fallback. Removing
 arrays allows incremental evaluation again after the next full calculation.
 Scalar range clears remember populated positions and include them automatically
@@ -249,7 +250,8 @@ in the next incremental call, even when its explicit edit list is empty. Repeate
 clears accumulate; cleared formulas participate in dependency-index rebuilding.
 Pass every other edited cell to incremental calls. Structural model APIs invalidate
 cached state automatically; direct mutations of public workbook internals still
-require explicit full evaluation.
+require explicit full evaluation, except direct writes to the iterative or
+date-system settings, which are detected (see below).
 
 `fork_evaluation_session()` shares immutable parsed formulas and dependency
 indexes while isolating values and scratch state. It preserves dynamic
@@ -297,10 +299,263 @@ This does not increase engine defaults or application worker stacks. Resource
 limit configuration remains a Rust API; binding additions cover the comparison
 switch only.
 
-The public Model iteration setter still evaluates immediately. UserModel
+The public Model iteration setter still evaluates immediately;
+`set_iterative_calculation_deferred` (below) does not. UserModel
 setting changes and undo/redo respect paused evaluation and evaluate at most
 once per diff batch. Resuming evaluation retains the existing behavior: it
 re-enables automatic evaluation without itself triggering a calculation.
+
+## Settings detection, typed outcomes and stable codes
+
+Results record the iterative and date-system settings they were computed
+under. After a direct write to `workbook.settings.iterative_calculation` or
+`workbook.settings.date_system`, the next incremental call runs a full
+evaluation (`SettingsChanged`) and `fork_evaluation_session()` refuses the
+baseline until a calculation. Timezone and locale stay setter-only: evaluation
+reads their parsed values, which only their setters update. Range clears keep
+the recorded settings and stay incremental.
+
+`set_iterative_calculation_deferred(enabled, maximum_iterations, maximum_change)
+-> Result<bool, ApiError>` stores settings without calculating. Invalid settings
+return `ApiErrorKind::InvalidSettings` and change nothing. Settings equal to the
+current ones (tolerance compared bit for bit) return `Ok(false)` and change
+nothing. Otherwise it invalidates the calculation like the UserModel setter and
+returns `Ok(true)`: the report is `NotEvaluated`, forks are refused, and the next
+calculation, incremental or not, is full. `ApiError` (`ironcalc_base::inspect`)
+has a non-exhaustive `kind()` with a stable `code()`, a `message()` and an
+optional `position()`; it implements `Display`, `std::error::Error` and
+`Into<String>`.
+
+`calculate()` runs a headless full evaluation; `calculate_incremental(edited)`
+an incremental one. Both are `#[must_use]` and return a non-exhaustive
+`CalculationOutcome { report, path }`, with `path` one of `Full`,
+`Incremental { recomputed, index_rebuilt }` or `Fallback { reason }`.
+`index_rebuilt` is true on the first incremental call after a full calculation
+and after a formula edit. `check()` returns the report's `CalculationFailure`,
+or `NotEvaluated` for an unsuccessful report naming none. A fallback has already
+run the full evaluation; its report stands. `evaluate()`, `evaluate_headless()`
+and `evaluate_incremental_headless()` keep their signatures and behavior; the
+last returns `None` exactly when `calculate_incremental` reports `Fallback`.
+
+`CalculationFailure` and `IncrementalFallback` have `code()` and a
+human-readable `Display`; `CalculationFailure` is also a `std::error::Error`.
+Both enums are non-exhaustive. Codes are a stable contract: a code never changes
+meaning, and new variants get new codes.
+
+| `CalculationFailure` | Code |
+| --- | --- |
+| `InvalidSettings` | `invalid_settings` |
+| `CircularReference` | `circular_reference` |
+| `IterationLimit` | `iteration_limit` |
+| `NonNumericCycle` | `non_numeric_cycle` |
+| `NonFiniteValue` | `non_finite_value` |
+| `CyclicArray` | `cyclic_array` |
+| `RecursionLimit` | `recursion_limit` |
+| `VolatileCycle` | `volatile_cycle` |
+| `NotEvaluated` | `not_evaluated` |
+
+| `IncrementalFallback` | Code | Reported when |
+| --- | --- | --- |
+| `NotEvaluated` | `not_evaluated` | Nothing calculated since the last invalidation, or no formula results |
+| `UnsuccessfulBaseline` | `unsuccessful_baseline` | The last calculation failed, other than below |
+| `CircularBaseline` | `circular_baseline` | It failed with `CircularReference` or `CyclicArray` |
+| `ArrayFormulas` | `array_formulas` | The baseline or the dependency index has arrays or spills |
+| `SettingsChanged` | `settings_changed` | Settings were written directly since the last calculation |
+| `IterationBaselineUnavailable` | `iteration_baseline_unavailable` | Iteration is enabled, and no converged iteration under the current settings is retained |
+| `EditsReachCycles` | `edits_reach_cycles` | Iteration is enabled and a cell to recalculate is on, or downstream of, a cycle of the converged iteration |
+| `CycleDetected` | `cycle_detected` | The pass found a circular reference |
+| `SpillRestart` | `spill_restart` | A spill contradicted an earlier read of the pass |
+| `BecameArray` | `became_array` | A recalculated formula now spills or is blocked |
+| `SpillChanged` | `spill_changed` | A spill changed outside the recalculated cells |
+| `RecursionLimit` | `recursion_limit` | A recalculated formula reached a recursion limit |
+
+Reasons before the pass are checked in table order through
+`IterationBaselineUnavailable`; `EditsReachCycles` once the cells to recalculate
+are known; reasons after the pass, from `CycleDetected` on. The first that
+applies is reported, so a direct settings write on a failed baseline reports
+the failure. Through the public API `IterationBaselineUnavailable` is now
+effectively unreachable: everything that retires the converged iteration also
+invalidates the report, which reports an earlier reason. It stays as a guard.
+
+Iteration compares cycle members in `(sheet, row, column)` order. When several
+members fail, the reported failure and the residual up to it no longer depend
+on hash order. Cycle, volatility and runtime-read sets use the fixed position
+hasher.
+
+`Error::NIMPL` displays as `#N/IMPL!`, its English name, which
+`get_error_by_english_name` and `is_english_error_string` expect; it printed
+`#N/IMPL`. Cell text already showed `#N/IMPL!`. Criteria matching and text
+conversion of the error, which use `Display`, now agree with it.
+
+## Determinism hooks
+
+`set_calculation_time(Some(ms))` pins the instant TODAY and NOW use, in
+milliseconds since the Unix epoch; `get_calculation_time()` reads it. Pinned
+calculations never read the wall clock. The pin applies from the next full or
+incremental calculation, shared by its passes, restarts, replays and fallbacks.
+Formatting redraws keep the displayed results' instant. `None` restores the
+wall clock.
+
+`set_random_seed(Some(seed))` makes RAND, RANDBETWEEN and RANDARRAY
+reproducible; `get_random_seed()` reads it. Draws are keyed by cell, not taken
+from a stream: a splitmix64 chain absorbs the seed, calculation number, sheet
+index, row, column and the draw's index within the cell's formula run
+(RANDARRAY in row-major order), and the top 53 bits map to `[0, 1)`. Integer
+arithmetic gives identical bits natively and in wasm. Values do not depend on
+evaluation order, restarts or unwind/replay, so full and incremental
+calculations, and reused and fresh forks, agree given the same seed and edits.
+The calculation number increments once per outermost full or incremental
+calculation (a fallback inside an incremental call takes no second number) and
+restarts at zero whenever a seed is set, even the same one. Reseed per trial to
+make a worker's history irrelevant. Iterative passes repeat their calculation's
+draws; random cells feeding a cycle still report `VolatileCycle`. Draws outside
+a cell's formula, such as conditional-format rules, are numbered in call order
+from the last calculation. `None` restores the platform generator.
+
+Both hooks are local runtime options. Setting them invalidates nothing; forks
+inherit them, the seed with its calculation number; loading resets them. They
+are absent from workbook serialization, history and collaboration. Rust only;
+bindings are unchanged.
+
+## Embedding API
+
+`Model` methods in `ironcalc_base::inspect` (`base/src/inspect.rs` and
+`inspect/`) for hosts that drive the engine headless. Rejections are `ApiError`
+with a stable `code()` and leave the model unchanged. Rust only; bindings are
+unchanged.
+
+References: `sheet_index_by_name(name)` matches exactly, then ignoring case
+(uppercased, as sheet-name uniqueness is checked). `resolve_cell(text)` splits
+at the last `!`: `'...'` names are unquoted (`''` is `'`, a lone quote is an
+error), other names are taken as written, spaces included. The address may use
+`$` and lowercase letters. A missing sheet part, ranges, other text and cells
+off the grid are `invalid_reference`; a well-formed reference to a missing
+sheet is `unknown_sheet`. `cell_address(sheet, row, column)` always writes
+`'Name'!A1` and round-trips. Formulas still match sheet names case-sensitively:
+`=sheet1!A1` is `#REF!`.
+
+Results: `get_cell_result` returns a non-exhaustive `CellResult`: `Empty`,
+`Number`, `Text`, `Boolean`, `Error { error, message, origin }` or
+`NotCalculated` (a formula without a result). Text that looks like an error is
+`Text`. Formula errors carry the recorded message and origin when non-empty;
+error constants and spilled errors carry neither. `has_formula` does not write
+the formula out. `CellValue` is unchanged.
+
+Formulas: `validate_formula(sheet, row, column, text)` parses like
+`update_cell_with_formula` (same prefix rule, model language, `)` retry) and
+reports the most serious problem: `formula_syntax` (the parser's position, in
+characters of the text given), `formula_sheet_reference` (a missing sheet at
+any depth, `Missing!Name` included), `unknown_function` (a call that is neither
+built in nor a named function seen from the sheet), then `unknown_name` (a free
+name that is no defined name, named function, table, or LET/LAMBDA variable in
+scope). `update_cell_with_formula_strict` validates, rejects cells covered by a
+merge or inside a multi-cell CSE array (`cell_not_editable`), clears a dynamic
+spill it writes into, as `set_user_input` does, then writes like the setter.
+
+Contents: `clear_formula_results()` makes every formula `NotCalculated` and
+invalidates the calculation, so the next one is full, incremental calls
+included; spilled values stay until then. `used_range(sheet, scope)`: `Content`
+skips style-only cells and empty text, `AnyCell` counts every stored cell.
+`content_counts()` returns `formulas`, `constants` and `spill_cells`;
+`constants` is the backend's `cell_counts` input definition: not a formula,
+spill, empty cell or empty text.
+
+Dependencies: `precedents(sheet, row, column)` returns sorted, deduplicated
+`CellRange`s, with the coordinate arithmetic of `incremental::collect`. Defined
+names resolve as in evaluation: cell and range names are their reference;
+formula names are walked from the using cell, at most 64 names deep.
+`complete` is false for INDIRECT, OFFSET, `:` over an expression, `A1#`, calls
+to named functions or LET-bound LAMBDAs, tables, names that are LAMBDAs or
+named functions, name cycles and the depth cap. NOW, TODAY, RAND, RANDBETWEEN,
+RANDARRAY, CELL and INFO set `volatile`. Off-grid references are dropped;
+constants and empty cells have no precedents; a spilled value has its anchor.
+`function_usage()` counts built-in calls by English name in every formula
+cell, as the backend's `distill` walker does: LET counts, LAMBDA and named
+functions do not.
+
+## Monte Carlo performance
+
+A simulation writes the same few inputs on every trial and recalculates
+incrementally, in workers forked from one baseline. Four changes make the
+trials after the first cheap.
+
+**Recalculation plans.** What an edit set makes dirty depends only on the
+dependency index and the edits. `calculate_incremental` keeps up to four
+plans, most recently used first, keyed by the edits sorted and deduplicated,
+pending range clears included, and by the identity of the index. The order of
+the edits and repeats do not matter. A formula edit rebuilds the index, which
+retires its plans; `evaluate_headless()`, `calculate()` and structural
+invalidation drop them. Forks start with a copy of the list and extend their
+own. The search itself hashes positions with the fixed position hasher and
+marks expanded rectangles in a flat vector.
+
+**Recorded order.** The first successful pass of a plan records the order in
+which its dirty cells finished, if every one of them did. Later passes evaluate
+in that order, so each cell finds what it reads already done: the recursion
+stays shallow and never unwinds and replays. The order is a hint. Results never
+depend on it, and when branches change what a cell reads, evaluation still
+recurses on demand. A pass that falls back records nothing.
+
+**Index kept across fallbacks.** An incremental call that falls back hands its
+dependency index to the full evaluation, once it has checked the index against
+the edits (each edited or cleared cell holds the formula the index has, or
+none). The full evaluation keeps it, with its plans, when the workbook still
+has no arrays, so the next trial does not rebuild it. The public
+`evaluate_headless()` and `calculate()` still drop it: after a direct mutation
+of workbook internals, a public full evaluation still rebuilds everything.
+
+**Iteration baseline.** A full calculation with iteration enabled that
+converges is retained: its settings, the require-two switch, every cell found
+on a loop in any pass, and its report. With iteration enabled, an incremental
+call stands on it. If a cell to recalculate is on a cycle or statically
+downstream of one, it falls back with `EditsReachCycles`. Otherwise a normal,
+non-iterating pass runs and the retained report is reused; a cycle the edits
+create shows up in that pass as `CycleDetected` and falls back to a full
+iteration. This is exact: the cells to recalculate are everything downstream of
+the edits and of the volatile formulas, and a formula whose references are only
+known by evaluating it is volatile. So when none of them reaches a cycle, no
+cycle has a changed input, and a full iteration would repeat every pass as
+before, with the same values, iterations and residual. A recalculated cell
+outside the cycles reads them as they converged, which is what the last pass of
+a full iteration gives it. The retained iteration is retired by any other
+calculation (non-iterative or unconverged), by a settings or require-two
+change, and by report or calculation invalidation. Range clears keep it, and
+forks share it.
+
+The `calculation_benchmark` example's second section measures this: nine
+inputs per trial, two forked workers, outputs compared bit for bit between full
+and incremental trials. Its projection has 30,012 formulas on three sheets, the
+output sheet first, so that evaluating in sheet order recurses through
+3,000-period chains; 18,012 of them depend on the inputs. The variants add a
+loop that some trials close (`occasional`), a self-referencing cell beside the
+chains or fed by an input (`cycle off edits`, `cycle on edits`), iteration, and
+inputs read through seeded `RAND()`. `reverse chain` is 20,000 formulas that
+each read the row below. `BENCH_FILTER` runs the scenarios whose name contains
+it.
+
+Milliseconds per trial, medians of four interleaved runs of 24 trials (two for
+the two slowest), before these changes and after, on a heavily loaded machine:
+indicative only. Checksums are identical before and after, and full and
+incremental outputs match bit for bit in every run.
+
+| Scenario | Full | Incremental before | Incremental after | Fallbacks after |
+| --- | ---: | ---: | ---: | --- |
+| mc deep | 10.6 | 11.7 | 7.0 | none |
+| reverse chain | 10.1 | 11.6 | 5.7 | none |
+| mc occasional cycle | 9.5 | 12.7 | 8.6 | 8 circular baseline, 2 cycle detected (as before) |
+| mc iterative acyclic | 18.7 | 20.9, every trial falls back | 6.7 | none |
+| mc iterative cycle off edits | 356 | 566, every trial falls back | 6.6 | none |
+| mc iterative cycle on edits | 201 | 181, every trial falls back | 324 | 24 edits reach cycles |
+| mc iterative occasional cycle | 158 | 136, every trial falls back | 158 | 8 edits reach cycles, 2 cycle detected |
+| mc seeded rand | 10.1 | 11.9 | 5.8 | none |
+| mc seeded rand iterative | 15.7 | 14.8, every trial falls back | 6.1 | none |
+
+The counters behind the times are deterministic. A trial of `mc deep` unwinds
+and replays 46 times without a recorded order and never with one;
+`reverse chain`, 312 times and never. In `mc occasional cycle`, two trials
+rebuilt the dependency index after a fallback before; now none does. In the
+first section, `small cycle` (a self-referencing cell beside the edited ones,
+iteration on) fell back on every edit and now recalculates incrementally.
 
 ## Compatibility and validation
 

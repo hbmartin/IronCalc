@@ -3,7 +3,7 @@
 use crate::cell::CellValue;
 use crate::model::DefinedNameEntry;
 use crate::test::util::new_empty_model;
-use crate::types::IterativeCalculation;
+use crate::types::{CalculationFailure, IterativeCalculation};
 use crate::Model;
 
 fn number(model: &Model, cell: &str) -> f64 {
@@ -325,4 +325,29 @@ fn stochastic_values_cannot_create_false_convergence() {
         Some(CalculationFailure::VolatileCycle)
     );
     assert!(!model.evaluation_report().converged);
+}
+
+#[test]
+fn iterative_failure_reports_are_deterministic() {
+    // A cycle with a numeric member (A1) and a text member (B1). The members
+    // are checked in key order: A1's change from the zero seed is measured
+    // before the text in B1 stops the calculation.
+    let mut reports = Vec::new();
+    for _ in 0..20 {
+        let mut model = new_empty_model();
+        model._set("A1", "=LEN(B1)+1");
+        model._set("B1", "=A1&\"x\"");
+        model.set_iterative_calculation(true, 100, 0.001).unwrap();
+        let report = model.evaluation_report().clone();
+        reports.push((report.failure, report.residual.to_bits(), report.iterations));
+    }
+    let expected = (
+        Some(CalculationFailure::NonNumericCycle),
+        3.0_f64.to_bits(),
+        1,
+    );
+    assert!(
+        reports.iter().all(|report| *report == expected),
+        "{reports:?}"
+    );
 }

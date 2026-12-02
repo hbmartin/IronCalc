@@ -2,7 +2,8 @@ use crate::expressions::parser::ArrayNode;
 use crate::expressions::types::CellReferenceIndex;
 use crate::functions::math_and_trigonometry::array_size::check_array_size;
 use crate::{
-    calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
+    calc_result::CalcResult, determinism::seeded_draw, expressions::parser::Node,
+    expressions::token::Error, model::Model,
 };
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -17,11 +18,24 @@ fn random() -> f64 {
 }
 
 impl<'a> Model<'a> {
+    /// The next draw in `[0, 1)` for the formula of `cell`. Seeded draws are
+    /// keyed by the cell and the draw's position in its formula run, not taken
+    /// from a stream, so they do not depend on evaluation order.
+    fn next_random(&mut self, cell: CellReferenceIndex) -> f64 {
+        let state = &mut self.evaluation.random;
+        let Some(seed) = state.seed else {
+            return random();
+        };
+        let draw = state.draws;
+        state.draws = draw.wrapping_add(1);
+        seeded_draw(seed, state.calculation, cell, draw)
+    }
+
     pub(crate) fn fn_rand(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if !args.is_empty() {
             return CalcResult::new_args_number_error(cell);
         }
-        CalcResult::Number(random())
+        CalcResult::Number(self.next_random(cell))
     }
 
     // TODO: Add tests for RANDBETWEEN
@@ -44,7 +58,7 @@ impl<'a> Model<'a> {
                 message: format!("{x}>{y}"),
             };
         }
-        CalcResult::Number((x + random() * (y - x)).floor())
+        CalcResult::Number((x + self.next_random(cell) * (y - x)).floor())
     }
 
     /// `=RANDARRAY([rows], [cols], [min], [max], [whole_number])`
@@ -176,9 +190,9 @@ impl<'a> Model<'a> {
                     let min_int = min.floor();
                     let max_int = max.floor();
                     let span = max_int - min_int + 1.0;
-                    min_int + (random() * span).floor()
+                    min_int + (self.next_random(cell) * span).floor()
                 } else {
-                    min + random() * (max - min)
+                    min + self.next_random(cell) * (max - min)
                 };
                 row.push(ArrayNode::Number(val));
             }
