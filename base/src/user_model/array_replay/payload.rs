@@ -35,12 +35,13 @@ pub(in crate::user_model) fn record_metadata(
     model: &Model<'_>,
     diffs: &mut Vec<Diff>,
     moves: Vec<CseMove>,
-) {
+) -> Result<(), String> {
     if metadata(diffs).is_some() || (moves.is_empty() && !needs_metadata(diffs)) {
-        return;
+        return Ok(());
     }
     let mut formulas = HashMap::new();
     let mut strings = HashMap::new();
+    let mut missing = false;
     for diff in diffs.iter() {
         diff.visit_old_cells(|sheet, _, _, cell| {
             if let Some(f) = cell.get_formula() {
@@ -52,6 +53,8 @@ pub(in crate::user_model) fn record_metadata(
                         .and_then(|ws| ws.shared_formulas.get(f as usize))
                     {
                         entry.insert(text.clone());
+                    } else {
+                        missing = true;
                     }
                 }
             }
@@ -59,10 +62,15 @@ pub(in crate::user_model) fn record_metadata(
                 if let Entry::Vacant(entry) = strings.entry(*si) {
                     if let Some(value) = model.workbook.shared_strings.get(*si as usize) {
                         entry.insert(value.clone());
+                    } else {
+                        missing = true;
                     }
                 }
             }
         });
+    }
+    if missing {
+        return Err("Cannot record array replay metadata for a missing formula or string".into());
     }
     let mut strings: Vec<_> = strings.into_iter().collect();
     strings.sort_unstable_by_key(|&(index, _)| index);
@@ -76,6 +84,35 @@ pub(in crate::user_model) fn record_metadata(
         strings,
         moves,
     })));
+    Ok(())
+}
+
+pub(in crate::user_model) fn validate_snapshot_area(
+    model: &Model<'_>,
+    area: &Area,
+) -> Result<(), String> {
+    if !valid_extent(area) {
+        return Err("Invalid cell snapshot range".into());
+    }
+    let ws = model.workbook.worksheet(area.sheet)?;
+    for (_, _, cell) in ws.sheet_data.cells_in_rect(
+        area.row,
+        area.row + area.height - 1,
+        area.column,
+        area.column + area.width - 1,
+    ) {
+        let missing_formula = cell
+            .get_formula()
+            .is_some_and(|f| ws.shared_formulas.get(f as usize).is_none());
+        let missing_string = matches!(&*cell, Cell::SharedString { si, .. }
+            if model.workbook.shared_strings.get(*si as usize).is_none());
+        if missing_formula || missing_string {
+            return Err(
+                "Cannot record array replay metadata for a missing formula or string".into(),
+            );
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn metadata(diffs: &[Diff]) -> Option<&CseReplayMetadata> {
@@ -85,7 +122,30 @@ pub(super) fn metadata(diffs: &[Diff]) -> Option<&CseReplayMetadata> {
     }
 }
 
+pub(super) fn validate_array_writes(diffs: &[Diff]) -> Result<(), String> {
+    for diff in diffs {
+        if let Diff::SetArrayValue {
+            width,
+            height,
+            old_values,
+            ..
+        } = diff
+        {
+            if !footprint(diff).is_some_and(|area| valid_extent(&area)) {
+                return Err("Array replay range is out of bounds".into());
+            }
+            if old_values.len() != *height as usize
+                || old_values.iter().any(|row| row.len() != *width as usize)
+            {
+                return Err("Invalid array replay snapshot size".into());
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(in crate::user_model) fn validate_wire(diffs: &[Diff]) -> Result<(), String> {
+    validate_array_writes(diffs)?;
     if diffs
         .iter()
         .take(diffs.len().saturating_sub(1))

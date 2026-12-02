@@ -999,9 +999,9 @@ impl<'a> UserModel<'a> {
         // Selection is validated by the prepared footprint; publish history last.
         self.set_selected_range(selected_row, selected_column, max_row, max_column)?;
         if !cse_moves.is_empty() {
-            super::array_replay::record_metadata(&self.model, &mut diff_list, cse_moves);
+            super::array_replay::record_metadata(&self.model, &mut diff_list, cse_moves)?;
         }
-        self.push_diff_list(diff_list);
+        self.push_cell_diffs(diff_list)?;
         self.evaluate_if_not_paused();
         Ok(())
     }
@@ -1099,6 +1099,7 @@ impl<'a> UserModel<'a> {
         area: &Area,
         spills: SpillCapture,
     ) -> Result<Vec<Vec<Option<Cell>>>, String> {
+        super::array_replay::validate_snapshot_area(&self.model, area)?;
         let ws = self.model.workbook.worksheet(area.sheet)?;
         Ok((area.row..area.row + area.height)
             .map(|r| {
@@ -1185,6 +1186,7 @@ impl<'a> UserModel<'a> {
             height: records.len() as i32,
         };
 
+        super::array_replay::validate_snapshot_area(&self.model, &paste_area)?;
         // Merged cells in the target are replaced by the paste (or reject
         // it); plain text carries no merges, so contained ones just go
         let mut diff_list = Vec::new();
@@ -1232,7 +1234,7 @@ impl<'a> UserModel<'a> {
             last_column = last_column.max(column - 1);
             row += 1;
         }
-        self.push_diff_list(diff_list);
+        self.push_cell_diffs(diff_list)?;
         // select the pasted area
         self.set_selected_range(area.row, area.column, row - 1, last_column)?;
         self.evaluate_if_not_paused();

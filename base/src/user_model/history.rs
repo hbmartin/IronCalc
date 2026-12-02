@@ -430,7 +430,7 @@ pub(crate) struct HistoryEntry {
     pub(crate) display: std::sync::Arc<crate::display::DisplayDelta>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct History {
     pub(crate) undo_stack: Vec<HistoryEntry>,
     pub(crate) redo_stack: Vec<HistoryEntry>,

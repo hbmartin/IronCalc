@@ -16,9 +16,14 @@ use super::{
 };
 
 mod payload;
+pub(super) mod rename;
 
-use payload::{metadata, move_diffs};
-pub(super) use payload::{record_metadata, validate_wire};
+use payload::{metadata, move_diffs, validate_array_writes};
+
+pub(super) fn has_cut(diffs: &[Diff]) -> bool {
+    metadata(diffs).is_some_and(|data| !data.moves.is_empty())
+}
+pub(super) use payload::{record_metadata, validate_snapshot_area, validate_wire};
 
 type Position = (u32, i32, i32);
 
@@ -30,6 +35,7 @@ struct CseGroup {
 
 #[derive(Default)]
 pub(super) struct ArrayReplay {
+    guards_arrays: bool,
     groups: Vec<CseGroup>,
     single_groups: HashMap<Position, usize>,
     multi_groups: Areas<usize>,
@@ -138,6 +144,7 @@ struct Writes<'a> {
     points: HashMap<Position, (usize, usize)>,
     ranges: Areas<usize>,
     moved_formulas: HashMap<usize, &'a str>,
+    single_write: Option<usize>,
 }
 
 impl<'a> Writes<'a> {
@@ -149,6 +156,8 @@ impl<'a> Writes<'a> {
             .collect();
         let mut points = HashMap::new();
         let mut ranges = Vec::new();
+        let mut write_count = 0;
+        let mut single_write = None;
         for (i, diff) in diffs.iter().enumerate() {
             let area = match diff {
                 Diff::SetCellValue {
@@ -161,6 +170,8 @@ impl<'a> Writes<'a> {
                     area
                 }
             };
+            write_count += 1;
+            single_write = Some(i);
             if area.width == 1 && area.height == 1 {
                 points
                     .entry((area.sheet, area.row, area.column))
@@ -175,6 +186,7 @@ impl<'a> Writes<'a> {
             points,
             ranges: Areas::new(ranges),
             moved_formulas,
+            single_write: single_write.filter(|_| write_count == 1),
         }
     }
 
@@ -199,7 +211,11 @@ impl<'a> Writes<'a> {
     // A clipboard paste can capture the real before-image in a preceding clear,
     // with an empty snapshot on the later SetArrayValue.
     fn before(&self, position: Position) -> Option<Option<&'a Cell>> {
-        let diff = self.diffs.get(self.index_at(position, false)?)?;
+        self.snapshot_at(self.index_at(position, false)?, position)
+    }
+
+    fn snapshot_at(&self, index: usize, position: Position) -> Option<Option<&'a Cell>> {
+        let diff = self.diffs.get(index)?;
         let (row, column, values) = match diff {
             Diff::SetCellValue { old_value, .. } => return Some(old_value.as_ref().as_ref()),
             Diff::SetArrayValue {
@@ -239,6 +255,16 @@ impl<'a> Writes<'a> {
         let Some(index) = self.index_at(position, true) else {
             return Ok(false);
         };
+        self.matches_diff_after(model, index, position, replacement_arrays)
+    }
+
+    fn matches_diff_after(
+        &self,
+        model: &mut Model<'_>,
+        index: usize,
+        position: Position,
+        replacement_arrays: &mut HashMap<usize, bool>,
+    ) -> Result<bool, String> {
         let (sheet, row, column) = position;
         let ws = model.workbook.worksheet(sheet)?;
         let current = ws.cell(row, column);
@@ -290,6 +316,7 @@ impl ArrayReplay {
         diffs: &[Diff],
         undo: bool,
     ) -> Result<Self, String> {
+        validate_array_writes(diffs)?;
         let mut old_groups = HashMap::new();
         for diff in diffs {
             diff.visit_old_cells(|sheet, row, column, cell| {
@@ -334,6 +361,7 @@ impl ArrayReplay {
         if old_groups.is_empty() && array_writes.is_empty() {
             return Ok(replay);
         }
+        replay.guards_arrays = true;
         let writes = if undo || !array_writes.is_empty() {
             Writes::new(diffs)
         } else {
@@ -342,28 +370,18 @@ impl ArrayReplay {
         let mut groups: Vec<_> = old_groups.into_values().collect();
         groups.sort_unstable_by_key(|g| (g.area.sheet, g.area.row, g.area.column));
 
-        let mut previous_merges = HashMap::new();
-        if undo {
-            for diff in diffs {
-                if let Diff::SetMergedCells {
-                    sheet, old_value, ..
-                } = diff
-                {
-                    previous_merges
-                        .entry(*sheet)
-                        .or_insert(old_value.as_slice());
-                }
-            }
-        }
+        let merge_changes = merge_changes(diffs);
         let sheets: HashSet<_> = groups.iter().map(|g| g.area.sheet).collect();
         let mut merge_rectangles = Vec::new();
         for sheet in sheets {
             let ws = model.workbook.worksheet(sheet)?;
-            for merge in previous_merges
-                .get(&sheet)
-                .copied()
-                .unwrap_or(&ws.merged_cells)
-            {
+            let mut merged = ws.merged_cells.clone();
+            if undo {
+                for change in merge_changes.get(&sheet).into_iter().flatten().rev() {
+                    apply_merge_delta(&mut merged, change.after, change.before, |_| false);
+                }
+            }
+            for merge in &merged {
                 merge_rectangles.push((
                     rect(sheet, merge.row, merge.column, merge.width, merge.height),
                     (merge.row, merge.column),
@@ -377,6 +395,7 @@ impl ArrayReplay {
             let mut retire = HashSet::new();
             let preflight = ReplayPreflight {
                 formulas: &replay.formulas,
+                strings: &replay.strings,
                 writes: &writes,
                 merges: &merges,
             };
@@ -391,16 +410,30 @@ impl ArrayReplay {
         }
 
         let mut rejected = Vec::new();
+        let mut retire_by_write = Vec::new();
         for (index, area) in &array_writes {
-            if !valid_extent(area) {
-                return Err("Array replay range is out of bounds".into());
-            }
             // The cut preflight already validates both ends as one transaction.
             if writes.moved_formulas.contains_key(index) {
                 continue;
             }
-            if !replay.can_replay_write(model, area, &writes, undo, &mut replacement_arrays)? {
+            if !undo
+                && merges_at_write(model, area.sheet, *index, &merge_changes)?
+                    .iter()
+                    .any(|merge| merge.intersects(area.row, area.column, area.width, area.height))
+            {
                 rejected.push(copy_area(area));
+                continue;
+            }
+            match replay.can_replay_write(
+                model,
+                area,
+                &writes,
+                undo,
+                &mut replacement_arrays,
+                &groups,
+            )? {
+                Some(retire) => retire_by_write.push((area, retire)),
+                None => rejected.push(copy_area(area)),
             }
         }
         let blocked = expand_blocked(model, &mut groups, &array_writes, rejected)?;
@@ -427,6 +460,11 @@ impl ArrayReplay {
             .filter(|(g, _)| !g.blocked)
             .flat_map(|(_, anchors)| anchors)
             .collect();
+        for (area, anchors) in retire_by_write {
+            if !replay.blocks_range(area) {
+                replay.dynamic_to_retire.extend(anchors);
+            }
+        }
         replay.groups = groups;
         if let Some(data) = data {
             replay.check_moves(model, diffs, data, undo)?;
@@ -442,6 +480,23 @@ impl ArrayReplay {
         self.blocked.any(area, &mut |_| true)
     }
 
+    pub(super) fn replay_merges(
+        &self,
+        model: &mut Model<'_>,
+        sheet: u32,
+        before: &[MergedCell],
+        after: &[MergedCell],
+    ) -> Result<bool, String> {
+        if !self.guards_arrays {
+            return model.replace_merged_cells(sheet, after.to_vec());
+        }
+        let mut merges = model.workbook.worksheet(sheet)?.merged_cells.clone();
+        apply_merge_delta(&mut merges, before, after, |m| {
+            self.blocks_range(&rect(sheet, m.row, m.column, m.width, m.height))
+        });
+        model.replace_merged_cells(sheet, merges)
+    }
+
     fn can_replay_write(
         &self,
         model: &mut Model<'_>,
@@ -449,30 +504,107 @@ impl ArrayReplay {
         writes: &Writes<'_>,
         undo: bool,
         replacement_arrays: &mut HashMap<usize, bool>,
-    ) -> Result<bool, String> {
+        groups: &[CseGroup],
+    ) -> Result<Option<HashSet<Position>>, String> {
+        let mut retire = HashSet::new();
+        let single = writes.single_write;
+        let single_diff = single.map(|i| &writes.diffs[i]);
+        let isolated_input = single_diff.and_then(|diff| match diff {
+            Diff::SetArrayValue { new_value, .. } if !new_value.starts_with('=') => {
+                Some(model.classify_replay_input(new_value))
+            }
+            _ => None,
+        });
+        let expects_empty = if undo {
+            matches!(isolated_input, Some(crate::model::ReplayInput::Empty))
+        } else {
+            matches!(
+                single_diff,
+                Some(Diff::SetArrayValue { old_values, .. })
+                    if old_values.iter().flatten()
+                        .all(|cell| matches!(cell, None | Some(Cell::EmptyCell { .. })))
+            )
+        };
+        if expects_empty {
+            let ws = model.workbook.worksheet(area.sheet)?;
+            for (row, column, cell) in ws.sheet_data.cells_in_rect(
+                area.row,
+                area.row + area.height - 1,
+                area.column,
+                area.column + area.width - 1,
+            ) {
+                match &*cell {
+                    Cell::EmptyCell { .. } => {}
+                    Cell::SpillCell { a, .. }
+                        if owns_dynamic_child(ws, *a, (area.sheet, row, column)) =>
+                    {
+                        if undo {
+                            retire.insert((area.sheet, a.0, a.1));
+                        }
+                    }
+                    _ => return Ok(None),
+                }
+            }
+            return Ok(Some(retire));
+        }
         for row in area.row..area.row + area.height {
             for column in area.column..area.column + area.width {
                 let position = (area.sheet, row, column);
+                let ws = model.workbook.worksheet(area.sheet)?;
+                let current = ws.cell(row, column);
                 let matches = if undo {
-                    writes.matches_after(model, position, replacement_arrays)?
+                    let Some(index) = single.or_else(|| writes.index_at(position, true)) else {
+                        return Ok(None);
+                    };
+                    let expected_empty = match &writes.diffs[index] {
+                        Diff::SetCellValue { new_value, .. }
+                        | Diff::SetArrayValue { new_value, .. } => new_value.is_empty(),
+                        _ => true,
+                    };
+                    if expected_empty {
+                        if let Some(Cell::SpillCell { a, .. }) = current.as_deref() {
+                            if owns_dynamic_child(ws, *a, position) {
+                                retire.insert((area.sheet, a.0, a.1));
+                                continue;
+                            }
+                        }
+                    }
+                    match &isolated_input {
+                        Some(crate::model::ReplayInput::Formula(body)) => {
+                            !matches!(
+                                current.as_deref(),
+                                Some(Cell::ArrayFormula {
+                                    kind: ArrayKind::Cse,
+                                    ..
+                                })
+                            ) && model.cell_matches_formula_body(area.sheet, row, column, body)?
+                        }
+                        Some(input) => model.cell_matches_replay_value(current.as_deref(), input),
+                        None => {
+                            writes.matches_diff_after(model, index, position, replacement_arrays)?
+                        }
+                    }
                 } else {
-                    let ws = model.workbook.worksheet(area.sheet)?;
-                    writes.before(position).is_some_and(|old| {
-                        self.matches_snapshot(
-                            ws,
-                            &model.workbook.shared_strings,
-                            area.sheet,
-                            ws.cell(row, column).as_deref(),
-                            old,
-                        )
-                    })
+                    single
+                        .or_else(|| writes.index_at(position, false))
+                        .and_then(|index| writes.snapshot_at(index, position))
+                        .is_some_and(|old| {
+                            self.matches_snapshot(
+                                ws,
+                                &model.workbook.shared_strings,
+                                position,
+                                current.as_deref(),
+                                old,
+                                groups,
+                            )
+                        })
                 };
                 if !matches {
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
         }
-        Ok(true)
+        Ok(Some(retire))
     }
 
     /// Autofill can record a whole CSE replacement as individual cell writes.
@@ -552,15 +684,12 @@ impl ArrayReplay {
     pub(super) fn finish_undo(&self, model: &mut Model<'_>) -> Result<(), String> {
         for group in self.groups.iter().filter(|g| !g.blocked) {
             let area = &group.area;
-            if group.matches_anchor(model.workbook.worksheet(area.sheet)?, &self.formulas)
-                && !model.repair_cse_children(
+            if group.matches_anchor(model.workbook.worksheet(area.sheet)?, &self.formulas) {
+                model.repair_or_retire_cse(
                     area.sheet,
-                    area.row,
-                    area.column,
+                    (area.row, area.column),
                     (area.width, area.height),
-                )?
-            {
-                return Err("CSE replay could not restore its complete array".into());
+                )?;
             }
         }
         Ok(())
@@ -583,24 +712,10 @@ impl ArrayReplay {
         if !self.blocked.0.is_empty() {
             return Err(blocked());
         }
-        if !undo && self.clears_foreign_cse(model, diffs)? {
+        if self.writes_foreign_cse(model, diffs, data, undo)? {
             return Err(blocked());
         }
-        let mut merge_changes: HashMap<u32, Vec<MergeChange<'_>>> = HashMap::new();
-        for (index, diff) in diffs.iter().enumerate() {
-            if let Diff::SetMergedCells {
-                sheet,
-                old_value,
-                new_value,
-            } = diff
-            {
-                merge_changes.entry(*sheet).or_default().push(MergeChange {
-                    index,
-                    before: old_value,
-                    after: new_value,
-                });
-            }
-        }
+        let merge_changes = merge_changes(diffs);
         let expected = |sheet| {
             merge_changes.get(&sheet).and_then(|changes| {
                 if undo {
@@ -624,21 +739,17 @@ impl ArrayReplay {
             {
                 return Err(blocked());
             }
-            if !undo {
-                let before_write = merge_changes
-                    .get(&dest.sheet)
-                    .and_then(|changes| {
-                        let previous =
-                            changes.partition_point(|c| c.index < movement.destination_write);
-                        previous.checked_sub(1).map(|i| changes[i].after)
-                    })
-                    .unwrap_or(&ws.merged_cells);
-                if before_write
-                    .iter()
-                    .any(|merge| merge.intersects(dest.row, dest.column, dest.width, dest.height))
-                {
-                    return Err(blocked());
-                }
+            if !undo
+                && merges_at_write(
+                    model,
+                    dest.sheet,
+                    movement.destination_write,
+                    &merge_changes,
+                )?
+                .iter()
+                .any(|merge| merge.intersects(dest.row, dest.column, dest.width, dest.height))
+            {
+                return Err(blocked());
             }
             if undo
                 && !cse_matches(
@@ -676,9 +787,10 @@ impl ArrayReplay {
                         if !self.matches_snapshot(
                             ws,
                             &model.workbook.shared_strings,
-                            dest.sheet,
+                            (dest.sheet, r, c),
                             cell.as_deref(),
                             old.as_ref(),
+                            &self.groups,
                         ) {
                             return Err(blocked());
                         }
@@ -689,44 +801,76 @@ impl ArrayReplay {
         Ok(())
     }
 
-    fn clears_foreign_cse(&self, model: &Model<'_>, diffs: &[Diff]) -> Result<bool, String> {
-        let known: HashSet<_> = self
-            .groups
-            .iter()
-            .map(|group| (group.area.sheet, group.area.row, group.area.column))
-            .collect();
-        let mut checked = HashSet::new();
-        for diff in diffs {
-            if !matches!(
-                diff,
-                Diff::RangeClearContents { .. } | Diff::RangeClearAll { .. }
-            ) {
-                continue;
+    fn writes_foreign_cse(
+        &self,
+        model: &Model<'_>,
+        diffs: &[Diff],
+        data: &CseReplayMetadata,
+        undo: bool,
+    ) -> Result<bool, String> {
+        let mut known = HashSet::new();
+        for group in &self.groups {
+            let area = &group.area;
+            if group.matches_anchor(model.workbook.worksheet(area.sheet)?, &self.formulas) {
+                known.insert((area.sheet, area.row, area.column));
             }
-            let Some(area) = footprint(diff) else {
-                continue;
-            };
-            let ws = model.workbook.worksheet(area.sheet)?;
-            for row in area.row..area.row.saturating_add(area.height) {
-                for (column, cell) in ws.sheet_data.cells_in_row_between(
-                    row,
-                    area.column,
-                    area.column.saturating_add(area.width).saturating_sub(1),
+        }
+        if undo {
+            for movement in &data.moves {
+                let (_, _, dest) = move_diffs(diffs, movement)?;
+                let ws = model.workbook.worksheet(dest.sheet)?;
+                if cse_matches(
+                    ws,
+                    (dest.row, dest.column),
+                    (dest.width, dest.height),
+                    &movement.destination_formula,
                 ) {
-                    if let Some((ar, ac)) = cell.array_anchor_at(row, column) {
-                        let anchor = (area.sheet, ar, ac);
-                        if checked.insert(anchor)
-                            && !known.contains(&anchor)
+                    known.insert((dest.sheet, dest.row, dest.column));
+                }
+            }
+        }
+        let writes: Vec<_> = diffs
+            .iter()
+            .filter_map(|diff| {
+                let area = match diff {
+                    Diff::SetCellValue {
+                        sheet, row, column, ..
+                    } => point((*sheet, *row, *column)),
+                    _ => footprint(diff)?,
+                };
+                Some((area, diff))
+            })
+            .collect();
+        let sheets: HashSet<_> = writes.iter().map(|(area, _)| area.sheet).collect();
+        let writes = Areas::new(writes);
+        for sheet in sheets {
+            let ws = model.workbook.worksheet(sheet)?;
+            for (row, column, cell) in ws.sheet_data.cells() {
+                if let Cell::ArrayFormula {
+                    r: (w, h),
+                    kind: ArrayKind::Cse,
+                    ..
+                } = &*cell
+                {
+                    if known.contains(&(sheet, row, column)) {
+                        continue;
+                    }
+                    let area = rect(sheet, row, column, *w, *h);
+                    if writes.any(&area, &mut |&diff| {
+                        if undo
                             && matches!(
-                                ws.cell(ar, ac).as_deref(),
-                                Some(Cell::ArrayFormula {
-                                    kind: ArrayKind::Cse,
-                                    ..
-                                })
+                                diff,
+                                Diff::RangeClearContents { .. } | Diff::RangeClearAll { .. }
                             )
                         {
-                            return Ok(true);
+                            let mut restores = false;
+                            diff.visit_old_cells(|s, r, c, _| restores |= contains(&area, s, r, c));
+                            restores
+                        } else {
+                            true
                         }
+                    }) {
+                        return Ok(true);
                     }
                 }
             }
@@ -738,10 +882,23 @@ impl ArrayReplay {
         &self,
         ws: &Worksheet,
         shared_strings: &[String],
-        sheet: u32,
+        position: Position,
         current: Option<&Cell>,
         old: Option<&Cell>,
+        groups: &[CseGroup],
     ) -> bool {
+        let (sheet, row, column) = position;
+        if let Some(Cell::SpillCell { a, .. }) = current {
+            if vacant_snapshot(old, &self.strings)
+                && groups.iter().any(|group| {
+                    (group.area.row, group.area.column) == *a
+                        && contains(&group.area, sheet, row, column)
+                        && group.matches_anchor(ws, &self.formulas)
+                })
+            {
+                return true;
+            }
+        }
         match (current, old) {
             (
                 None | Some(Cell::EmptyCell { .. }),
@@ -750,7 +907,7 @@ impl ArrayReplay {
             (
                 Some(Cell::SpillCell { a, .. }),
                 None | Some(Cell::EmptyCell { .. } | Cell::SpillCell { .. }),
-            ) if dynamic_extent(ws, *a).is_some() => true,
+            ) if owns_dynamic_child(ws, *a, position) => true,
             (Some(Cell::SpillCell { a, .. }), Some(Cell::SpillCell { a: old, .. })) => a == old,
             (Some(Cell::SharedString { si, .. }), Some(Cell::SharedString { si: old, .. })) => self
                 .strings
@@ -929,18 +1086,18 @@ fn expand_blocked(
             false
         });
         let ws = model.workbook.worksheet(area.sheet)?;
-        for row in area.row..area.row + area.height {
-            for (column, cell) in
-                ws.sheet_data
-                    .cells_in_row_between(row, area.column, area.column + area.width - 1)
-            {
-                let Some((r, c)) = cell.array_anchor_at(row, column) else {
-                    continue;
-                };
-                if seen_live.insert((area.sheet, r, c)) {
-                    if let Some(Cell::ArrayFormula { r: (w, h), .. }) = ws.cell(r, c).as_deref() {
-                        areas.push(rect(area.sheet, r, c, *w, *h));
-                    }
+        for (row, column, cell) in ws.sheet_data.cells_in_rect(
+            area.row,
+            area.row + area.height - 1,
+            area.column,
+            area.column + area.width - 1,
+        ) {
+            let Some((r, c)) = cell.array_anchor_at(row, column) else {
+                continue;
+            };
+            if seen_live.insert((area.sheet, r, c)) {
+                if let Some(Cell::ArrayFormula { r: (w, h), .. }) = ws.cell(r, c).as_deref() {
+                    areas.push(rect(area.sheet, r, c, *w, *h));
                 }
             }
         }
@@ -954,6 +1111,19 @@ fn copy_area(area: &Area) -> Area {
 
 fn owned_child(cell: Option<&Cell>, owner: (i32, i32)) -> bool {
     matches!(cell, Some(Cell::SpillCell { a, .. }) if *a == owner)
+}
+
+fn vacant_snapshot(cell: Option<&Cell>, strings: &HashMap<i32, String>) -> bool {
+    match cell {
+        None | Some(Cell::EmptyCell { .. }) => true,
+        Some(Cell::SharedString { si, .. }) => strings.get(si).is_some_and(String::is_empty),
+        _ => false,
+    }
+}
+
+fn owns_dynamic_child(ws: &Worksheet, anchor: (i32, i32), (sheet, row, column): Position) -> bool {
+    dynamic_extent(ws, anchor)
+        .is_some_and(|(w, h)| contains(&rect(sheet, anchor.0, anchor.1, w, h), sheet, row, column))
 }
 
 fn dynamic_extent(ws: &Worksheet, (row, column): (i32, i32)) -> Option<(i32, i32)> {
@@ -978,6 +1148,62 @@ struct MergeChange<'a> {
     after: &'a [MergedCell],
 }
 
+fn merge_changes(diffs: &[Diff]) -> HashMap<u32, Vec<MergeChange<'_>>> {
+    let mut changes: HashMap<u32, Vec<_>> = HashMap::new();
+    for (index, diff) in diffs.iter().enumerate() {
+        if let Diff::SetMergedCells {
+            sheet,
+            old_value,
+            new_value,
+        } = diff
+        {
+            changes.entry(*sheet).or_default().push(MergeChange {
+                index,
+                before: old_value,
+                after: new_value,
+            });
+        }
+    }
+    changes
+}
+
+fn apply_merge_delta(
+    merges: &mut Vec<MergedCell>,
+    before: &[MergedCell],
+    after: &[MergedCell],
+    blocked: impl Fn(&MergedCell) -> bool,
+) {
+    merges.retain(|m| !before.contains(m) || after.contains(m) || blocked(m));
+    for merge in after {
+        if !before.contains(merge)
+            && !blocked(merge)
+            && !merges
+                .iter()
+                .any(|m| m.intersects(merge.row, merge.column, merge.width, merge.height))
+        {
+            merges.push(*merge);
+        }
+    }
+}
+
+fn merges_at_write(
+    model: &Model<'_>,
+    sheet: u32,
+    index: usize,
+    changes: &HashMap<u32, Vec<MergeChange<'_>>>,
+) -> Result<Vec<MergedCell>, String> {
+    let mut merges = model.workbook.worksheet(sheet)?.merged_cells.clone();
+    for change in changes
+        .get(&sheet)
+        .into_iter()
+        .flatten()
+        .take_while(|c| c.index < index)
+    {
+        apply_merge_delta(&mut merges, change.before, change.after, |_| false);
+    }
+    Ok(merges)
+}
+
 fn foreign_merge(ws: &Worksheet, area: &Area, expected: Option<&[MergedCell]>) -> bool {
     ws.merged_cells.iter().any(|merge| {
         merge.intersects(area.row, area.column, area.width, area.height)
@@ -991,6 +1217,7 @@ fn foreign_merge(ws: &Worksheet, area: &Area, expected: Option<&[MergedCell]>) -
 
 struct ReplayPreflight<'a> {
     formulas: &'a HashMap<(u32, i32), String>,
+    strings: &'a HashMap<i32, String>,
     writes: &'a Writes<'a>,
     merges: &'a Areas<(i32, i32)>,
 }
@@ -1033,6 +1260,12 @@ impl CseGroup {
         }
         for r in row..row + height {
             for c in column..column + width {
+                if undo && (r, c) != (row, column) {
+                    let old = plan.writes.before((sheet, r, c)).flatten();
+                    if !vacant_snapshot(old, plan.strings) && !owned_child(old, (row, column)) {
+                        return Ok(false);
+                    }
+                }
                 let ws = model.workbook.worksheet(sheet)?;
                 let cell = ws.cell(r, c);
                 let cell = cell.as_deref();
