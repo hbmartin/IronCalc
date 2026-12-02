@@ -53,6 +53,18 @@ impl UserModel<'_> {
         link: Link,
         label: Option<&str>,
     ) -> Result<(), String> {
+        if label.is_some() {
+            super::array_replay::validate_snapshot_area(
+                &self.model,
+                &crate::expressions::types::Area {
+                    sheet,
+                    row,
+                    column,
+                    width: 1,
+                    height: 1,
+                },
+            )?;
+        }
         let old_link = self.model.get_cell_link(sheet, row, column)?;
         let is_new_link = old_link.is_none();
         let mut diff_list = Vec::new();
@@ -116,7 +128,7 @@ impl UserModel<'_> {
             // no-op, don't pollute the undo history
             return Ok(());
         }
-        self.push_diff_list(diff_list);
+        self.push_cell_diffs(diff_list)?;
         if needs_evaluation {
             self.evaluate_if_not_paused();
         }

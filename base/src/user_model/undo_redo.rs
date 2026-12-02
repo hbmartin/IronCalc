@@ -18,6 +18,7 @@ impl<'a> UserModel<'a> {
         &mut self,
         diff_list: &[Diff],
         arrays: &ArrayReplay,
+        external: bool,
     ) -> Result<(), String> {
         let mut needs_evaluation = false;
         for diff in diff_list.iter().rev() {
@@ -349,7 +350,10 @@ impl<'a> UserModel<'a> {
                     old_value,
                     new_value: _,
                 } => {
-                    self.model.rename_sheet_by_index(*index, old_value)?;
+                    let renamed = self.model.workbook.worksheet(*index)?.name != *old_value;
+                    self.with_replay_formula_rename(renamed, external, |model| {
+                        model.rename_sheet_by_index(*index, old_value)
+                    })?;
                 }
                 Diff::MoveSheet {
                     sheet_index,
@@ -416,8 +420,9 @@ impl<'a> UserModel<'a> {
                     self.model.insert_named_function(*function.clone())?;
                 }
                 Diff::UpdateNamedFunction { old, new } => {
-                    self.model
-                        .replace_named_function(&new.name, new.scope, *old.clone(), true)?;
+                    self.with_replay_formula_rename(old.name != new.name, external, |model| {
+                        model.replace_named_function(&new.name, new.scope, *old.clone(), true)
+                    })?;
                 }
                 Diff::UpdateDefinedName {
                     name,
@@ -431,17 +436,19 @@ impl<'a> UserModel<'a> {
                     new_hidden: _,
                     new_comment: _,
                 } => {
-                    self.model.update_defined_name(
-                        new_name,
-                        *new_scope,
-                        DefinedNameEntry {
-                            name: name.clone(),
-                            scope: *scope,
-                            formula: old_formula.clone(),
-                            hidden: *old_hidden,
-                            comment: old_comment.clone(),
-                        },
-                    )?;
+                    self.with_replay_formula_rename(name != new_name, external, |model| {
+                        model.update_defined_name(
+                            new_name,
+                            *new_scope,
+                            DefinedNameEntry {
+                                name: name.clone(),
+                                scope: *scope,
+                                formula: old_formula.clone(),
+                                hidden: *old_hidden,
+                                comment: old_comment.clone(),
+                            },
+                        )
+                    })?;
                 }
                 Diff::SetSheetState {
                     index,
@@ -715,11 +722,10 @@ impl<'a> UserModel<'a> {
                 Diff::SetMergedCells {
                     sheet,
                     old_value,
-                    new_value: _,
+                    new_value,
                 } => {
-                    // Merged cells block spilling, so a change can affect results
                     needs_evaluation |=
-                        self.model.replace_merged_cells(*sheet, old_value.clone())?;
+                        arrays.replay_merges(&mut self.model, *sheet, new_value, old_value)?;
                 }
             }
         }
@@ -737,6 +743,7 @@ impl<'a> UserModel<'a> {
         &mut self,
         diff_list: &[Diff],
         arrays: &ArrayReplay,
+        external: bool,
     ) -> Result<(), String> {
         let mut needs_evaluation = false;
         for diff in diff_list {
@@ -949,7 +956,10 @@ impl<'a> UserModel<'a> {
                     old_value: _,
                     new_value,
                 } => {
-                    self.model.rename_sheet_by_index(*index, new_value)?;
+                    let renamed = self.model.workbook.worksheet(*index)?.name != *new_value;
+                    self.with_replay_formula_rename(renamed, external, |model| {
+                        model.rename_sheet_by_index(*index, new_value)
+                    })?;
                 }
                 Diff::MoveSheet {
                     sheet_index,
@@ -1010,8 +1020,9 @@ impl<'a> UserModel<'a> {
                     .model
                     .delete_named_function(&function.name, function.scope)?,
                 Diff::UpdateNamedFunction { old, new } => {
-                    self.model
-                        .replace_named_function(&old.name, old.scope, *new.clone(), true)?
+                    self.with_replay_formula_rename(old.name != new.name, external, |model| {
+                        model.replace_named_function(&old.name, old.scope, *new.clone(), true)
+                    })?;
                 }
                 Diff::UpdateDefinedName {
                     name,
@@ -1024,17 +1035,19 @@ impl<'a> UserModel<'a> {
                     new_formula,
                     new_hidden,
                     new_comment,
-                } => self.model.update_defined_name(
-                    name,
-                    *scope,
-                    DefinedNameEntry {
-                        name: new_name.clone(),
-                        scope: *new_scope,
-                        formula: new_formula.clone(),
-                        hidden: *new_hidden,
-                        comment: new_comment.clone(),
-                    },
-                )?,
+                } => self.with_replay_formula_rename(name != new_name, external, |model| {
+                    model.update_defined_name(
+                        name,
+                        *scope,
+                        DefinedNameEntry {
+                            name: new_name.clone(),
+                            scope: *new_scope,
+                            formula: new_formula.clone(),
+                            hidden: *new_hidden,
+                            comment: new_comment.clone(),
+                        },
+                    )
+                })?,
                 Diff::SetSheetState {
                     index,
                     old_value: _,
@@ -1242,12 +1255,11 @@ impl<'a> UserModel<'a> {
                 Diff::CseReplay(_) => {}
                 Diff::SetMergedCells {
                     sheet,
-                    old_value: _,
+                    old_value,
                     new_value,
                 } => {
-                    // Merged cells block spilling, so a change can affect results
                     needs_evaluation |=
-                        self.model.replace_merged_cells(*sheet, new_value.clone())?;
+                        arrays.replay_merges(&mut self.model, *sheet, old_value, new_value)?;
                 }
             }
         }

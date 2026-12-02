@@ -74,6 +74,7 @@ impl UserModel<'_> {
         // Validate every range up front so a multi-range merge is
         // all-or-nothing: if any range cannot be merged nothing changes.
         for range in ranges {
+            super::array_replay::validate_snapshot_area(&self.model, range)?;
             self.model.check_merge(range)?;
         }
         let old_merged_cells = self.model.get_merged_cells(sheet)?.to_vec();
@@ -90,7 +91,7 @@ impl UserModel<'_> {
             old_value: old_merged_cells,
             new_value: new_merged_cells,
         });
-        self.push_diff_list(diff_list);
+        self.push_cell_diffs(diff_list)?;
         self.evaluate_if_not_paused();
         Ok(())
     }

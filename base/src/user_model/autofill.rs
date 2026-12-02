@@ -431,6 +431,16 @@ impl<'a> UserModel<'a> {
             (fill_row_start, column1, fill_row_end, last_column),
             true,
         )?;
+        super::array_replay::validate_snapshot_area(
+            &self.model,
+            &Area {
+                sheet,
+                row: fill_row_start,
+                column: column1,
+                width,
+                height: fill_row_end - fill_row_start + 1,
+            },
+        )?;
         let saved_cse = self.collect_and_clear_cse_in_fill_target(
             sheet,
             fill_row_start,
@@ -532,7 +542,7 @@ impl<'a> UserModel<'a> {
             }
         }
         self.apply_fill_merge_creation(sheet, &plan, &mut diff_list)?;
-        self.push_diff_list(diff_list);
+        self.push_cell_diffs(diff_list)?;
         self.evaluate_if_not_paused();
         Ok(())
     }
@@ -618,6 +628,16 @@ impl<'a> UserModel<'a> {
             (row1, column1, last_row, last_column),
             (row1, fill_col_start, last_row, fill_col_end),
             false,
+        )?;
+        super::array_replay::validate_snapshot_area(
+            &self.model,
+            &Area {
+                sheet,
+                row: row1,
+                column: fill_col_start,
+                width: fill_col_end - fill_col_start + 1,
+                height,
+            },
         )?;
         let saved_cse = self.collect_and_clear_cse_in_fill_target(
             sheet,
@@ -723,7 +743,7 @@ impl<'a> UserModel<'a> {
             }
         }
         self.apply_fill_merge_creation(sheet, &plan, &mut diff_list)?;
-        self.push_diff_list(diff_list);
+        self.push_cell_diffs(diff_list)?;
         self.evaluate_if_not_paused();
         Ok(())
     }

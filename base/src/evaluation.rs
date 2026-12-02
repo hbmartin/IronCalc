@@ -465,6 +465,7 @@ impl RestartLog {
 }
 
 /// Everything the evaluation needs besides the workbook itself.
+#[derive(Clone)]
 pub(crate) struct Evaluation {
     pub(crate) pending_scalar_clears: Option<HashSet<CellKey>>,
     /// The dynamic anchors, in the order in which they are evaluated. Kept
