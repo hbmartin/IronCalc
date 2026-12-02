@@ -257,6 +257,39 @@ impl SheetData {
             })
     }
 
+    /// Visit only allocated rows and cells within a valid rectangle.
+    pub(crate) fn cells_in_rect(
+        &self,
+        first_row: i32,
+        last_row: i32,
+        first_column: i32,
+        last_column: i32,
+    ) -> impl Iterator<Item = (i32, i32, Cow<'_, Cell>)> {
+        let first_chunk = first_row as usize >> CHUNK_BITS;
+        let last_chunk = last_row as usize >> CHUNK_BITS;
+        self.chunks
+            .iter()
+            .enumerate()
+            .skip(first_chunk)
+            .take(last_chunk - first_chunk + 1)
+            .filter_map(|(index, chunk)| Some((index << CHUNK_BITS, chunk.as_ref()?)))
+            .flat_map(move |(base, chunk)| {
+                let first = (first_row as usize).saturating_sub(base);
+                let last = (last_row as usize - base).min(CHUNK_MASK);
+                chunk.rows[first..=last]
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(index, row)| {
+                        Some(((base + first + index) as i32, row.as_ref()?))
+                    })
+            })
+            .flat_map(move |(row, data)| {
+                data.iter_from(first_column)
+                    .take_while(move |(column, _)| *column <= last_column)
+                    .map(move |(column, cell)| (row, column, cell))
+            })
+    }
+
     /// The numbers of a row from `first_column` to `last_column`, both
     /// included, if the row holds them as numbers and nothing else, with none
     /// missing. `None` is no news about the row: its cells say what it holds.

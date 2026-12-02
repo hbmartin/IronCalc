@@ -85,7 +85,7 @@ fn equal_array_recreation_restores_complete_spills() {
                 m.model.range_clear_contents(&area(1, 2, 1, 2))?;
                 m.model
                     .set_user_array_formula(0, 1, 2, 1, 2, "=ROW(A1:A2)+0")?;
-                m.push_diff_list(vec![
+                m.push_cell_diffs(vec![
                     Diff::RangeClearContents {
                         sheet: 0,
                         row: 1,
@@ -103,7 +103,7 @@ fn equal_array_recreation_restores_complete_spills() {
                         new_value: "=ROW(A1:A2)+0".into(),
                         old_values: vec![vec![None], vec![None]],
                     },
-                ]);
+                ])?;
                 m.evaluate_if_not_paused();
                 Ok(())
             })

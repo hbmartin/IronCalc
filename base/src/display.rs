@@ -106,7 +106,7 @@ impl<'a, T: DisplayEditTarget<'a>> Drop for DisplayEditGuard<'_, 'a, T> {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct DisplayState {
     pub(crate) edit_depth: usize,
     pub(crate) calculation_requested: bool,
@@ -140,6 +140,14 @@ pub(crate) struct DisplayState {
     pub(crate) paste_hook: Option<fn(&mut Model<'_>)>,
     #[cfg(test)]
     pub(crate) cf_hook: Option<fn()>,
+}
+
+impl DisplayState {
+    pub(crate) fn detach_for_replay(&mut self) {
+        debug_assert_eq!(self.edit_depth, 0);
+        self.journal = None;
+        self.stored_reads = Arc::new(AtomicBool::new(false));
+    }
 }
 
 pub(crate) struct StoredReadsGuard(Arc<AtomicBool>, bool);
@@ -940,19 +948,18 @@ impl Model<'_> {
         }
     }
 
-    pub(crate) fn repair_cse_children(
+    pub(crate) fn repair_or_retire_cse(
         &mut self,
         sheet: u32,
-        row: i32,
-        column: i32,
+        anchor: (i32, i32),
         extent: (i32, i32),
-    ) -> Result<bool, String> {
+    ) -> Result<(), String> {
         let workbook = &mut self.workbook;
         let ws = workbook
             .worksheets
             .get_mut(sheet as usize)
             .ok_or("Invalid CSE sheet")?;
-        ws.repair_cse_children((row, column), extent, &workbook.shared_strings)
+        ws.repair_or_retire_cse(anchor, extent, &workbook.shared_strings)
     }
 
     /// Ordinary diffs can restore an anchor without a display supplement, for
@@ -997,27 +1004,25 @@ impl Model<'_> {
             let ws = &self.workbook.worksheets[sheet];
             let key = |m: &MergedCell| (m.row, m.column, m.width, m.height);
             let previous: HashSet<_> = previous.iter().map(key).collect();
-            for merge in ws
+            let added: Vec<_> = ws
                 .merged_cells
                 .iter()
                 .filter(|m| !previous.contains(&key(m)))
-            {
-                for row in merge.row..=merge.last_row() {
-                    for (_, cell) in
-                        ws.sheet_data
-                            .cells_in_row_between(row, merge.column, merge.last_column())
+                .collect();
+            if added.is_empty() {
+                continue;
+            }
+            // A legacy array may have no stored children in the merged area.
+            for (row, column, cell) in ws.sheet_data.cells() {
+                if let Cell::ArrayFormula {
+                    r: (width, height), ..
+                } = &*cell
+                {
+                    if added
+                        .iter()
+                        .any(|m| m.intersects(row, column, *width, *height))
                     {
-                        if let Cell::SpillCell { a, .. } = &*cell {
-                            if matches!(
-                                ws.cell(a.0, a.1).as_deref(),
-                                Some(Cell::ArrayFormula {
-                                    kind: ArrayKind::Dynamic,
-                                    ..
-                                })
-                            ) {
-                                anchors.insert((id, a.0, a.1));
-                            }
-                        }
+                        anchors.insert((id, row, column));
                     }
                 }
             }
@@ -1034,7 +1039,7 @@ impl Model<'_> {
             };
             if kind == ArrayKind::Cse {
                 let _ =
-                    ws.repair_cse_children((row, column), extent, &self.workbook.shared_strings);
+                    ws.repair_or_retire_cse((row, column), extent, &self.workbook.shared_strings);
                 continue;
             }
             if ws.merge_intersects_spill_children(row, column, extent)

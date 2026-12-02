@@ -346,7 +346,7 @@ impl<'a> UserModel<'a> {
         if let Some(entry) = self.history.undo() {
             self.model.begin_spill_replay(Some((&entry.display, true)));
             arrays.retire_dynamic(&mut self.model)?;
-            self.apply_undo_diff_list(&entry.diffs, &arrays)?;
+            self.apply_undo_diff_list(&entry.diffs, &arrays, false)?;
             arrays.finish_undo(&mut self.model)?;
             self.model
                 .apply_display_delta(&entry.display, true, |s, r, c| arrays.skips(s, r, c));
@@ -377,7 +377,7 @@ impl<'a> UserModel<'a> {
             super::array_replay::ArrayReplay::prepare(&mut self.model, &entry.diffs, false)?;
         if let Some(entry) = self.history.redo() {
             self.model.begin_spill_replay(Some((&entry.display, false)));
-            self.apply_diff_list(&entry.diffs, &arrays)?;
+            self.apply_diff_list(&entry.diffs, &arrays, false)?;
             self.model
                 .apply_display_delta(&entry.display, false, |s, r, c| arrays.skips(s, r, c));
             self.send_queue.push(QueueDiffs {
@@ -427,8 +427,8 @@ impl<'a> UserModel<'a> {
 
     /// Returns the list of pending diffs and removes them from the queue
     ///
-    /// This is not a delivery acknowledgement. Retain the returned bytes until
-    /// the receiving model successfully applies them; an error requires retry.
+    /// Retain the returned bytes until the receiving model successfully applies
+    /// them. Retry atomic rejections after resolving the reported conflict.
     ///
     /// History that captures a fixed-size array includes portable cell metadata.
     /// Upgrade all collaborators before exchanging these batches.
@@ -450,8 +450,10 @@ impl<'a> UserModel<'a> {
     /// Batches with changed locale/timezone transitions are rejected atomically
     /// while evaluation is paused or enabled iteration settings are invalid at
     /// that transition. Iteration-setting changes alone remain allowed while paused.
-    /// The caller owns the payload and must retain it for retry after resolving
-    /// the rejection. This model does not queue rejected batches internally.
+    /// Payloads containing a fixed-size array cut also apply atomically. Retain
+    /// the same bytes to retry after resolving the conflict. This model does
+    /// not queue rejected batches internally. Explicit formatting diffs can
+    /// apply independently when ordinary array content writes are skipped.
     /// Other failures may retain partial mutations; value/ownership writes then
     /// invalidate reports and reconcile stored-result formatting and links
     /// without calculating formulas or changing queue error semantics.
@@ -461,47 +463,55 @@ impl<'a> UserModel<'a> {
     /// See also:
     /// * [UserModel::flush_send_queue]
     pub fn apply_external_diffs(&mut self, diff_list_str: &[u8]) -> Result<(), String> {
-        self.with_user_display_edit(false, |this| {
-            this.apply_external_diffs_in_display_edit(diff_list_str)
-        })
+        let queue = bitcode::decode::<Vec<QueueDiffs>>(diff_list_str)
+            .map_err(|_| "Error parsing diff list".to_string())?;
+        self.preflight_context_queue(&queue)?;
+        for item in &queue {
+            super::array_replay::validate_wire(&item.list)?;
+        }
+        if queue
+            .iter()
+            .any(|item| super::array_replay::has_cut(&item.list))
+        {
+            let mut staged = Self {
+                model: self.model.stage_replay(),
+                history: self.history.clone(),
+                send_queue: self.send_queue.clone(),
+                pause_evaluation: self.pause_evaluation,
+                view: self.view.clone(),
+            };
+            staged.with_user_display_edit(false, |this| this.apply_external_queue(queue))?;
+            *self = staged;
+            Ok(())
+        } else {
+            self.with_user_display_edit(false, |this| this.apply_external_queue(queue))
+        }
     }
 
-    fn apply_external_diffs_in_display_edit(&mut self, diff_list_str: &[u8]) -> Result<(), String> {
-        if let Ok(queue_diffs_list) = bitcode::decode::<Vec<QueueDiffs>>(diff_list_str) {
-            self.preflight_context_queue(&queue_diffs_list)?;
-            for item in &queue_diffs_list {
-                super::array_replay::validate_wire(&item.list)?;
-            }
-            self.model.begin_spill_replay(None);
-            let mut conflicts = crate::display::DisplayConflicts::default();
-            let result: Result<(), String> = (|| {
-                for queue_diff in queue_diffs_list {
-                    let undo = matches!(queue_diff.r#type, DiffType::Undo);
-                    let arrays = super::array_replay::ArrayReplay::prepare(
-                        &mut self.model,
-                        &queue_diff.list,
-                        undo,
-                    )?;
-                    if undo {
-                        arrays.retire_dynamic(&mut self.model)?;
-                        for diff in queue_diff.list.iter().rev() {
-                            self.apply_external_display_diff(diff, true, &arrays, &mut conflicts)?;
-                        }
-                        arrays.finish_undo(&mut self.model)?;
-                    } else {
-                        for diff in &queue_diff.list {
-                            self.apply_external_display_diff(diff, false, &arrays, &mut conflicts)?;
-                        }
+    fn apply_external_queue(&mut self, queue: Vec<QueueDiffs>) -> Result<(), String> {
+        self.model.begin_spill_replay(None);
+        let mut conflicts = crate::display::DisplayConflicts::default();
+        let result = (|| {
+            for item in queue {
+                let undo = matches!(item.r#type, DiffType::Undo);
+                let arrays =
+                    super::array_replay::ArrayReplay::prepare(&mut self.model, &item.list, undo)?;
+                if undo {
+                    arrays.retire_dynamic(&mut self.model)?;
+                    for diff in item.list.iter().rev() {
+                        self.apply_external_display_diff(diff, true, &arrays, &mut conflicts)?;
+                    }
+                    arrays.finish_undo(&mut self.model)?;
+                } else {
+                    for diff in &item.list {
+                        self.apply_external_display_diff(diff, false, &arrays, &mut conflicts)?;
                     }
                 }
-                Ok(())
-            })();
-            self.discard_external_display_conflicts(&conflicts);
-            result?;
-        } else {
-            return Err("Error parsing diff list".to_string());
-        }
-        Ok(())
+            }
+            Ok(())
+        })();
+        self.discard_external_display_conflicts(&conflicts);
+        result
     }
 
     /// Set the input in a cell
@@ -533,6 +543,16 @@ impl<'a> UserModel<'a> {
         if !is_valid_row(row) {
             return Err("Invalid row".to_string());
         }
+        super::array_replay::validate_snapshot_area(
+            &self.model,
+            &Area {
+                sheet,
+                row,
+                column,
+                width: 1,
+                height: 1,
+            },
+        )?;
         let old_value = self
             .model
             .workbook
@@ -574,7 +594,7 @@ impl<'a> UserModel<'a> {
             self.model.set_row_height(sheet, row, cell_height)?;
         }
 
-        self.push_diff_list(diff_list);
+        self.push_cell_diffs(diff_list)?;
         Ok(())
     }
 
@@ -757,6 +777,41 @@ impl<'a> UserModel<'a> {
         Ok(())
     }
 
+    pub(super) fn with_replay_formula_rename(
+        &mut self,
+        renamed: bool,
+        external: bool,
+        apply: impl FnOnce(&mut Model<'a>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        use super::array_replay::rename::{has_array_formulas, FormulaRename};
+        let mut history = self
+            .history
+            .undo_stack
+            .iter_mut()
+            .chain(&mut self.history.redo_stack)
+            .map(|entry| &mut entry.diffs);
+        let mut pending = self
+            .send_queue
+            .iter_mut()
+            .filter(|_| external)
+            .map(|item| &mut item.list);
+        let mut lists = history
+            .by_ref()
+            .chain(pending.by_ref())
+            .filter(|list| has_array_formulas(list))
+            .peekable();
+        let snapshot = if renamed && lists.peek().is_some() {
+            Some(FormulaRename::capture(&self.model))
+        } else {
+            None
+        };
+        apply(&mut self.model)?;
+        if let Some(mut snapshot) = snapshot {
+            snapshot.rewrite(&self.model, lists);
+        }
+        Ok(())
+    }
+
     /// Renames a sheet by index
     ///
     /// See also:
@@ -772,7 +827,9 @@ impl<'a> UserModel<'a> {
         if old_value == new_name {
             return Ok(());
         }
-        self.model.rename_sheet_by_index(sheet, new_name)?;
+        self.with_replay_formula_rename(true, false, |model| {
+            model.rename_sheet_by_index(sheet, new_name)
+        })?;
         self.push_diff_list(vec![Diff::RenameSheet {
             index: sheet,
             old_value,
@@ -907,6 +964,7 @@ impl<'a> UserModel<'a> {
     }
 
     fn range_clear_all_in_display_edit(&mut self, range: &Area) -> Result<(), String> {
+        super::array_replay::validate_snapshot_area(&self.model, range)?;
         let sheet = range.sheet;
         // TODO: full rows/columns
         let mut old_value = Vec::new();
@@ -943,7 +1001,7 @@ impl<'a> UserModel<'a> {
         }];
         diff_list.extend(link_diffs);
 
-        self.push_diff_list(diff_list);
+        self.push_cell_diffs(diff_list)?;
         self.evaluate_if_not_paused();
         Ok(())
     }
@@ -959,6 +1017,7 @@ impl<'a> UserModel<'a> {
     }
 
     fn range_clear_contents_in_display_edit(&mut self, range: &Area) -> Result<(), String> {
+        super::array_replay::validate_snapshot_area(&self.model, range)?;
         let sheet = range.sheet;
         // TODO: full rows/columns
         let mut old_value = Vec::new();
@@ -987,7 +1046,7 @@ impl<'a> UserModel<'a> {
             old_value,
         }];
         diff_list.extend(link_diffs);
-        self.push_diff_list(diff_list);
+        self.push_cell_diffs(diff_list)?;
         self.evaluate_if_not_paused();
         Ok(())
     }
@@ -2447,7 +2506,7 @@ impl<'a> UserModel<'a> {
         )?;
         self.model
             .set_user_array_formula(sheet, row, column, width, height, formula)?;
-        self.push_diff_list(vec![Diff::SetArrayValue {
+        self.push_cell_diffs(vec![Diff::SetArrayValue {
             sheet,
             row,
             column,
@@ -2455,7 +2514,7 @@ impl<'a> UserModel<'a> {
             height,
             new_value: formula.to_string(),
             old_values,
-        }]);
+        }])?;
         self.evaluate_if_not_paused();
         Ok(())
     }
@@ -2602,7 +2661,9 @@ impl<'a> UserModel<'a> {
         );
         let new_name = new.name.clone();
         let new_scope = new.scope;
-        self.model.update_named_function(name, scope, new)?;
+        self.with_replay_formula_rename(old.name != new.name, false, |model| {
+            model.update_named_function(name, scope, new)
+        })?;
         let new = Box::new(
             self.model
                 .named_function_entry(self.model.get_named_function(&new_name, new_scope)?, false),
@@ -2666,7 +2727,9 @@ impl<'a> UserModel<'a> {
             comment: new_comment,
             ..
         } = new.clone();
-        self.model.update_defined_name(name, scope, new)?;
+        self.with_replay_formula_rename(old_defined_name.name != new.name, false, |model| {
+            model.update_defined_name(name, scope, new)
+        })?;
         // A name updated to a LAMBDA is a named function from now on: the
         // defined name is gone and a function was created.
         if let Ok(function) = self.model.get_named_function(&new_name, new_scope) {
@@ -2952,8 +3015,13 @@ impl<'a> UserModel<'a> {
         }
     }
 
-    pub(crate) fn push_diff_list(&mut self, mut diff_list: DiffList) {
-        super::array_replay::record_metadata(&self.model, &mut diff_list, Vec::new());
+    pub(super) fn push_cell_diffs(&mut self, mut diff_list: DiffList) -> Result<(), String> {
+        super::array_replay::record_metadata(&self.model, &mut diff_list, Vec::new())?;
+        self.push_diff_list(diff_list);
+        Ok(())
+    }
+
+    pub(crate) fn push_diff_list(&mut self, diff_list: DiffList) {
         self.send_queue.push(QueueDiffs {
             r#type: DiffType::Redo,
             list: diff_list.clone(),

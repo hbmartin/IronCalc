@@ -223,6 +223,15 @@ pub struct Model<'a> {
     pub(crate) shared_formula_lookup: Vec<SharedFormulaLookup>,
 }
 
+pub(crate) enum ReplayInput<'a> {
+    Empty,
+    Text(&'a str),
+    Formula(&'a str),
+    Number(f64),
+    Boolean(bool),
+    Error(Error),
+}
+
 /// Formula text to index in `Worksheet::shared_formulas`, for one sheet.
 #[derive(Default, Clone)]
 pub(crate) struct SharedFormulaLookup {
@@ -260,6 +269,33 @@ pub struct CellIndex {
 }
 
 impl<'a> Model<'a> {
+    /// Stage a peer transaction without sharing its mutable guards or workbook.
+    pub(crate) fn stage_replay(&self) -> Self {
+        let mut evaluation = self.evaluation.clone();
+        evaluation.display.detach_for_replay();
+        evaluation.calculation_time = Default::default();
+        Self {
+            workbook: self.workbook.clone(),
+            parsed_formulas: self.parsed_formulas.clone(),
+            parsed_defined_names: self.parsed_defined_names.clone(),
+            parsed_named_functions: self.parsed_named_functions.clone(),
+            shared_strings: self.shared_strings.clone(),
+            parser: self.parser.clone(),
+            locale: self.locale,
+            language: self.language,
+            tz: self.tz.clone(),
+            variable_stack: self.variable_stack.clone(),
+            last_variable_id: self.last_variable_id,
+            lambdas: self.lambdas.clone(),
+            last_lambda_id: self.last_lambda_id,
+            evaluation,
+            dependency_index: self.dependency_index.clone(),
+            cf_cache: self.cf_cache.clone(),
+            links: self.links.clone(),
+            shared_formula_lookup: self.shared_formula_lookup.clone(),
+        }
+    }
+
     /// Independent mutable values/scratch with shared immutable parsed formula
     /// trees and dependency index. Intended for a bounded native worker pool.
     /// The source must have completed a successful full evaluation first.
@@ -2751,40 +2787,59 @@ impl<'a> Model<'a> {
         column: i32,
         input: &str,
     ) -> Result<bool, String> {
-        let ws = self.workbook.worksheet(sheet)?;
-        let current = ws.cell(row, column);
+        let input = self.classify_replay_input(input);
+        self.cell_matches_classified_input(sheet, row, column, &input)
+    }
+
+    pub(crate) fn classify_replay_input<'b>(&self, input: &'b str) -> ReplayInput<'b> {
         if input.is_empty() {
-            return Ok(matches!(
-                current.as_deref(),
-                None | Some(Cell::EmptyCell { .. })
-            ));
+            ReplayInput::Empty
+        } else if let Some(text) = input.strip_prefix('\'') {
+            ReplayInput::Text(text)
+        } else if let Some(formula) = self.formula_without_prefix(input) {
+            ReplayInput::Formula(formula)
+        } else if let Some((number, _)) = self.parse_number_input(input) {
+            ReplayInput::Number(number)
+        } else if let Ok(boolean) = input.to_lowercase().parse::<bool>() {
+            ReplayInput::Boolean(boolean)
+        } else if let Some(error) = get_error_by_name(&input.to_uppercase(), self.language) {
+            ReplayInput::Error(error)
+        } else {
+            ReplayInput::Text(input)
         }
-        let text_matches = |text: &str| {
-            matches!(current.as_deref(), Some(Cell::SharedString { si, .. })
-                if self.workbook.shared_strings.get(*si as usize).is_some_and(|s| s == text))
-        };
-        if let Some(text) = input.strip_prefix('\'') {
-            return Ok(text_matches(text));
-        }
-        if let Some(formula) = self.formula_without_prefix(input) {
+    }
+
+    pub(crate) fn cell_matches_classified_input(
+        &mut self,
+        sheet: u32,
+        row: i32,
+        column: i32,
+        input: &ReplayInput<'_>,
+    ) -> Result<bool, String> {
+        if let ReplayInput::Formula(formula) = input {
             return self.cell_matches_formula_body(sheet, row, column, formula);
         }
-        if let Some((number, _)) = self.parse_number_input(input) {
-            return Ok(
-                matches!(current.as_deref(), Some(Cell::NumberCell { v, .. }) if *v == number),
-            );
+        let current = self.workbook.worksheet(sheet)?.cell(row, column);
+        Ok(self.cell_matches_replay_value(current.as_deref(), input))
+    }
+
+    pub(crate) fn cell_matches_replay_value(
+        &self,
+        current: Option<&Cell>,
+        input: &ReplayInput<'_>,
+    ) -> bool {
+        match (input, current) {
+            (ReplayInput::Empty, None | Some(Cell::EmptyCell { .. })) => true,
+            (ReplayInput::Text(text), Some(Cell::SharedString { si, .. })) => self
+                .workbook
+                .shared_strings
+                .get(*si as usize)
+                .is_some_and(|s| s == text),
+            (ReplayInput::Number(number), Some(Cell::NumberCell { v, .. })) => v == number,
+            (ReplayInput::Boolean(boolean), Some(Cell::BooleanCell { v, .. })) => v == boolean,
+            (ReplayInput::Error(error), Some(Cell::ErrorCell { ei, .. })) => ei == error,
+            _ => false,
         }
-        if let Ok(boolean) = input.to_lowercase().parse::<bool>() {
-            return Ok(
-                matches!(current.as_deref(), Some(Cell::BooleanCell { v, .. }) if *v == boolean),
-            );
-        }
-        if let Some(error) = get_error_by_name(&input.to_uppercase(), self.language) {
-            return Ok(
-                matches!(current.as_deref(), Some(Cell::ErrorCell { ei, .. }) if *ei == error),
-            );
-        }
-        Ok(text_matches(input))
     }
 
     pub(crate) fn cell_matches_formula_body(

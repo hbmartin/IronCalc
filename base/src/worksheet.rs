@@ -396,6 +396,9 @@ impl Worksheet {
         if width < 1 || height < 1 || bottom > LAST_ROW + 1 || right > LAST_COLUMN + 1 {
             return Ok(false);
         }
+        if self.merge_intersects_spill_children(row, column, (width, height)) {
+            return Ok(false);
+        }
         let mut placeholders = Vec::new();
         for r in row..bottom {
             for c in column..right {
@@ -407,9 +410,7 @@ impl Worksheet {
                 {
                     continue;
                 }
-                if !Self::vacant_cse_child(current.as_deref(), strings)
-                    || self.merged_cell_containing(r, c).is_some()
-                {
+                if !Self::vacant_cse_child(current.as_deref(), strings) {
                     return Ok(false);
                 }
                 placeholders.push((r, c, self.get_style(r, c)));
@@ -427,6 +428,19 @@ impl Worksheet {
             )?;
         }
         Ok(true)
+    }
+
+    pub(crate) fn repair_or_retire_cse(
+        &mut self,
+        anchor: (i32, i32),
+        extent: (i32, i32),
+        strings: &[String],
+    ) -> Result<(), String> {
+        if !self.repair_cse_children(anchor, extent, strings)? {
+            self.clear_spill_children(anchor, extent);
+            self.cell_clear_contents(anchor.0, anchor.1)?;
+        }
+        Ok(())
     }
 
     /// Clear derived spill children while preserving cells owned by someone else.

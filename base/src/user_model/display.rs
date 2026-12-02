@@ -335,9 +335,9 @@ impl UserModel<'_> {
             Vec::new()
         };
         let result = if undo {
-            self.apply_undo_diff_list(std::slice::from_ref(diff), arrays)
+            self.apply_undo_diff_list(std::slice::from_ref(diff), arrays, true)
         } else {
-            self.apply_diff_list(std::slice::from_ref(diff), arrays)
+            self.apply_diff_list(std::slice::from_ref(diff), arrays, true)
         };
         if let Some(ref area) = area {
             conflicts.area(&self.model, area);
