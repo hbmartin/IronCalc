@@ -1156,7 +1156,7 @@ impl<'a> Model<'a> {
 
     /// Clears the values of all formulas, so that an iterative calculation always
     /// starts from zero, whatever the workbook held before.
-    fn forget_formula_values(&mut self) {
+    pub(crate) fn forget_formula_values(&mut self) {
         for worksheet in &mut self.workbook.worksheets {
             let formulas: Vec<(i32, i32)> = worksheet
                 .sheet_data

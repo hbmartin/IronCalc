@@ -417,6 +417,62 @@ inherit them, the seed with its calculation number; loading resets them. They
 are absent from workbook serialization, history and collaboration. Rust only;
 bindings are unchanged.
 
+## Embedding API
+
+`Model` methods in `ironcalc_base::inspect` (`base/src/inspect.rs` and
+`inspect/`) for hosts that drive the engine headless. Rejections are `ApiError`
+with a stable `code()` and leave the model unchanged. Rust only; bindings are
+unchanged.
+
+References: `sheet_index_by_name(name)` matches exactly, then ignoring case
+(uppercased, as sheet-name uniqueness is checked). `resolve_cell(text)` splits
+at the last `!`: `'...'` names are unquoted (`''` is `'`, a lone quote is an
+error), other names are taken as written, spaces included. The address may use
+`$` and lowercase letters. A missing sheet part, ranges, other text and cells
+off the grid are `invalid_reference`; a well-formed reference to a missing
+sheet is `unknown_sheet`. `cell_address(sheet, row, column)` always writes
+`'Name'!A1` and round-trips. Formulas still match sheet names case-sensitively:
+`=sheet1!A1` is `#REF!`.
+
+Results: `get_cell_result` returns a non-exhaustive `CellResult`: `Empty`,
+`Number`, `Text`, `Boolean`, `Error { error, message, origin }` or
+`NotCalculated` (a formula without a result). Text that looks like an error is
+`Text`. Formula errors carry the recorded message and origin when non-empty;
+error constants and spilled errors carry neither. `has_formula` does not write
+the formula out. `CellValue` is unchanged.
+
+Formulas: `validate_formula(sheet, row, column, text)` parses like
+`update_cell_with_formula` (same prefix rule, model language, `)` retry) and
+reports the most serious problem: `formula_syntax` (the parser's position, in
+characters of the text given), `formula_sheet_reference` (a missing sheet at
+any depth, `Missing!Name` included), `unknown_function` (a call that is neither
+built in nor a named function seen from the sheet), then `unknown_name` (a free
+name that is no defined name, named function, table, or LET/LAMBDA variable in
+scope). `update_cell_with_formula_strict` validates, rejects cells covered by a
+merge or inside a multi-cell CSE array (`cell_not_editable`), clears a dynamic
+spill it writes into, as `set_user_input` does, then writes like the setter.
+
+Contents: `clear_formula_results()` makes every formula `NotCalculated` and
+invalidates the calculation, so the next one is full, incremental calls
+included; spilled values stay until then. `used_range(sheet, scope)`: `Content`
+skips style-only cells and empty text, `AnyCell` counts every stored cell.
+`content_counts()` returns `formulas`, `constants` and `spill_cells`;
+`constants` is the backend's `cell_counts` input definition: not a formula,
+spill, empty cell or empty text.
+
+Dependencies: `precedents(sheet, row, column)` returns sorted, deduplicated
+`CellRange`s, with the coordinate arithmetic of `incremental::collect`. Defined
+names resolve as in evaluation: cell and range names are their reference;
+formula names are walked from the using cell, at most 64 names deep.
+`complete` is false for INDIRECT, OFFSET, `:` over an expression, `A1#`, calls
+to named functions or LET-bound LAMBDAs, tables, names that are LAMBDAs or
+named functions, name cycles and the depth cap. NOW, TODAY, RAND, RANDBETWEEN,
+RANDARRAY, CELL and INFO set `volatile`. Off-grid references are dropped;
+constants and empty cells have no precedents; a spilled value has its anchor.
+`function_usage()` counts built-in calls by English name in every formula
+cell, as the backend's `distill` walker does: LET counts, LAMBDA and named
+functions do not.
+
 ## Monte Carlo performance
 
 A simulation writes the same few inputs on every trial and recalculates

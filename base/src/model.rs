@@ -3063,7 +3063,7 @@ impl<'a> Model<'a> {
         Ok(index)
     }
 
-    fn parse_cell_formula(
+    pub(crate) fn parse_cell_formula(
         &mut self,
         sheet: u32,
         row: i32,
