@@ -1760,16 +1760,7 @@ impl<'a> Model<'a> {
         self.evaluation.depth += 1;
         // Seeded draws are numbered per formula run, whatever ran before it.
         let outer_draws = std::mem::take(&mut self.evaluation.random.draws);
-        let blocked_cse = cell.array.and_then(|(dynamic, extent)| {
-            let ws = &self.workbook.worksheets[cell_reference.sheet as usize];
-            (!dynamic
-                && !ws.cse_can_fill(
-                    (cell_reference.row, cell_reference.column),
-                    extent,
-                    &self.workbook.shared_strings,
-                ))
-            .then_some(extent)
-        });
+        let blocked_cse = self.blocked_cse(cell_reference, cell);
         let result = if blocked_cse.is_some() {
             CalcResult::EmptyCell
         } else if self.evaluation.circular.contains(&key) {
@@ -1793,7 +1784,10 @@ impl<'a> Model<'a> {
         let stored = if self.evaluation.restart.is_some() {
             // Abandoned pass: store nothing.
             Ok(())
-        } else if let Some(extent) = blocked_cse {
+        } else if let Some(extent) = blocked_cse.or_else(|| self.blocked_cse(cell_reference, cell))
+        {
+            // A dependency can spill into a vacant CSE child during computation.
+            self.remove_dynamic_link(&key);
             self.workbook.worksheets[cell_reference.sheet as usize]
                 .mark_cse_blocked((cell_reference.row, cell_reference.column), extent);
             Ok(())
@@ -1816,6 +1810,23 @@ impl<'a> Model<'a> {
         // sees the same value it would read from the sheet later: the first
         // element of a spilled array, or the error the result was turned into.
         self.stored_value(cell_reference)
+    }
+
+    fn blocked_cse(
+        &self,
+        cell_reference: CellReferenceIndex,
+        cell: FormulaCell,
+    ) -> Option<(i32, i32)> {
+        let (false, extent) = cell.array? else {
+            return None;
+        };
+        let ws = &self.workbook.worksheets[cell_reference.sheet as usize];
+        (!ws.cse_can_fill(
+            (cell_reference.row, cell_reference.column),
+            extent,
+            &self.workbook.shared_strings,
+        ))
+        .then_some(extent)
     }
 
     /// A formula cell is done for the rest of the pass. The incremental pass
