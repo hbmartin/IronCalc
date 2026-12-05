@@ -2359,6 +2359,105 @@ fn csv_merge_undo_rejects_a_foreign_array_atomically_and_can_retry() {
 }
 
 #[test]
+fn staged_local_replay_preserves_other_history_and_pending_diffs() {
+    use crate::types::Color;
+
+    for undo in [true, false] {
+        let mut model = UserModel::from_model(new_empty_model());
+        let merged = area(1, 1, 2, 1);
+        model.pause_evaluation();
+        model.set_user_input(0, 1, 1, "original").unwrap();
+        model.merge_cells(&merged).unwrap();
+        model.paste_csv_string(&merged, "1\t2").unwrap();
+        model.set_user_input(0, 1, 26, "later edit").unwrap();
+        let mut expected_queue: Vec<_> = model
+            .history
+            .undo_stack
+            .iter()
+            .map(|entry| QueueDiffs {
+                r#type: DiffType::Redo,
+                list: entry.diffs.clone(),
+            })
+            .collect();
+        model.undo().unwrap();
+        expected_queue.push(QueueDiffs {
+            r#type: DiffType::Undo,
+            list: model.history.redo_stack.last().unwrap().diffs.clone(),
+        });
+        if !undo {
+            model.undo().unwrap();
+            expected_queue.push(QueueDiffs {
+                r#type: DiffType::Undo,
+                list: model.history.redo_stack.last().unwrap().diffs.clone(),
+            });
+        }
+        let older_diffs = model.history.undo_stack[0].diffs.as_ptr();
+        let later_diffs = model.history.redo_stack[0].diffs.as_ptr();
+        let (undo_count, redo_count) = (
+            model.history.undo_stack.len(),
+            model.history.redo_stack.len(),
+        );
+
+        let entry = if undo {
+            model.history.undo_stack.last_mut().unwrap()
+        } else {
+            model.history.redo_stack.last_mut().unwrap()
+        };
+        // The batch passes preflight and replays cell writes before hitting
+        // this invalid sheet. Undo visits the diffs in reverse.
+        let bad_index = if undo { 1 } else { entry.diffs.len() };
+        entry.diffs.insert(
+            bad_index,
+            Diff::SetSheetColor {
+                index: u32::MAX,
+                old_value: Color::None,
+                new_value: Color::None,
+            },
+        );
+        let rejected = bitcode::encode(&entry.diffs);
+        let saved = model.to_bytes();
+        let view = model.get_selected_view();
+        let replay = if undo {
+            UserModel::undo
+        } else {
+            UserModel::redo
+        };
+        assert_eq!(replay(&mut model).unwrap_err(), "Invalid sheet index");
+        assert_eq!(model.to_bytes(), saved);
+        assert_eq!(model.get_selected_view(), view);
+        assert_eq!(model.history.undo_stack.len(), undo_count);
+        assert_eq!(model.history.redo_stack.len(), redo_count);
+
+        let entry = if undo {
+            model.history.undo_stack.last_mut().unwrap()
+        } else {
+            model.history.redo_stack.last_mut().unwrap()
+        };
+        assert_eq!(bitcode::encode(&entry.diffs), rejected);
+        entry.diffs.remove(bad_index);
+        expected_queue.push(QueueDiffs {
+            r#type: if undo { DiffType::Undo } else { DiffType::Redo },
+            list: entry.diffs.clone(),
+        });
+        replay(&mut model).unwrap();
+        assert_eq!(model.get_selected_view(), view);
+        assert_eq!(model.history.undo_stack[0].diffs.as_ptr(), older_diffs);
+        assert_eq!(model.history.redo_stack[0].diffs.as_ptr(), later_diffs);
+        assert_eq!(
+            model.history.undo_stack.len(),
+            if undo { undo_count - 1 } else { undo_count + 1 }
+        );
+        assert_eq!(
+            model.history.redo_stack.len(),
+            if undo { redo_count + 1 } else { redo_count - 1 }
+        );
+        assert_eq!(model.get_merged_cells(0).unwrap().len(), usize::from(undo));
+        assert_eq!(value(&model, 1, 1), if undo { "original" } else { "1" });
+        assert_eq!(model.flush_send_queue(), bitcode::encode(&expected_queue));
+    }
+}
+
+#[test]
 fn concurrent_merge_recovers_displaced_authored_values_on_live_replicas() {
     for paused in [false, true] {
         let mut source = UserModel::from_model(new_empty_model());

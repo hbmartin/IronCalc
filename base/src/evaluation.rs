@@ -611,6 +611,24 @@ impl Drop for CalculationTimeGuard {
     }
 }
 
+/// Shares lazy merge indexes across all passes of one full calculation.
+struct CseMergeIndexScope<'s, 'a> {
+    model: &'s mut Model<'a>,
+}
+
+impl<'s, 'a> CseMergeIndexScope<'s, 'a> {
+    fn new(model: &'s mut Model<'a>) -> Self {
+        model.evaluation.cse_merge_indexes = Some(HashMap::new());
+        Self { model }
+    }
+}
+
+impl Drop for CseMergeIndexScope<'_, '_> {
+    fn drop(&mut self) {
+        self.model.evaluation.cse_merge_indexes = None;
+    }
+}
+
 /// How deep the recursion may go when nobody has said otherwise, in formulas
 /// and in bytes of stack. Measured on a chain of `=A2+1`: a formula takes about
 /// 3 KB of stack in a release build and 16 KB in a debug build, and three to
@@ -921,22 +939,23 @@ impl<'a> Model<'a> {
             self.evaluation.plans.clear();
             return;
         }
-        let mut members = Vec::new();
-        self.evaluation.cse_merge_indexes = Some(HashMap::new());
-        if settings.enabled {
-            members = self.evaluate_iteratively(&settings);
-        } else {
-            self.evaluate_once();
-            let cyclic = !self.evaluation.circular.is_empty();
-            self.evaluation.report = CalculationReport {
-                converged: !cyclic,
-                iterations: 1,
-                residual: 0.0,
-                had_circular_references: cyclic,
-                failure: cyclic.then_some(CalculationFailure::CircularReference),
-            };
-        }
-        self.evaluation.cse_merge_indexes = None;
+        let members = {
+            let scope = CseMergeIndexScope::new(self);
+            if settings.enabled {
+                scope.model.evaluate_iteratively(&settings)
+            } else {
+                scope.model.evaluate_once();
+                let cyclic = !scope.model.evaluation.circular.is_empty();
+                scope.model.evaluation.report = CalculationReport {
+                    converged: !cyclic,
+                    iterations: 1,
+                    residual: 0.0,
+                    had_circular_references: cyclic,
+                    failure: cyclic.then_some(CalculationFailure::CircularReference),
+                };
+                Vec::new()
+            }
+        };
         if self.evaluation.recursion_limit_hit {
             self.evaluation.report.converged = false;
             self.evaluation.report.failure = Some(CalculationFailure::RecursionLimit);
@@ -2048,4 +2067,48 @@ fn circular_reference(cell_reference: CellReferenceIndex) -> CalcResult {
         cell_reference,
         "Circular reference detected".to_string(),
     )
+}
+
+#[cfg(all(test, panic = "unwind"))]
+mod tests {
+    use super::*;
+    use crate::{test::util::new_empty_model, types::MergedCell};
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::panic)]
+    fn cse_merge_index_is_released_on_panic() {
+        let mut model = new_empty_model();
+        model
+            .set_user_array_formula(0, 2, 1, 2, 1, "={1,2}")
+            .unwrap();
+        model.workbook.worksheets[0].merged_cells.push(MergedCell {
+            row: 2,
+            column: 2,
+            width: 2,
+            height: 1,
+        });
+        let anchor = CellReferenceIndex {
+            sheet: 0,
+            row: 2,
+            column: 1,
+        };
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let scope = CseMergeIndexScope::new(&mut model);
+            assert!(!scope.model.cse_can_fill(anchor, (2, 1)));
+            let indexes = scope.model.evaluation.cse_merge_indexes.as_ref().unwrap();
+            assert!(indexes.contains_key(&0));
+            panic!("test merge index cleanup");
+        }));
+        assert_eq!(
+            result.unwrap_err().downcast_ref::<&str>(),
+            Some(&"test merge index cleanup")
+        );
+        assert!(model.evaluation.cse_merge_indexes.is_none());
+
+        model.workbook.worksheets[0].merged_cells[0].row = 3;
+        model.evaluate_headless();
+        assert_eq!(model.get_formatted_cell_value(0, 2, 2).unwrap(), "2");
+        assert!(model.evaluation.cse_merge_indexes.is_none());
+    }
 }
