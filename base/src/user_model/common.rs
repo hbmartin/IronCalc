@@ -22,11 +22,33 @@ use crate::{
 };
 
 use crate::user_model::history::{
-    ColumnData, Diff, DiffList, DiffType, History, QueueDiffs, RowData,
+    ColumnData, Diff, DiffList, DiffType, History, HistoryEntry, QueueDiffs, RowData,
 };
 
+use super::array_replay::{stage_merge_replay, ArrayReplay};
 use super::border_utils::is_max_border;
 use super::ui::WorkbookView;
+
+/// Whether an external replay failure can be retried with the same packet.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ExternalReplayError {
+    /// A conflict rolled back atomically. The packet can be retried after resolving it.
+    RetryableConflict(String),
+    /// Retry is unsafe or requires collaboration state that is unavailable locally.
+    ResyncRequired(String),
+}
+
+impl std::fmt::Display for ExternalReplayError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RetryableConflict(message) | Self::ResyncRequired(message) => {
+                f.write_str(message)
+            }
+        }
+    }
+}
+
+impl std::error::Error for ExternalReplayError {}
 
 #[derive(Serialize, Deserialize)]
 pub enum CellArrayStructure {
@@ -334,38 +356,7 @@ impl<'a> UserModel<'a> {
     /// See also:
     /// * [UserModel::redo]
     pub fn undo(&mut self) -> Result<(), String> {
-        if self
-            .history
-            .undo_stack
-            .last()
-            .is_some_and(|entry| super::array_replay::clipboard_changes_merges(&entry.diffs))
-        {
-            self.with_staged_replay(Self::undo_in_display_edit)
-        } else {
-            self.with_user_display_edit(false, Self::undo_in_display_edit)
-        }
-    }
-
-    fn undo_in_display_edit(&mut self) -> Result<(), String> {
-        let Some(entry) = self.history.undo_stack.last() else {
-            return Ok(());
-        };
-        self.preflight_context_diffs(&entry.diffs, true)?;
-        let arrays =
-            super::array_replay::ArrayReplay::prepare(&mut self.model, &entry.diffs, true)?;
-        if let Some(entry) = self.history.undo() {
-            self.model.begin_spill_replay(Some((&entry.display, true)));
-            arrays.retire_cse_for_merges(&mut self.model)?;
-            arrays.retire_dynamic(&mut self.model)?;
-            self.apply_undo_diff_list(&entry.diffs, &arrays, false)?;
-            arrays.finish_undo(&mut self.model)?;
-            arrays.apply_display_delta(&mut self.model, &entry.display, true);
-            self.send_queue.push(QueueDiffs {
-                r#type: DiffType::Undo,
-                list: entry.diffs,
-            });
-        }
-        Ok(())
+        self.replay_history(DiffType::Undo)
     }
 
     /// Redoes the last undone change, places the change in the undo list and evaluates the model if needed.
@@ -375,35 +366,67 @@ impl<'a> UserModel<'a> {
     /// See also:
     /// * [UserModel::redo]
     pub fn redo(&mut self) -> Result<(), String> {
-        if self
+        self.replay_history(DiffType::Redo)
+    }
+
+    fn replay_history(&mut self, direction: DiffType) -> Result<(), String> {
+        let undo = matches!(direction, DiffType::Undo);
+        if let Some(entry) = self
             .history
-            .redo_stack
-            .last()
-            .is_some_and(|entry| super::array_replay::clipboard_changes_merges(&entry.diffs))
+            .peek(&direction)
+            .filter(|entry| stage_merge_replay(&entry.diffs, undo))
         {
-            self.with_staged_replay(Self::redo_in_display_edit)
+            // The entry stays in live history until display finalization succeeds.
+            let mut staged = self.staged_replay_model(History::default(), Vec::new());
+            staged.with_user_display_edit(false, |this| {
+                this.preflight_context_diffs(&entry.diffs, undo)?;
+                let arrays = ArrayReplay::prepare(&mut this.model, &entry.diffs, undo)?;
+                this.apply_history_entry(entry, &arrays, undo)
+            })?;
+            self.model = staged.model;
+            self.view = staged.view;
+            if let Some(entry) = self.history.move_entry(&direction) {
+                self.send_queue.push(QueueDiffs {
+                    r#type: direction,
+                    list: entry.diffs,
+                });
+            }
+            Ok(())
         } else {
-            self.with_user_display_edit(false, Self::redo_in_display_edit)
+            self.with_user_display_edit(false, |this| {
+                let Some(entry) = this.history.peek(&direction) else {
+                    return Ok(());
+                };
+                this.preflight_context_diffs(&entry.diffs, undo)?;
+                let arrays = ArrayReplay::prepare(&mut this.model, &entry.diffs, undo)?;
+                if let Some(entry) = this.history.move_entry(&direction) {
+                    this.apply_history_entry(&entry, &arrays, undo)?;
+                    this.send_queue.push(QueueDiffs {
+                        r#type: direction,
+                        list: entry.diffs,
+                    });
+                }
+                Ok(())
+            })
         }
     }
 
-    fn redo_in_display_edit(&mut self) -> Result<(), String> {
-        let Some(entry) = self.history.redo_stack.last() else {
-            return Ok(());
-        };
-        self.preflight_context_diffs(&entry.diffs, false)?;
-        let arrays =
-            super::array_replay::ArrayReplay::prepare(&mut self.model, &entry.diffs, false)?;
-        if let Some(entry) = self.history.redo() {
-            self.model.begin_spill_replay(Some((&entry.display, false)));
-            arrays.retire_cse_for_merges(&mut self.model)?;
-            self.apply_diff_list(&entry.diffs, &arrays, false)?;
-            arrays.apply_display_delta(&mut self.model, &entry.display, false);
-            self.send_queue.push(QueueDiffs {
-                r#type: DiffType::Redo,
-                list: entry.diffs,
-            });
+    fn apply_history_entry(
+        &mut self,
+        entry: &HistoryEntry,
+        arrays: &ArrayReplay,
+        undo: bool,
+    ) -> Result<(), String> {
+        self.model.begin_spill_replay(Some((&entry.display, undo)));
+        arrays.retire_cse_for_merges(&mut self.model)?;
+        if undo {
+            arrays.retire_dynamic(&mut self.model)?;
+            self.apply_undo_diff_list(&entry.diffs, arrays, false)?;
+            arrays.finish_undo(&mut self.model)?;
+        } else {
+            self.apply_diff_list(&entry.diffs, arrays, false)?;
         }
+        arrays.apply_display_delta(&mut self.model, &entry.display, undo);
         Ok(())
     }
 
@@ -469,10 +492,11 @@ impl<'a> UserModel<'a> {
     /// Batches with changed locale/timezone transitions are rejected atomically
     /// while evaluation is paused or enabled iteration settings are invalid at
     /// that transition. Iteration-setting changes alone remain allowed while paused.
-    /// Queues containing a clipboard edit that changes merges, a fixed-size
-    /// array cut, or an undo recovering an obstructed fixed-size array also
-    /// apply atomically. Retain the same bytes to retry after resolving the
-    /// conflict. This model does not queue rejected batches internally.
+    /// Queues containing a clipboard edit that changes merges, an added
+    /// standalone merge, a fixed-size array cut, or an undo recovering an
+    /// obstructed fixed-size array also apply atomically. Retain the same bytes
+    /// to retry after resolving the conflict. This model does not queue rejected
+    /// batches internally.
     /// Explicit formatting diffs can apply independently when ordinary array
     /// content writes are skipped.
     /// Other failures may retain partial mutations; value/ownership writes then
@@ -484,21 +508,43 @@ impl<'a> UserModel<'a> {
     /// See also:
     /// * [UserModel::flush_send_queue]
     pub fn apply_external_diffs(&mut self, diff_list_str: &[u8]) -> Result<(), String> {
+        self.apply_external_diffs_classified(diff_list_str)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Applies a collaboration packet and distinguishes atomic, retryable conflicts.
+    pub fn apply_external_diffs_classified(
+        &mut self,
+        diff_list_str: &[u8],
+    ) -> Result<(), ExternalReplayError> {
+        use super::array_replay::{
+            self, CLIPBOARD_CONFLICT, CSE_CUT_CONFLICT, CSE_RECOVERY_CONFLICT,
+        };
+        use ExternalReplayError::{ResyncRequired, RetryableConflict};
+
         let queue = bitcode::decode::<Vec<QueueDiffs>>(diff_list_str)
-            .map_err(|_| "Error parsing diff list".to_string())?;
-        self.preflight_context_queue(&queue)?;
+            .map_err(|_| ResyncRequired("Error parsing diff list".into()))?;
+        self.preflight_context_queue(&queue)
+            .map_err(ResyncRequired)?;
         for item in &queue {
-            super::array_replay::validate_wire(&item.list)?;
+            array_replay::validate_wire(&item.list).map_err(ResyncRequired)?;
         }
         if queue.iter().any(|item| {
-            super::array_replay::has_cut(&item.list)
-                || super::array_replay::clipboard_changes_merges(&item.list)
-                || (matches!(item.r#type, DiffType::Undo)
-                    && super::array_replay::has_cse_recovery(&item.list))
+            let undo = matches!(item.r#type, DiffType::Undo);
+            array_replay::has_cut(&item.list)
+                || array_replay::stage_merge_replay(&item.list, undo)
+                || (undo && array_replay::has_cse_recovery(&item.list))
         }) {
             self.with_staged_replay(|this| this.apply_external_queue(queue))
+                .map_err(|message| match message.as_str() {
+                    CLIPBOARD_CONFLICT | CSE_CUT_CONFLICT | CSE_RECOVERY_CONFLICT => {
+                        RetryableConflict(message)
+                    }
+                    _ => ResyncRequired(message),
+                })
         } else {
             self.with_user_display_edit(false, |this| this.apply_external_queue(queue))
+                .map_err(ResyncRequired)
         }
     }
 
@@ -506,16 +552,20 @@ impl<'a> UserModel<'a> {
         &mut self,
         replay: impl FnOnce(&mut Self) -> Result<(), String>,
     ) -> Result<(), String> {
-        let mut staged = Self {
-            model: self.model.stage_replay(),
-            history: self.history.clone(),
-            send_queue: self.send_queue.clone(),
-            pause_evaluation: self.pause_evaluation,
-            view: self.view.clone(),
-        };
+        let mut staged = self.staged_replay_model(self.history.clone(), self.send_queue.clone());
         staged.with_user_display_edit(false, replay)?;
         *self = staged;
         Ok(())
+    }
+
+    fn staged_replay_model(&self, history: History, send_queue: Vec<QueueDiffs>) -> Self {
+        Self {
+            model: self.model.stage_replay(),
+            history,
+            send_queue,
+            pause_evaluation: self.pause_evaluation,
+            view: self.view.clone(),
+        }
     }
 
     fn apply_external_queue(&mut self, queue: Vec<QueueDiffs>) -> Result<(), String> {

@@ -491,24 +491,21 @@ impl History {
         self.redo_stack = vec![];
     }
 
-    pub fn undo(&mut self) -> Option<HistoryEntry> {
-        match self.undo_stack.pop() {
-            Some(diff_list) => {
-                self.redo_stack.push(diff_list.clone());
-                Some(diff_list)
-            }
-            None => None,
+    pub fn peek(&self, direction: &DiffType) -> Option<&HistoryEntry> {
+        match direction {
+            DiffType::Undo => self.undo_stack.last(),
+            DiffType::Redo => self.redo_stack.last(),
         }
     }
 
-    pub fn redo(&mut self) -> Option<HistoryEntry> {
-        match self.redo_stack.pop() {
-            Some(diff_list) => {
-                self.undo_stack.push(diff_list.clone());
-                Some(diff_list)
-            }
-            None => None,
-        }
+    pub fn move_entry(&mut self, direction: &DiffType) -> Option<HistoryEntry> {
+        let (from, to) = match direction {
+            DiffType::Undo => (&mut self.undo_stack, &mut self.redo_stack),
+            DiffType::Redo => (&mut self.redo_stack, &mut self.undo_stack),
+        };
+        let entry = from.pop()?;
+        to.push(entry.clone());
+        Some(entry)
     }
 }
 

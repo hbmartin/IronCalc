@@ -1162,7 +1162,14 @@ impl<'a> Model<'a> {
                             };
                             // The cells are created on demand: a structural
                             // operation may have moved the array without them.
-                            self.workbook.worksheets[sheet as usize].update_cell(r, c, new_cell)?;
+                            let ws = &mut self.workbook.worksheets[sheet as usize];
+                            if (r, c) == (row, column) {
+                                if let Some(anchor) = ws.cell_mut(r, c) {
+                                    *anchor = new_cell;
+                                    continue;
+                                }
+                            }
+                            ws.update_cell(r, c, new_cell)?;
                         }
                     }
                     // All cells (anchor + spills) have been written above.
@@ -2884,7 +2891,7 @@ impl<'a> Model<'a> {
         height: i32,
         value: &str,
     ) -> Result<(), String> {
-        self.set_user_array_formula_with_styles(
+        self.set_array_input(
             &Area {
                 sheet,
                 row,
@@ -2894,6 +2901,23 @@ impl<'a> Model<'a> {
             },
             value,
             &|model, cell| model.get_style_for_cell(cell.sheet, cell.row, cell.column),
+            false,
+            true,
+        )
+    }
+
+    pub(crate) fn set_replayed_array_formula(
+        &mut self,
+        area: &Area,
+        value: &str,
+        remember_displaced: bool,
+    ) -> Result<(), String> {
+        self.set_array_input(
+            area,
+            value,
+            &|model, cell| model.get_style_for_cell(cell.sheet, cell.row, cell.column),
+            true,
+            remember_displaced,
         )
     }
 
@@ -2903,6 +2927,17 @@ impl<'a> Model<'a> {
         value: &str,
         styles: &crate::units::StyleResolver<'_>,
     ) -> Result<(), String> {
+        self.set_array_input(area, value, styles, false, false)
+    }
+
+    fn set_array_input(
+        &mut self,
+        area: &Area,
+        value: &str,
+        styles: &crate::units::StyleResolver<'_>,
+        replaying: bool,
+        remember_displaced: bool,
+    ) -> Result<(), String> {
         let _writes = self.observe_writes(crate::display::WriteIntent::Recreate);
         let Area {
             sheet,
@@ -2911,15 +2946,27 @@ impl<'a> Model<'a> {
             width,
             height,
         } = *area;
+        let compatible_merge_anchor =
+            replaying && width == 1 && height == 1 && value.starts_with('=');
         if self
             .workbook
             .worksheet(sheet)?
             .merged_cells
             .iter()
-            .any(|m| m.intersects(row, column, width, height))
+            .any(|m| {
+                m.intersects(row, column, width, height)
+                    && !(compatible_merge_anchor && (m.row, m.column) == (row, column))
+            })
         {
             return Err("Cannot set an array formula over merged cells".to_string());
         }
+        let mut before = if remember_displaced && value.starts_with('=') {
+            self.workbook
+                .worksheet(sheet)?
+                .capture_cse_before_image((row, column), (width, height))
+        } else {
+            None
+        };
         // Re-entering an array formula over exactly its own range replaces it:
         // the old formula and its spill are cleared first (styles are kept).
         if let CellStructure::ArrayFormula { range } =
@@ -3000,6 +3047,12 @@ impl<'a> Model<'a> {
                     let style = self.workbook.styles.get_style(new_style_index)?;
                     self.set_cell_style(sheet, row, column, &style)?;
                 }
+                if let Some(before) = &mut before {
+                    let written = self.get_cell_style_index(sheet, row, column)?;
+                    if written != style_index {
+                        before.styles.insert((row, column), (style_index, written));
+                    }
+                }
                 // Fill the area with spill cells pointing at the anchor. Their
                 // placeholder value is never observed: reading a spill cell
                 // evaluates its anchor first, which rewrites them. (Plain
@@ -3010,7 +3063,8 @@ impl<'a> Model<'a> {
                         if r == row && c == column {
                             continue;
                         }
-                        let mut new_style_index_spill = self.get_cell_style_index(sheet, r, c)?;
+                        let original_style = self.get_cell_style_index(sheet, r, c)?;
+                        let mut new_style_index_spill = original_style;
                         if self
                             .workbook
                             .styles
@@ -3020,6 +3074,13 @@ impl<'a> Model<'a> {
                                 .workbook
                                 .styles
                                 .get_style_without_quote_prefix(new_style_index_spill)?;
+                        }
+                        if let Some(before) = &mut before {
+                            if new_style_index_spill != original_style {
+                                before
+                                    .styles
+                                    .insert((r, c), (original_style, new_style_index_spill));
+                            }
                         }
                         self.workbook.worksheet_mut(sheet)?.update_cell(
                             r,
@@ -3031,6 +3092,12 @@ impl<'a> Model<'a> {
                             },
                         )?;
                     }
+                }
+                if let Some(before) = before {
+                    self.workbook
+                        .worksheet_mut(sheet)?
+                        .sheet_data
+                        .remember_cse_before_image(row, column, before);
                 }
                 return Ok(());
             }

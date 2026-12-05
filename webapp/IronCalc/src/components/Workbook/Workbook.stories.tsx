@@ -17,6 +17,10 @@ import { init, Model } from "../../index";
 import { Button } from "../Button/Button";
 import { Checkbox } from "../Checkbox/Checkbox";
 import { WorkbookState } from "../workbookState";
+import {
+  createPeerDelivery,
+  type PeerDeliveryFailure,
+} from "./storyPeerDelivery";
 import Workbook from "./Workbook";
 import type { WorkbookActions } from "./workbookActions";
 
@@ -225,6 +229,10 @@ const MAX_DELAY_SECONDS = 20;
 function SyncedWorkbooks({ canEdit }: { canEdit: boolean }) {
   const [peers, setPeers] = useState<[Peer, Peer] | null>(null);
   const [received, setReceived] = useState<[number, number]>([0, 0]);
+  const [failures, setFailures] = useState<
+    [PeerDeliveryFailure | null, PeerDeliveryFailure | null]
+  >([null, null]);
+  const deliveriesRef = useRef<ReturnType<typeof createPeerDelivery>[]>([]);
   const [delayIncoming, setDelayIncoming] = useState(false);
   const [delaySeconds, setDelaySeconds] = useState(MIN_DELAY_SECONDS);
   // The sync timer reads this ref, so changing the delay does not restart it
@@ -264,32 +272,35 @@ function SyncedWorkbooks({ canEdit }: { canEdit: boolean }) {
     const emptyQueue = peers[0].model.flushSendQueue();
     peers[1].model.flushSendQueue();
 
-    const send = (from: Peer, to: Peer, toIndex: 0 | 1) => {
-      const diffs = from.model.flushSendQueue();
-      if (bytesEqual(diffs, emptyQueue)) {
-        return;
-      }
-      const apply = () => {
-        to.model.applyExternalDiffs(diffs);
-        to.actions.current?.refresh();
-        setReceived((counts) => {
-          const next: [number, number] = [...counts];
-          next[toIndex] += 1;
-          return next;
-        });
-      };
-      if (toIndex === 1 && delayRef.current > 0) {
-        setTimeout(apply, delayRef.current);
-      } else {
-        apply();
-      }
-    };
+    const deliveries = peers.map((to, index) =>
+      createPeerDelivery({
+        apply: (diffs) => to.model.applyExternalDiffs(diffs),
+        delay: () => (index === 1 ? delayRef.current : 0),
+        onDelivered: () => {
+          to.actions.current?.refresh();
+          setReceived(([a, b]) => (index === 0 ? [a + 1, b] : [a, b + 1]));
+        },
+        onFailure: (failure) =>
+          setFailures(([a, b]) => (index === 0 ? [failure, b] : [a, failure])),
+      }),
+    );
+    deliveriesRef.current = deliveries;
 
     const timer = setInterval(() => {
-      send(peers[0], peers[1], 1);
-      send(peers[1], peers[0], 0);
+      peers.forEach((from, index) => {
+        const diffs = from.model.flushSendQueue();
+        if (!bytesEqual(diffs, emptyQueue)) {
+          deliveries[1 - index].enqueue(diffs);
+        }
+      });
     }, 100);
-    return () => clearInterval(timer);
+    return () => {
+      clearInterval(timer);
+      deliveries.forEach((delivery) => {
+        delivery.dispose();
+      });
+      deliveriesRef.current = [];
+    };
   }, [peers]);
 
   if (!peers) {
@@ -334,6 +345,24 @@ function SyncedWorkbooks({ canEdit }: { canEdit: boolean }) {
               <strong>{peer.name}</strong> · received {received[index]} diff
               batches
             </span>
+            {failures[index] && (
+              <div role="status">
+                <span>
+                  {failures[index].retryable
+                    ? "Sync blocked. "
+                    : "Resync required. "}
+                  {failures[index].message}
+                </span>
+                {failures[index].retryable && (
+                  <Button
+                    size="sm"
+                    onClick={() => deliveriesRef.current[index]?.retry()}
+                  >
+                    Retry sync
+                  </Button>
+                )}
+              </div>
+            )}
             {index === 1 && (
               <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                 <Checkbox
