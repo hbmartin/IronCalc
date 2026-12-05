@@ -326,14 +326,24 @@ impl<'a> UserModel<'a> {
 
     /// Undoes last change if any, places the change in the redo list and evaluates the model if needed.
     ///
-    /// Replay may fail after partial mutation. Applied value/ownership changes
-    /// invalidate the report and reconcile links/formatting from stored results
-    /// without calculating formulas. History-stack error behavior is unchanged.
+    /// Clipboard edits that change merges are replayed atomically. Other
+    /// undo operations may fail after partial mutation. In that case, applied
+    /// changes invalidate the report and reconcile links and formatting from
+    /// stored results without calculating formulas.
     ///
     /// See also:
     /// * [UserModel::redo]
     pub fn undo(&mut self) -> Result<(), String> {
-        self.with_user_display_edit(false, |this| this.undo_in_display_edit())
+        if self
+            .history
+            .undo_stack
+            .last()
+            .is_some_and(|entry| super::array_replay::clipboard_changes_merges(&entry.diffs))
+        {
+            self.with_staged_replay(Self::undo_in_display_edit)
+        } else {
+            self.with_user_display_edit(false, Self::undo_in_display_edit)
+        }
     }
 
     fn undo_in_display_edit(&mut self) -> Result<(), String> {
@@ -345,6 +355,7 @@ impl<'a> UserModel<'a> {
             super::array_replay::ArrayReplay::prepare(&mut self.model, &entry.diffs, true)?;
         if let Some(entry) = self.history.undo() {
             self.model.begin_spill_replay(Some((&entry.display, true)));
+            arrays.retire_cse_for_merges(&mut self.model)?;
             arrays.retire_dynamic(&mut self.model)?;
             self.apply_undo_diff_list(&entry.diffs, &arrays, false)?;
             arrays.finish_undo(&mut self.model)?;
@@ -364,7 +375,16 @@ impl<'a> UserModel<'a> {
     /// See also:
     /// * [UserModel::redo]
     pub fn redo(&mut self) -> Result<(), String> {
-        self.with_user_display_edit(false, |this| this.redo_in_display_edit())
+        if self
+            .history
+            .redo_stack
+            .last()
+            .is_some_and(|entry| super::array_replay::clipboard_changes_merges(&entry.diffs))
+        {
+            self.with_staged_replay(Self::redo_in_display_edit)
+        } else {
+            self.with_user_display_edit(false, Self::redo_in_display_edit)
+        }
     }
 
     fn redo_in_display_edit(&mut self) -> Result<(), String> {
@@ -376,6 +396,7 @@ impl<'a> UserModel<'a> {
             super::array_replay::ArrayReplay::prepare(&mut self.model, &entry.diffs, false)?;
         if let Some(entry) = self.history.redo() {
             self.model.begin_spill_replay(Some((&entry.display, false)));
+            arrays.retire_cse_for_merges(&mut self.model)?;
             self.apply_diff_list(&entry.diffs, &arrays, false)?;
             arrays.apply_display_delta(&mut self.model, &entry.display, false);
             self.send_queue.push(QueueDiffs {
@@ -448,10 +469,12 @@ impl<'a> UserModel<'a> {
     /// Batches with changed locale/timezone transitions are rejected atomically
     /// while evaluation is paused or enabled iteration settings are invalid at
     /// that transition. Iteration-setting changes alone remain allowed while paused.
-    /// Fixed-size array cuts and undo recovery of obstructed fixed-size arrays
-    /// also apply atomically. Retain the same bytes to retry after resolving the conflict. This model does
-    /// not queue rejected batches internally. Explicit formatting diffs can
-    /// apply independently when ordinary array content writes are skipped.
+    /// Queues containing a clipboard edit that changes merges, a fixed-size
+    /// array cut, or an undo recovering an obstructed fixed-size array also
+    /// apply atomically. Retain the same bytes to retry after resolving the
+    /// conflict. This model does not queue rejected batches internally.
+    /// Explicit formatting diffs can apply independently when ordinary array
+    /// content writes are skipped.
     /// Other failures may retain partial mutations; value/ownership writes then
     /// invalidate reports and reconcile stored-result formatting and links
     /// without calculating formulas or changing queue error semantics.
@@ -469,22 +492,30 @@ impl<'a> UserModel<'a> {
         }
         if queue.iter().any(|item| {
             super::array_replay::has_cut(&item.list)
+                || super::array_replay::clipboard_changes_merges(&item.list)
                 || (matches!(item.r#type, DiffType::Undo)
                     && super::array_replay::has_cse_recovery(&item.list))
         }) {
-            let mut staged = Self {
-                model: self.model.stage_replay(),
-                history: self.history.clone(),
-                send_queue: self.send_queue.clone(),
-                pause_evaluation: self.pause_evaluation,
-                view: self.view.clone(),
-            };
-            staged.with_user_display_edit(false, |this| this.apply_external_queue(queue))?;
-            *self = staged;
-            Ok(())
+            self.with_staged_replay(|this| this.apply_external_queue(queue))
         } else {
             self.with_user_display_edit(false, |this| this.apply_external_queue(queue))
         }
+    }
+
+    fn with_staged_replay(
+        &mut self,
+        replay: impl FnOnce(&mut Self) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut staged = Self {
+            model: self.model.stage_replay(),
+            history: self.history.clone(),
+            send_queue: self.send_queue.clone(),
+            pause_evaluation: self.pause_evaluation,
+            view: self.view.clone(),
+        };
+        staged.with_user_display_edit(false, replay)?;
+        *self = staged;
+        Ok(())
     }
 
     fn apply_external_queue(&mut self, queue: Vec<QueueDiffs>) -> Result<(), String> {
@@ -495,6 +526,10 @@ impl<'a> UserModel<'a> {
                 let undo = matches!(item.r#type, DiffType::Undo);
                 let arrays =
                     super::array_replay::ArrayReplay::prepare(&mut self.model, &item.list, undo)?;
+                for area in arrays.merge_cse_retirements() {
+                    conflicts.area(&self.model, area);
+                }
+                arrays.retire_cse_for_merges(&mut self.model)?;
                 if undo {
                     arrays.retire_dynamic(&mut self.model)?;
                     for (index, diff) in item.list.iter().enumerate().rev() {
@@ -556,12 +591,10 @@ impl<'a> UserModel<'a> {
                 height: 1,
             },
         )?;
-        let old_value = self
-            .model
-            .workbook
-            .worksheet(sheet)?
-            .cell(row, column)
-            .map(Cow::into_owned);
+        let ws = self.model.workbook.worksheet(sheet)?;
+        let old_value =
+            super::array_replay::CellTextBounds::new(ws, &self.model.workbook.shared_strings)
+                .snapshot(ws.cell(row, column));
         // If it is a spill cell we want to save the old value as None, because the value of a spill cell is determined by the anchor cell
         let old_value = if matches!(old_value, Some(Cell::SpillCell { .. })) {
             None

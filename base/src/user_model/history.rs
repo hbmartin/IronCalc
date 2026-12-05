@@ -375,30 +375,46 @@ pub(crate) enum Diff {
 }
 
 impl Diff {
-    pub(super) fn map_old_cells(&mut self, mut map: impl FnMut(u32, &mut Cell)) {
+    pub(super) fn map_old_cells(&mut self, mut map: impl FnMut(u32, i32, i32, &mut Cell)) {
         match self {
             Self::SetCellValue {
-                sheet, old_value, ..
+                sheet,
+                row,
+                column,
+                old_value,
+                ..
             } => {
                 if let Some(cell) = old_value.as_mut() {
-                    map(*sheet, cell);
+                    map(*sheet, *row, *column, cell);
                 }
             }
             Self::SetArrayValue {
-                sheet, old_values, ..
+                sheet,
+                row,
+                column,
+                old_values,
+                ..
             }
             | Self::RangeClearContents {
                 sheet,
+                row,
+                column,
                 old_value: old_values,
                 ..
             }
             | Self::RangeClearAll {
                 sheet,
+                row,
+                column,
                 old_value: old_values,
                 ..
             } => {
-                for cell in old_values.iter_mut().flatten().flatten() {
-                    map(*sheet, cell);
+                for (r, cells) in old_values.iter_mut().enumerate() {
+                    for (c, cell) in cells.iter_mut().enumerate() {
+                        if let Some(cell) = cell {
+                            map(*sheet, *row + r as i32, *column + c as i32, cell);
+                        }
+                    }
                 }
             }
             _ => {}

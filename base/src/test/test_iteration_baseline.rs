@@ -481,6 +481,56 @@ fn conditional_aggregates_index_their_shifted_criteria_reads() {
 }
 
 #[test]
+fn same_sheet_open_criteria_only_recalculate_for_input_edits() {
+    for (formula, criteria, input, edited) in [
+        ("=SUMIF(A:A,\"x\",B:B)", "A1", "B1", B1),
+        ("=SUMIFS(2:2,1:1,\"x\")", "A1", "A2", (0, 2, 1)),
+        ("=SUMIFS(B:B,A2,\"x\")", "A3", "B2", (0, 2, 2)),
+    ] {
+        for cyclic in [false, true] {
+            let mut model = new_empty_model();
+            model._set(criteria, "x");
+            model._set(input, "3");
+            model._set("F4", formula);
+            model._set("G4", if cyclic { "=G4/2+F4" } else { "=F4*2" });
+            if cyclic {
+                model.set_iterative_calculation(true, 200, 1e-12).unwrap();
+            }
+            model.calculate().check().unwrap();
+            let mut full = model.fork_evaluation_session().unwrap();
+            for value in ["1", "2"] {
+                for worker in [&mut model, &mut full] {
+                    worker._set("Z20", value);
+                }
+                assert!(
+                    matches!(
+                        path(&mut model, &[(0, 20, 26)]),
+                        CalculationPath::Incremental { recomputed: 0, .. }
+                    ),
+                    "{formula}"
+                );
+                full.calculate().check().unwrap();
+                assert_matches_full(&model, &full, formula);
+            }
+            for worker in [&mut model, &mut full] {
+                worker._set(input, "7");
+            }
+            if cyclic {
+                assert_eq!(
+                    path(&mut model, &[edited]),
+                    fallback(IncrementalFallback::EditsReachCycles)
+                );
+            } else {
+                assert_eq!(path(&mut model, &[edited]), incremental(2));
+            }
+            full.calculate().check().unwrap();
+            assert_eq!(model._get_text("F4"), "7", "{formula}");
+            assert_matches_full(&model, &full, formula);
+        }
+    }
+}
+
+#[test]
 fn open_criteria_ranges_refresh_when_another_column_extends_the_used_area() {
     let mut model = new_empty_model();
     model.add_sheet("Data").unwrap();
@@ -499,6 +549,60 @@ fn open_criteria_ranges_refresh_when_another_column_extends_the_used_area() {
     full.calculate().check().unwrap();
     assert_eq!(model._get_text("B1"), "1");
     assert_matches_full(&model, &full, "used-area change");
+    for worker in [&mut model, &mut full] {
+        // The used bounds include stored empty cells. Remove the last stored
+        // cell in the row and supply its position to incremental calculation.
+        worker.workbook.worksheets[0].sheet_data.remove_cell(2, 3);
+        assert_eq!(worker.workbook.worksheets[0].dimension().max_row, 1);
+    }
+    assert!(matches!(
+        path(&mut model, &[(0, 2, 3)]),
+        CalculationPath::Incremental { recomputed: 1, .. }
+    ));
+    full.calculate().check().unwrap();
+    assert_eq!(model._get_text("B1"), "0");
+    assert_matches_full(&model, &full, "used-area shrinkage");
+}
+
+#[test]
+fn reversed_stored_named_ranges_recalculate_on_edits_to_either_axis() {
+    for (stored, formula, other_input, edited) in [
+        ("Sheet1!$B$1:$A$1", "=COUNTIF(Inputs,1)", "B1", A1),
+        ("Sheet1!$A$2:$A$1", "=COUNTIFS(Inputs,1)", "A2", A1),
+        ("Sheet1!$B$2:$A$1", "=COUNTIFS(Inputs,1)", "B2", A1),
+    ] {
+        // Load the stored endpoints directly. The name editor normalizes
+        // endpoints before it writes them to the workbook.
+        let mut workbook = new_empty_model().workbook;
+        workbook.defined_names.push(crate::types::DefinedName {
+            name: "Inputs".into(),
+            formula: stored.into(),
+            sheet_id: None,
+            hidden: false,
+            comment: String::new(),
+        });
+        let mut model = Model::from_workbook(workbook, "en").unwrap();
+        model._set("A1", "1");
+        model._set(other_input, "1");
+        model._set("D1", formula);
+        model.calculate().check().unwrap();
+        assert_eq!(model._get_text("D1"), "2");
+
+        let mut full = model.fork_evaluation_session().unwrap();
+        for worker in [&mut model, &mut full] {
+            worker._set("A1", "0");
+        }
+        assert!(
+            matches!(
+                path(&mut model, &[edited]),
+                CalculationPath::Incremental { recomputed: 1, .. }
+            ),
+            "{stored}"
+        );
+        full.calculate().check().unwrap();
+        assert_eq!(model._get_text("D1"), "1", "{stored}");
+        assert_matches_full(&model, &full, stored);
+    }
 }
 
 #[test]

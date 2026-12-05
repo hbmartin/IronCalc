@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::collections::HashMap;
 
 use crate::links::{CellLinkView, THEME_COLOR_HYPERLINK};
@@ -67,38 +66,25 @@ impl UserModel<'_> {
         }
         let old_link = self.model.get_cell_link(sheet, row, column)?;
         let is_new_link = old_link.is_none();
+        let old_style = if is_new_link {
+            self.model.get_cell_style_or_none(sheet, row, column)?
+        } else {
+            None
+        };
         let mut diff_list = Vec::new();
         let mut needs_evaluation = false;
 
-        if old_link.as_ref() != Some(&link) {
-            self.model.set_cell_link(sheet, row, column, link.clone())?;
-            diff_list.push(Diff::SetCellLink {
-                sheet,
-                row,
-                column,
-                old_value: Box::new(old_link),
-                new_value: Box::new(Some(link)),
-            });
-        }
-
         if let Some(label) = label {
             let ws = self.model.workbook.worksheet(sheet)?;
-            let old_value = ws.cell(row, column).map(Cow::into_owned);
-            let needs_repair = old_value.as_ref().is_some_and(|cell| {
-                super::array_replay::missing_cell_text(
-                    ws,
-                    &self.model.workbook.shared_strings,
-                    cell,
-                )
-            });
+            let old_cell = ws.cell(row, column);
+            let bounds =
+                super::array_replay::CellTextBounds::new(ws, &self.model.workbook.shared_strings);
+            let needs_repair = old_cell.as_deref().is_some_and(|cell| bounds.missing(cell));
             if needs_repair || label != self.model.get_formatted_cell_value(sheet, row, column)? {
                 // If it is a spill cell we want to save the old value as None, because
                 // the value of a spill cell is determined by the anchor cell
-                let old_value = if matches!(old_value, Some(Cell::SpillCell { .. })) {
-                    None
-                } else {
-                    old_value
-                };
+                let old_value = bounds
+                    .snapshot(old_cell.filter(|cell| !matches!(&**cell, Cell::SpillCell { .. })));
                 self.model
                     .set_user_input(sheet, row, column, label.to_string())?;
                 needs_evaluation = true;
@@ -112,8 +98,20 @@ impl UserModel<'_> {
             }
         }
 
+        // Empty input removes the link and URL input can replace it. Replay
+        // must attach the requested link after writing the label as well.
+        if needs_evaluation || old_link.as_ref() != Some(&link) {
+            self.model.set_cell_link(sheet, row, column, link.clone())?;
+            diff_list.push(Diff::SetCellLink {
+                sheet,
+                row,
+                column,
+                old_value: Box::new(old_link),
+                new_value: Box::new(Some(link)),
+            });
+        }
+
         if is_new_link {
-            let old_style = self.model.get_cell_style_or_none(sheet, row, column)?;
             let mut style = self.model.get_style_for_cell(sheet, row, column)?;
             style.font.u = true;
             style.font.color = Color::Theme(THEME_COLOR_HYPERLINK, 0.0);
