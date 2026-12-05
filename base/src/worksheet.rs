@@ -5,6 +5,7 @@ use crate::expressions::types::CellReferenceIndex;
 use crate::expressions::utils::{is_valid_column_number, is_valid_row};
 use crate::merged_cells::MergeIndex;
 use crate::model::CellStructure;
+use crate::sheet_data::CseBeforeImage;
 use crate::{expressions::token::Error, types::*};
 
 #[derive(Debug, PartialEq, Eq, Clone)]
@@ -383,6 +384,57 @@ impl Worksheet {
             }
             _ => false,
         }
+    }
+
+    pub(crate) fn capture_cse_before_image(
+        &self,
+        (row, column): (i32, i32),
+        (width, height): (i32, i32),
+    ) -> Option<CseBeforeImage> {
+        let bottom = row.checked_add(height)?.checked_sub(1)?;
+        let right = column.checked_add(width)?.checked_sub(1)?;
+        if width < 1
+            || height < 1
+            || row < 1
+            || column < 1
+            || bottom > LAST_ROW
+            || right > LAST_COLUMN
+        {
+            return None;
+        }
+        let mut cells = std::collections::HashMap::new();
+        for (r, c, cell) in self.sheet_data.cells_in_rect(row, bottom, column, right) {
+            match cell.as_ref() {
+                Cell::ArrayFormula {
+                    kind: ArrayKind::Cse,
+                    ..
+                } => return None,
+                Cell::SpillCell { a, .. } => {
+                    if matches!(
+                        self.cell(a.0, a.1).as_deref(),
+                        Some(Cell::ArrayFormula {
+                            kind: ArrayKind::Cse,
+                            ..
+                        })
+                    ) {
+                        return None;
+                    }
+                }
+                Cell::EmptyCell { .. } => {}
+                _ => {
+                    let mut authored = cell.into_owned();
+                    if let Cell::ArrayFormula { r, .. } = &mut authored {
+                        *r = (1, 1);
+                    }
+                    cells.insert((r, c), authored);
+                }
+            }
+        }
+        Some(CseBeforeImage {
+            extent: (width, height),
+            cells,
+            styles: Default::default(),
+        })
     }
 
     /// A CSE can fill vacant or already owned positions, including legacy

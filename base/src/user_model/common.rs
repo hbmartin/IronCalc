@@ -28,6 +28,27 @@ use crate::user_model::history::{
 use super::border_utils::is_max_border;
 use super::ui::WorkbookView;
 
+/// Whether an external replay failure can be retried with the same packet.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ExternalReplayError {
+    /// A conflict rolled back atomically. The packet can be retried after resolving it.
+    RetryableConflict(String),
+    /// Retry is unsafe or requires collaboration state that is unavailable locally.
+    ResyncRequired(String),
+}
+
+impl std::fmt::Display for ExternalReplayError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RetryableConflict(message) | Self::ResyncRequired(message) => {
+                f.write_str(message)
+            }
+        }
+    }
+}
+
+impl std::error::Error for ExternalReplayError {}
+
 #[derive(Serialize, Deserialize)]
 pub enum CellArrayStructure {
     // It's just a single cell
@@ -348,7 +369,7 @@ impl<'a> UserModel<'a> {
             .history
             .undo_stack
             .last()
-            .is_some_and(|entry| super::array_replay::clipboard_changes_merges(&entry.diffs))
+            .is_some_and(|entry| super::array_replay::stage_merge_replay(&entry.diffs, true))
         {
             self.with_staged_replay(Self::undo_in_display_edit)
         } else {
@@ -389,7 +410,7 @@ impl<'a> UserModel<'a> {
             .history
             .redo_stack
             .last()
-            .is_some_and(|entry| super::array_replay::clipboard_changes_merges(&entry.diffs))
+            .is_some_and(|entry| super::array_replay::stage_merge_replay(&entry.diffs, false))
         {
             self.with_staged_replay(Self::redo_in_display_edit)
         } else {
@@ -479,10 +500,11 @@ impl<'a> UserModel<'a> {
     /// Batches with changed locale/timezone transitions are rejected atomically
     /// while evaluation is paused or enabled iteration settings are invalid at
     /// that transition. Iteration-setting changes alone remain allowed while paused.
-    /// Queues containing a clipboard edit that changes merges, a fixed-size
-    /// array cut, or an undo recovering an obstructed fixed-size array also
-    /// apply atomically. Retain the same bytes to retry after resolving the
-    /// conflict. This model does not queue rejected batches internally.
+    /// Queues containing a clipboard edit that changes merges, an added
+    /// standalone merge, a fixed-size array cut, or an undo recovering an
+    /// obstructed fixed-size array also apply atomically. Retain the same bytes
+    /// to retry after resolving the conflict. This model does not queue rejected
+    /// batches internally.
     /// Explicit formatting diffs can apply independently when ordinary array
     /// content writes are skipped.
     /// Other failures may retain partial mutations; value/ownership writes then
@@ -494,21 +516,43 @@ impl<'a> UserModel<'a> {
     /// See also:
     /// * [UserModel::flush_send_queue]
     pub fn apply_external_diffs(&mut self, diff_list_str: &[u8]) -> Result<(), String> {
+        self.apply_external_diffs_classified(diff_list_str)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Applies a collaboration packet and distinguishes atomic, retryable conflicts.
+    pub fn apply_external_diffs_classified(
+        &mut self,
+        diff_list_str: &[u8],
+    ) -> Result<(), ExternalReplayError> {
+        use super::array_replay::{
+            self, CLIPBOARD_CONFLICT, CSE_CUT_CONFLICT, CSE_RECOVERY_CONFLICT,
+        };
+        use ExternalReplayError::{ResyncRequired, RetryableConflict};
+
         let queue = bitcode::decode::<Vec<QueueDiffs>>(diff_list_str)
-            .map_err(|_| "Error parsing diff list".to_string())?;
-        self.preflight_context_queue(&queue)?;
+            .map_err(|_| ResyncRequired("Error parsing diff list".into()))?;
+        self.preflight_context_queue(&queue)
+            .map_err(ResyncRequired)?;
         for item in &queue {
-            super::array_replay::validate_wire(&item.list)?;
+            array_replay::validate_wire(&item.list).map_err(ResyncRequired)?;
         }
         if queue.iter().any(|item| {
-            super::array_replay::has_cut(&item.list)
-                || super::array_replay::clipboard_changes_merges(&item.list)
-                || (matches!(item.r#type, DiffType::Undo)
-                    && super::array_replay::has_cse_recovery(&item.list))
+            let undo = matches!(item.r#type, DiffType::Undo);
+            array_replay::has_cut(&item.list)
+                || array_replay::stage_merge_replay(&item.list, undo)
+                || (undo && array_replay::has_cse_recovery(&item.list))
         }) {
             self.with_staged_replay(|this| this.apply_external_queue(queue))
+                .map_err(|message| match message.as_str() {
+                    CLIPBOARD_CONFLICT | CSE_CUT_CONFLICT | CSE_RECOVERY_CONFLICT => {
+                        RetryableConflict(message)
+                    }
+                    _ => ResyncRequired(message),
+                })
         } else {
             self.with_user_display_edit(false, |this| this.apply_external_queue(queue))
+                .map_err(ResyncRequired)
         }
     }
 
