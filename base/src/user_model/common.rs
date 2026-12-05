@@ -365,6 +365,7 @@ impl<'a> UserModel<'a> {
             super::array_replay::ArrayReplay::prepare(&mut self.model, &entry.diffs, true)?;
         if let Some(entry) = self.history.undo() {
             self.model.begin_spill_replay(Some((&entry.display, true)));
+            arrays.retire_cse_for_merges(&mut self.model)?;
             arrays.retire_dynamic(&mut self.model)?;
             self.apply_undo_diff_list(&entry.diffs, &arrays, false)?;
             arrays.finish_undo(&mut self.model)?;
@@ -405,6 +406,7 @@ impl<'a> UserModel<'a> {
             super::array_replay::ArrayReplay::prepare(&mut self.model, &entry.diffs, false)?;
         if let Some(entry) = self.history.redo() {
             self.model.begin_spill_replay(Some((&entry.display, false)));
+            arrays.retire_cse_for_merges(&mut self.model)?;
             self.apply_diff_list(&entry.diffs, &arrays, false)?;
             arrays.apply_display_delta(&mut self.model, &entry.display, false);
             self.send_queue.push(QueueDiffs {
@@ -534,6 +536,10 @@ impl<'a> UserModel<'a> {
                 let undo = matches!(item.r#type, DiffType::Undo);
                 let arrays =
                     super::array_replay::ArrayReplay::prepare(&mut self.model, &item.list, undo)?;
+                for area in arrays.merge_cse_retirements() {
+                    conflicts.area(&self.model, area);
+                }
+                arrays.retire_cse_for_merges(&mut self.model)?;
                 if undo {
                     arrays.retire_dynamic(&mut self.model)?;
                     for (index, diff) in item.list.iter().enumerate().rev() {
