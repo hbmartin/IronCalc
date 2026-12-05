@@ -9,6 +9,7 @@ use std::{
 
 use crate::{
     expressions::types::CellReferenceIndex,
+    merged_cells::MergeIndex,
     types::{ArrayKind, Cell, FormulaValue, Link, MergedCell},
     Model,
 };
@@ -948,7 +949,7 @@ impl Model<'_> {
         }
     }
 
-    pub(crate) fn repair_or_retire_cse(
+    pub(crate) fn repair_replayed_cse(
         &mut self,
         sheet: u32,
         anchor: (i32, i32),
@@ -959,7 +960,7 @@ impl Model<'_> {
             .worksheets
             .get_mut(sheet as usize)
             .ok_or("Invalid CSE sheet")?;
-        ws.repair_or_retire_cse(anchor, extent, &workbook.shared_strings)
+        ws.repair_replayed_cse(anchor, extent, &workbook.shared_strings)
     }
 
     /// Ordinary diffs can restore an anchor without a display supplement, for
@@ -969,6 +970,7 @@ impl Model<'_> {
             return;
         };
         let mut anchors = HashSet::new();
+        let mut changed_anchors = HashSet::new();
         let mut old_extents = Vec::new();
         let mut children = Vec::new();
         let previous_merges;
@@ -983,12 +985,17 @@ impl Model<'_> {
             let sheets = sheets.get_or_init(|| self.display_sheets());
             for (&p, entry) in &records.cells {
                 let current = sheets.cell(self, p);
+                let changed = !same_cell_content(entry.before.as_ref(), current.as_deref());
                 if let Some(Cell::ArrayFormula { r, .. }) = entry.before.as_ref() {
                     old_extents.push((p, *r));
                 }
                 for cell in entry.before.iter().chain(current.as_deref()) {
                     if let Some((r, c)) = cell.array_anchor_at(p.1, p.2) {
-                        anchors.insert((p.0, r, c));
+                        let anchor = (p.0, r, c);
+                        anchors.insert(anchor);
+                        if changed {
+                            changed_anchors.insert(anchor);
+                        }
                     }
                 }
                 if let Some(Cell::SpillCell { a, .. }) = current.as_deref() {
@@ -1008,22 +1015,19 @@ impl Model<'_> {
                 .merged_cells
                 .iter()
                 .filter(|m| !previous.contains(&key(m)))
+                .copied()
                 .collect();
             if added.is_empty() {
                 continue;
             }
             // A legacy array may have no stored children in the merged area.
-            for (row, column, cell) in ws.sheet_data.cells() {
-                if let Cell::ArrayFormula {
-                    r: (width, height), ..
-                } = &*cell
-                {
-                    if added
-                        .iter()
-                        .any(|m| m.intersects(row, column, *width, *height))
-                    {
-                        anchors.insert((id, row, column));
-                    }
+            let added = MergeIndex::new(added);
+            for anchor in ws.sheet_data.array_anchors() {
+                let (width, height) = anchor.extent;
+                if added.intersects(anchor.row, anchor.column, width, height) {
+                    let p = (id, anchor.row, anchor.column);
+                    anchors.insert(p);
+                    changed_anchors.insert(p);
                 }
             }
         }
@@ -1038,8 +1042,13 @@ impl Model<'_> {
                 _ => continue,
             };
             if kind == ArrayKind::Cse {
-                let _ =
-                    ws.repair_or_retire_cse((row, column), extent, &self.workbook.shared_strings);
+                if changed_anchors.contains(&p) {
+                    let _ = ws.repair_replayed_cse(
+                        (row, column),
+                        extent,
+                        &self.workbook.shared_strings,
+                    );
+                }
                 continue;
             }
             if ws.merge_intersects_spill_children(row, column, extent)
@@ -1236,6 +1245,7 @@ impl Model<'_> {
         &mut self,
         delta: &DisplayDelta,
         undo: bool,
+        merges: &mut HashMap<u32, MergeIndex>,
         skips: impl Fn(u32, i32, i32) -> bool,
     ) {
         if delta.cells.is_empty() && delta.links.is_empty() {
@@ -1310,7 +1320,10 @@ impl Model<'_> {
             let can_restore = match target {
                 Some(CachedCell::Formula(..)) => current.is_some_and(|cell| cell.has_formula()),
                 Some(CachedCell::Spill(..)) => {
-                    !ws.is_covered_cell(key.1, key.2)
+                    !merges
+                        .entry(sheet as u32)
+                        .or_insert_with(|| MergeIndex::new(ws.merged_cells.iter().copied()))
+                        .covers_child(key.1, key.2)
                         && matches!(
                             current.as_deref(),
                             None | Some(Cell::EmptyCell { .. } | Cell::SpillCell { .. })
@@ -1340,7 +1353,10 @@ impl Model<'_> {
                     continue;
                 };
                 let ws = &self.workbook.worksheets[sheet];
-                if ws.merge_intersects_spill_children(key.1, key.2, *extent)
+                if merges
+                    .entry(sheet as u32)
+                    .or_insert_with(|| MergeIndex::new(ws.merged_cells.iter().copied()))
+                    .intersects_spill_children(key.1, key.2, *extent)
                     || !complete_spill(key, *extent, |r, c| {
                         let child = (key.0, r, c);
                         if let Some(target) = proposed.get(&child) {
@@ -2084,7 +2100,7 @@ mod ownership_tests {
                     ..Default::default()
                 };
                 let before = raw.to_bytes();
-                raw.apply_display_delta(&delta, undo, |_, _, _| false);
+                raw.apply_display_delta(&delta, undo, &mut HashMap::new(), |_, _, _| false);
                 assert_eq!(raw.to_bytes(), before);
             }
         }
@@ -2106,9 +2122,9 @@ mod ownership_tests {
                 ..Default::default()
             };
             let before = raw.to_bytes();
-            raw.apply_display_delta(&delta, !undo, |_, _, _| false);
+            raw.apply_display_delta(&delta, !undo, &mut HashMap::new(), |_, _, _| false);
             assert_eq!(raw.to_bytes(), before);
-            raw.apply_display_delta(&delta, undo, |_, _, _| false);
+            raw.apply_display_delta(&delta, undo, &mut HashMap::new(), |_, _, _| false);
             assert!(!matches!(
                 raw.workbook.worksheets[0].cell(1, 2).as_deref(),
                 Some(Cell::SpillCell { .. })
@@ -2139,7 +2155,7 @@ mod ownership_tests {
                 ..Default::default()
             };
             let bytes = raw.to_bytes();
-            raw.apply_display_delta(&delta, undo, |_, _, _| false);
+            raw.apply_display_delta(&delta, undo, &mut HashMap::new(), |_, _, _| false);
             assert_eq!(raw.to_bytes(), bytes);
             assert_eq!(raw.links.get(&(0, 1, 1)), Some(&link));
         }

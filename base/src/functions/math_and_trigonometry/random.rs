@@ -38,27 +38,27 @@ impl<'a> Model<'a> {
         CalcResult::Number(self.next_random(cell))
     }
 
-    // TODO: Add tests for RANDBETWEEN
     pub(crate) fn fn_randbetween(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() != 2 {
             return CalcResult::new_args_number_error(cell);
         }
-        let x = match self.get_number(&args[0], cell) {
+        let lower = match self.get_number(&args[0], cell) {
+            Ok(f) => f.ceil(),
+            Err(s) => return s,
+        };
+        let upper = match self.get_number(&args[1], cell) {
             Ok(f) => f.floor(),
             Err(s) => return s,
         };
-        let y = match self.get_number(&args[1], cell) {
-            Ok(f) => f.ceil() + 1.0,
-            Err(s) => return s,
-        };
-        if x > y {
+        let width = upper - lower + 1.0;
+        if lower > upper || !width.is_finite() {
             return CalcResult::Error {
                 error: Error::NUM,
                 origin: cell,
-                message: format!("{x}>{y}"),
+                message: "Invalid integer interval for RANDBETWEEN".into(),
             };
         }
-        CalcResult::Number((x + self.next_random(cell) * (y - x)).floor())
+        CalcResult::Number((lower + self.next_random(cell) * width).floor().min(upper))
     }
 
     /// `=RANDARRAY([rows], [cols], [min], [max], [whole_number])`

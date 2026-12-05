@@ -16,10 +16,14 @@ use crate::{
 
 use crate::user_model::history::Diff;
 
-pub(in crate::user_model) fn has_array_formulas(diffs: &[Diff]) -> bool {
-    diffs
-        .iter()
-        .any(|diff| matches!(diff, Diff::SetArrayValue { .. } | Diff::CseReplay(_)))
+pub(in crate::user_model) fn has_formula_writes(diffs: &[Diff]) -> bool {
+    diffs.iter().any(|diff| match diff {
+        Diff::SetCellValue { new_value, .. } | Diff::SetArrayValue { new_value, .. } => {
+            new_value.starts_with(['=', '+', '-'])
+        }
+        Diff::CseReplay(_) => true,
+        _ => false,
+    })
 }
 
 /// A rename rewrites shared formula slots in place. Capture the old namespace
@@ -67,14 +71,19 @@ impl<'a> FormulaRename<'a> {
         internal.set_locale(get_default_locale());
         internal.set_language(get_default_language());
         internal.set_lexer_mode(LexerMode::R1C1);
-        for diffs in lists.filter(|diffs| has_array_formulas(diffs)) {
-            let destinations: Vec<_> = diffs
-                .iter()
-                .map(|diff| match diff {
-                    Diff::SetArrayValue { sheet, .. } => Some(*sheet),
-                    _ => None,
-                })
-                .collect();
+        for diffs in lists {
+            let destinations: Vec<_> = if matches!(diffs.last(), Some(Diff::CseReplay(data)) if !data.moves.is_empty())
+            {
+                diffs
+                    .iter()
+                    .map(|diff| match diff {
+                        Diff::SetArrayValue { sheet, .. } => Some(*sheet),
+                        _ => None,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             for diff in diffs {
                 match diff {
                     Diff::CseReplay(data) => {

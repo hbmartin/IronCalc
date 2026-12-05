@@ -348,8 +348,7 @@ impl<'a> UserModel<'a> {
             arrays.retire_dynamic(&mut self.model)?;
             self.apply_undo_diff_list(&entry.diffs, &arrays, false)?;
             arrays.finish_undo(&mut self.model)?;
-            self.model
-                .apply_display_delta(&entry.display, true, |s, r, c| arrays.skips(s, r, c));
+            arrays.apply_display_delta(&mut self.model, &entry.display, true);
             self.send_queue.push(QueueDiffs {
                 r#type: DiffType::Undo,
                 list: entry.diffs,
@@ -378,8 +377,7 @@ impl<'a> UserModel<'a> {
         if let Some(entry) = self.history.redo() {
             self.model.begin_spill_replay(Some((&entry.display, false)));
             self.apply_diff_list(&entry.diffs, &arrays, false)?;
-            self.model
-                .apply_display_delta(&entry.display, false, |s, r, c| arrays.skips(s, r, c));
+            arrays.apply_display_delta(&mut self.model, &entry.display, false);
             self.send_queue.push(QueueDiffs {
                 r#type: DiffType::Redo,
                 list: entry.diffs,
@@ -450,8 +448,8 @@ impl<'a> UserModel<'a> {
     /// Batches with changed locale/timezone transitions are rejected atomically
     /// while evaluation is paused or enabled iteration settings are invalid at
     /// that transition. Iteration-setting changes alone remain allowed while paused.
-    /// Payloads containing a fixed-size array cut also apply atomically. Retain
-    /// the same bytes to retry after resolving the conflict. This model does
+    /// Fixed-size array cuts and undo recovery of obstructed fixed-size arrays
+    /// also apply atomically. Retain the same bytes to retry after resolving the conflict. This model does
     /// not queue rejected batches internally. Explicit formatting diffs can
     /// apply independently when ordinary array content writes are skipped.
     /// Other failures may retain partial mutations; value/ownership writes then
@@ -469,10 +467,11 @@ impl<'a> UserModel<'a> {
         for item in &queue {
             super::array_replay::validate_wire(&item.list)?;
         }
-        if queue
-            .iter()
-            .any(|item| super::array_replay::has_cut(&item.list))
-        {
+        if queue.iter().any(|item| {
+            super::array_replay::has_cut(&item.list)
+                || (matches!(item.r#type, DiffType::Undo)
+                    && super::array_replay::has_cse_recovery(&item.list))
+        }) {
             let mut staged = Self {
                 model: self.model.stage_replay(),
                 history: self.history.clone(),
@@ -498,13 +497,17 @@ impl<'a> UserModel<'a> {
                     super::array_replay::ArrayReplay::prepare(&mut self.model, &item.list, undo)?;
                 if undo {
                     arrays.retire_dynamic(&mut self.model)?;
-                    for diff in item.list.iter().rev() {
-                        self.apply_external_display_diff(diff, true, &arrays, &mut conflicts)?;
+                    for (index, diff) in item.list.iter().enumerate().rev() {
+                        if !arrays.skips_style(index) {
+                            self.apply_external_display_diff(diff, true, &arrays, &mut conflicts)?;
+                        }
                     }
                     arrays.finish_undo(&mut self.model)?;
                 } else {
-                    for diff in &item.list {
-                        self.apply_external_display_diff(diff, false, &arrays, &mut conflicts)?;
+                    for (index, diff) in item.list.iter().enumerate() {
+                        if !arrays.skips_style(index) {
+                            self.apply_external_display_diff(diff, false, &arrays, &mut conflicts)?;
+                        }
                     }
                 }
             }
@@ -783,7 +786,7 @@ impl<'a> UserModel<'a> {
         external: bool,
         apply: impl FnOnce(&mut Model<'a>) -> Result<(), String>,
     ) -> Result<(), String> {
-        use super::array_replay::rename::{has_array_formulas, FormulaRename};
+        use super::array_replay::rename::{has_formula_writes, FormulaRename};
         let mut history = self
             .history
             .undo_stack
@@ -798,7 +801,7 @@ impl<'a> UserModel<'a> {
         let mut lists = history
             .by_ref()
             .chain(pending.by_ref())
-            .filter(|list| has_array_formulas(list))
+            .filter(|list| has_formula_writes(list))
             .peekable();
         let snapshot = if renamed && lists.peek().is_some() {
             Some(FormulaRename::capture(&self.model))
@@ -2494,16 +2497,16 @@ impl<'a> UserModel<'a> {
         height: i32,
         formula: &str,
     ) -> Result<(), String> {
-        let old_values = self.capture_area_values(
-            &Area {
-                sheet,
-                row,
-                column,
-                width,
-                height,
-            },
-            super::clipboard::SpillCapture::OmitDynamic,
-        )?;
+        let area = Area {
+            sheet,
+            row,
+            column,
+            width,
+            height,
+        };
+        super::array_replay::validate_portable_snapshot_area(&self.model, &area)?;
+        let old_values =
+            self.capture_area_values(&area, super::clipboard::SpillCapture::OmitDynamic)?;
         self.model
             .set_user_array_formula(sheet, row, column, width, height, formula)?;
         self.push_cell_diffs(vec![Diff::SetArrayValue {

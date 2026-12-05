@@ -245,7 +245,7 @@ fn cell_storage_journal_covers_all_writes_and_is_detached_from_clones_and_encodi
     );
     let delta = raw.take_display_journal();
     assert_eq!(raw.evaluation.display.journal_positions, 3);
-    raw.apply_display_delta(&delta, true, |_, _, _| false);
+    raw.apply_display_delta(&delta, true, &mut Default::default(), |_, _, _| false);
     assert_eq!(raw._get_text("A1"), "1");
     // Ordinary history restores formula ownership; a display delta only restores its cache.
     assert_eq!(delta.cell_count(), 3);

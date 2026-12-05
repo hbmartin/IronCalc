@@ -1605,14 +1605,10 @@ fn dynamic_children_are_retired_before_undo_restores_cse() {
 }
 
 #[test]
-fn style_replay_repairs_legacy_cse_children_or_retires_invalid_anchors() {
+fn style_replay_preserves_array_formulas_and_literal_obstructions() {
     for child in ["modern", "legacy", "literal"] {
         let mut raw = new_empty_model();
         raw.set_user_array_formula(0, 2, 1, 3, 1, "={1,2,3}")
-            .unwrap();
-        let mut source = UserModel::from_bytes(&raw.to_bytes(), "en").unwrap();
-        source
-            .update_range_style(&area(2, 1, 1, 1), "font.b", "true")
             .unwrap();
         if child != "modern" {
             let index = raw.workbook.shared_strings.len() as i32;
@@ -1625,24 +1621,27 @@ fn style_replay_repairs_legacy_cse_children_or_retires_invalid_anchors() {
             ws.set_cell_with_string(2, 2, index, 0).unwrap();
             ws.set_cell_with_string(2, 3, index, 0).unwrap();
         }
+        let mut source = UserModel::from_bytes(&raw.to_bytes(), "en").unwrap();
         let mut peer = UserModel::from_bytes(&raw.to_bytes(), "en").unwrap();
+        source.pause_evaluation();
         peer.pause_evaluation();
+        source
+            .update_range_style(&area(2, 1, 1, 1), "font.b", "true")
+            .unwrap();
         peer.apply_external_diffs(&source.flush_send_queue())
             .unwrap();
-        assert!(peer.get_cell_style(0, 2, 1).unwrap().font.b);
-        if child == "literal" {
-            assert_eq!(peer.get_cell_content(0, 2, 1).unwrap(), "");
-            peer.evaluate();
-            assert_eq!(value(&peer, 2, 2), "keep");
-        } else {
-            assert_eq!(peer.get_cell_content(0, 2, 1).unwrap(), "={1,2,3}");
-            let ws = peer.model.workbook.worksheet(0).unwrap();
-            assert!(matches!(
-                ws.cell(2, 2).as_deref(),
-                Some(Cell::SpillCell { a: (2, 1), .. })
-            ));
-            peer.evaluate();
-            assert_eq!(value(&peer, 2, 3), "3");
+        for model in [&mut source, &mut peer] {
+            assert!(model.get_cell_style(0, 2, 1).unwrap().font.b);
+            assert_eq!(model.get_cell_content(0, 2, 1).unwrap(), "={1,2,3}");
+            model.evaluate();
+            if child == "literal" {
+                assert_eq!(value(model, 2, 1), "#SPILL!");
+                assert_eq!(value(model, 2, 2), "keep");
+                model.set_user_input(0, 2, 2, "").unwrap();
+                model.set_user_input(0, 2, 3, "").unwrap();
+                model.evaluate();
+            }
+            assert_eq!(value(model, 2, 3), "3");
         }
     }
 }
@@ -2355,7 +2354,7 @@ fn cse_cut_can_redo_onto_repaired_legacy_target() {
 }
 
 #[test]
-fn cse_with_literal_snapshot_child_is_skipped_before_undo_writes() {
+fn cse_undo_restores_both_the_formula_and_literal_snapshot_child() {
     let mut raw = new_empty_model();
     raw.set_user_array_formula(0, 2, 1, 3, 1, "={1,2,3}")
         .unwrap();
@@ -2376,15 +2375,25 @@ fn cse_with_literal_snapshot_child_is_skipped_before_undo_writes() {
     peer.apply_external_diffs(&source.flush_send_queue())
         .unwrap();
     for model in [&mut source, &mut peer] {
+        assert_eq!(model.get_cell_content(0, 2, 1).unwrap(), "={1,2,3}");
+        assert_eq!(value(model, 2, 1), "#SPILL!");
+        assert_eq!(value(model, 2, 2), "literal");
         model.evaluate();
+        assert_eq!(value(model, 2, 1), "#SPILL!");
+        assert_eq!(value(model, 2, 2), "literal");
+        assert_spill_owners(model);
+    }
+    source.redo().unwrap();
+    peer.apply_external_diffs(&source.flush_send_queue())
+        .unwrap();
+    for model in [&source, &peer] {
         assert_eq!(value(model, 2, 1), "");
         assert_eq!(value(model, 2, 2), "");
-        assert_spill_owners(model);
     }
 }
 
 #[test]
-fn merge_only_replay_retires_an_array_even_if_children_are_missing() {
+fn merge_only_replay_preserves_an_array_even_if_children_are_missing() {
     let mut source = UserModel::from_model(new_empty_model());
     source.merge_cells(&area(2, 2, 2, 1)).unwrap();
     source.unmerge_cells(&area(2, 2, 2, 1)).unwrap();
@@ -2404,11 +2413,265 @@ fn merge_only_replay_retires_an_array_even_if_children_are_missing() {
     peer.apply_external_diffs(&source.flush_send_queue())
         .unwrap();
     for model in [&mut source, &mut peer] {
-        assert_eq!(model.get_cell_content(0, 2, 1).unwrap(), "");
-        assert_eq!(model.get_merged_cells(0).unwrap().len(), 1);
+        assert_eq!(model.get_cell_content(0, 2, 1).unwrap(), "={1,2,3}");
+        assert!(model.get_merged_cells(0).unwrap().is_empty());
         model.evaluate();
-        assert_eq!(value(model, 2, 2), "");
+        assert_eq!(value(model, 2, 2), "2");
         assert_spill_owners(model);
+    }
+}
+
+#[test]
+fn cut_undo_accepts_a_dependent_array_rewritten_by_the_cut() {
+    for paused in [false, true] {
+        let mut source = UserModel::from_model(new_empty_model());
+        source
+            .set_user_array_formula(0, 2, 1, 3, 1, "={1,2,3}")
+            .unwrap();
+        source
+            .set_user_array_formula(0, 2, 5, 3, 1, "=A2:C2*2")
+            .unwrap();
+        source.flush_send_queue();
+        let mut peer = replay_peer(&source);
+        for model in [&mut source, &mut peer] {
+            if paused {
+                model.pause_evaluation();
+            }
+        }
+        source.set_selected_cell(2, 1).unwrap();
+        source.set_selected_range(2, 1, 2, 3).unwrap();
+        let clip = source.copy_to_clipboard().unwrap();
+        source.set_selected_cell(5, 1).unwrap();
+        source
+            .paste_from_clipboard(0, clip.range, &clip.data, true)
+            .unwrap();
+        peer.apply_external_diffs(&source.flush_send_queue())
+            .unwrap();
+        source.undo().unwrap();
+        peer.apply_external_diffs(&source.flush_send_queue())
+            .unwrap();
+        for model in [&source, &peer] {
+            assert_eq!(model.get_cell_content(0, 2, 1).unwrap(), "={1,2,3}");
+            assert_eq!(model.get_cell_content(0, 2, 5).unwrap(), "=A2:C2*2");
+        }
+        source.redo().unwrap();
+        peer.apply_external_diffs(&source.flush_send_queue())
+            .unwrap();
+        for model in [&source, &peer] {
+            assert_eq!(model.get_cell_content(0, 2, 5).unwrap(), "=A5:C5*2");
+            assert_spill_owners(model);
+        }
+
+        peer.set_user_array_formula(0, 2, 5, 3, 1, "=A5:C5*3")
+            .unwrap();
+        source
+            .apply_external_diffs(&peer.flush_send_queue())
+            .unwrap();
+        let before = source.to_bytes();
+        assert!(source.undo().unwrap_err().contains("CSE cut is blocked"));
+        assert_eq!(source.to_bytes(), before);
+        assert!(!source.can_redo());
+    }
+}
+
+#[test]
+fn unrelated_unmerge_does_not_resurrect_a_stale_merge() {
+    let mut source = UserModel::from_model(new_empty_model());
+    let unrelated = area(2, 5, 3, 1);
+    let changed = area(2, 1, 3, 1);
+    source.merge_cells(&unrelated).unwrap();
+    source.merge_cells(&changed).unwrap();
+    source.flush_send_queue();
+    let mut peer = replay_peer(&source);
+    peer.unmerge_cells(&unrelated).unwrap();
+    peer.set_user_array_formula(0, 2, 5, 3, 1, "={1,2,3}")
+        .unwrap();
+    peer.merge_cells(&area(5, 1, 2, 1)).unwrap();
+    source.unmerge_cells(&changed).unwrap();
+    peer.apply_external_diffs(&source.flush_send_queue())
+        .unwrap();
+    assert_eq!(peer.get_cell_content(0, 2, 5).unwrap(), "={1,2,3}");
+    let merged = peer.get_merged_cells(0).unwrap();
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].row, 5);
+}
+
+#[test]
+fn rejecting_a_merge_preserves_its_cells_and_skips_generated_formatting() {
+    let mut source = UserModel::from_model(new_empty_model());
+    source.set_user_array_formula(0, 2, 2, 1, 1, "=1").unwrap();
+    source.flush_send_queue();
+    let mut peer = replay_peer(&source);
+    peer.set_user_input(0, 2, 1, "peer").unwrap();
+    source.merge_cells_center(&area(2, 1, 2, 1)).unwrap();
+    source
+        .update_range_style(&area(2, 3, 1, 1), "font.b", "true")
+        .unwrap();
+    peer.apply_external_diffs(&source.flush_send_queue())
+        .unwrap();
+    assert!(peer.get_merged_cells(0).unwrap().is_empty());
+    assert_eq!(peer.get_cell_content(0, 2, 2).unwrap(), "=1");
+    assert_eq!(value(&peer, 2, 1), "peer");
+    assert_eq!(peer.get_cell_style(0, 2, 1).unwrap().alignment, None);
+    assert!(peer.get_cell_style(0, 2, 3).unwrap().font.b);
+}
+
+#[test]
+fn malformed_clear_snapshots_are_rejected_before_the_queue_prefix() {
+    let mut peer = UserModel::from_model(new_empty_model());
+    let before = peer.to_bytes();
+    for malformed in [
+        Diff::RangeClearContents {
+            sheet: 0,
+            row: 2,
+            column: 1,
+            width: 2,
+            height: 1,
+            old_value: vec![vec![None]],
+        },
+        Diff::RangeClearAll {
+            sheet: 0,
+            row: 2,
+            column: 1,
+            width: 2,
+            height: 1,
+            old_value: vec![vec![None; 2]],
+            old_style: Vec::new(),
+        },
+    ] {
+        let payload = bitcode::encode(&vec![
+            QueueDiffs {
+                r#type: DiffType::Redo,
+                list: vec![cell_diff(0, "first")],
+            },
+            QueueDiffs {
+                r#type: DiffType::Undo,
+                list: vec![malformed],
+            },
+        ]);
+        assert!(peer
+            .apply_external_diffs(&payload)
+            .unwrap_err()
+            .contains("snapshot size"));
+        assert_eq!(peer.to_bytes(), before);
+    }
+}
+
+#[test]
+fn ordinary_overwrite_and_clear_can_repair_dangling_indexes() {
+    let mut raw = new_empty_model();
+    let ws = raw.workbook.worksheet_mut(0).unwrap();
+    ws.set_cell_with_formula(2, 1, 99, 0).unwrap();
+    ws.set_cell_with_string(2, 2, 99, 0).unwrap();
+    let mut source = UserModel::from_model(raw);
+    source.pause_evaluation();
+    source.set_user_input(0, 2, 1, "replacement").unwrap();
+    source.range_clear_contents(&area(2, 2, 1, 1)).unwrap();
+    source.undo().unwrap();
+    assert_eq!(value(&source, 2, 1), "replacement");
+    assert_eq!(value(&source, 2, 2), "");
+    source.undo().unwrap();
+    source.evaluate();
+    assert_eq!(value(&source, 2, 1), "");
+}
+
+#[test]
+fn blocked_literal_recovery_leaves_history_pending_and_rejects_the_queue_prefix() {
+    let mut raw = new_empty_model();
+    raw.set_user_array_formula(0, 2, 1, 3, 1, "={1,2,3}")
+        .unwrap();
+    let index = raw.workbook.shared_strings.len() as i32;
+    raw.workbook.shared_strings.push("literal".into());
+    raw.workbook.worksheets[0]
+        .set_cell_with_string(2, 2, index, 0)
+        .unwrap();
+    let mut source = UserModel::from_model(raw);
+    source.pause_evaluation();
+    source.range_clear_contents(&area(2, 1, 3, 1)).unwrap();
+    source.flush_send_queue();
+    let mut peer = replay_peer(&source);
+    let mut blocked_local = replay_peer(&source);
+    // Give this second model the same clear in its local history.
+    source.undo().unwrap();
+    blocked_local
+        .apply_external_diffs(&source.flush_send_queue())
+        .unwrap();
+    blocked_local
+        .range_clear_contents(&area(2, 1, 3, 1))
+        .unwrap();
+    blocked_local.flush_send_queue();
+    peer.set_user_input(0, 2, 2, "newer").unwrap();
+    blocked_local
+        .apply_external_diffs(&peer.flush_send_queue())
+        .unwrap();
+    let before = blocked_local.to_bytes();
+    assert!(blocked_local.undo().unwrap_err().contains("saved values"));
+    assert_eq!(blocked_local.to_bytes(), before);
+    assert!(blocked_local.can_undo());
+    assert!(!blocked_local.can_redo());
+
+    source.redo().unwrap();
+    source.flush_send_queue();
+    let mut packet = vec![QueueDiffs {
+        r#type: DiffType::Redo,
+        list: vec![cell_diff(0, "prefix")],
+    }];
+    source.undo().unwrap();
+    packet.extend(bitcode::decode::<Vec<QueueDiffs>>(&source.flush_send_queue()).unwrap());
+    let before = peer.to_bytes();
+    assert!(peer
+        .apply_external_diffs(&bitcode::encode(&packet))
+        .unwrap_err()
+        .contains("saved values"));
+    assert_eq!(peer.to_bytes(), before);
+}
+
+#[test]
+fn peer_renames_rewrite_scalar_only_redo_and_unsent_writes() {
+    use crate::{DefinedNameEntry, NamedFunctionEntry};
+
+    for (kind, original, renamed) in [
+        ("sheet", "=Sheet2!A1", "=Renamed!A1"),
+        ("name", "=OldName", "=NewName"),
+        ("function", "=OldFunc()", "=NewFunc()"),
+    ] {
+        let mut source = UserModel::from_model(new_empty_model());
+        source.new_sheet().unwrap();
+        source.set_user_input(1, 1, 1, "21").unwrap();
+        source
+            .new_defined_name(DefinedNameEntry::new("OldName", "21"))
+            .unwrap();
+        source
+            .new_named_function(NamedFunctionEntry::new("OldFunc", "21"))
+            .unwrap();
+        source.flush_send_queue();
+        let mut peer = replay_peer(&source);
+        source.set_user_input(0, 1, 1, original).unwrap();
+        source.set_user_input(0, 2, 1, original).unwrap();
+        source.undo().unwrap();
+        match kind {
+            "sheet" => peer.rename_sheet(1, "Renamed").unwrap(),
+            "name" => peer
+                .update_defined_name("OldName", None, DefinedNameEntry::new("NewName", "21"))
+                .unwrap(),
+            "function" => peer
+                .update_named_function("OldFunc", None, NamedFunctionEntry::new("NewFunc", "21"))
+                .unwrap(),
+            _ => unreachable!(),
+        }
+        source
+            .apply_external_diffs(&peer.flush_send_queue())
+            .unwrap();
+        peer.apply_external_diffs(&source.flush_send_queue())
+            .unwrap();
+        assert_eq!(peer.get_cell_content(0, 1, 1).unwrap(), renamed);
+        assert_eq!(value(&peer, 1, 1), "21");
+        assert_eq!(value(&peer, 2, 1), "");
+        source.redo().unwrap();
+        peer.apply_external_diffs(&source.flush_send_queue())
+            .unwrap();
+        assert_eq!(peer.get_cell_content(0, 2, 1).unwrap(), renamed);
+        assert_eq!(value(&peer, 2, 1), "21");
     }
 }
 

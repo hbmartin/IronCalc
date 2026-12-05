@@ -345,8 +345,9 @@ impl std::error::Error for CalculationFailure {}
 /// `ArrayFormulas` is also reported when the dependency index finds an array
 /// formula. With a cyclic iteration baseline, `EditsReachCycles` is then
 /// reported for an edited cycle member or a dirty cell on or downstream of
-/// a cycle. `IterationReuseUnsafe` follows for formula changes or unresolved
-/// reads. Reasons found by the pass itself are checked in the
+/// a cycle. `IterationReuseUnsafe` follows for formula changes, unresolved
+/// reads, or changes in the used bounds that clip conditional aggregate reads.
+/// Reasons found by the pass itself are checked in the
 /// order `CycleDetected`, `SpillRestart`, `BecameArray`, `SpillChanged`,
 /// `RecursionLimit`.
 ///
@@ -406,8 +407,9 @@ pub enum IncrementalFallback {
     /// part in a circular reference, or depend on one: only a new iteration
     /// can calculate them.
     EditsReachCycles,
-    /// Formula topology changed or some cell reads cannot be bounded
-    /// statically, so a converged cyclic iteration cannot safely be reused.
+    /// Formula topology changed, a clipped read's used bounds changed, or
+    /// some reads cannot be bounded statically. Reusing a converged cyclic
+    /// iteration would be unsafe.
     IterationReuseUnsafe,
     /// The recalculated cells form a circular reference.
     CycleDetected,
@@ -489,9 +491,8 @@ pub enum CalculationPath {
     Incremental {
         /// How many formula cells were evaluated again.
         recomputed: usize,
-        /// Whether the dependency index was built for this calculation: the
-        /// first incremental calculation after a full one, or after an edit
-        /// added, removed or replaced a formula.
+        /// Whether this calculation built the dependency index. An explicit
+        /// full calculation drops the index, while a fallback can retain it.
         index_rebuilt: bool,
     },
     /// An incremental calculation ran a full evaluation instead.
@@ -691,7 +692,7 @@ pub enum Link {
 /// The anchor (top-left) cell holds the content and is the only cell of the
 /// range users can edit; every other cell of the range is "covered" and must
 /// stay empty of content, although it can hold styles.
-#[derive(Serialize, Deserialize, Encode, Decode, Debug, PartialEq, Eq, Clone, Copy)]
+#[derive(Serialize, Deserialize, Encode, Decode, Debug, PartialEq, Eq, Hash, Clone, Copy)]
 pub struct MergedCell {
     /// Row of the anchor (top-left) cell
     pub row: i32,

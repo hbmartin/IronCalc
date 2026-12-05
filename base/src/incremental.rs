@@ -7,6 +7,7 @@ use crate::{
     functions::Function,
     inspect::for_each_child,
     model::Model,
+    names::ParsedDefinedName,
     types::{
         CalculationFailure, CalculationOutcome, CalculationPath, CalculationReport,
         IncrementalFallback,
@@ -156,6 +157,7 @@ pub(crate) struct DependencyIndex {
     ranges: Vec<Vec<Key>>,
     always_dirty: HashSet<Key>,
     has_unresolved_reads: bool,
+    clipped_drivers: HashMap<u32, (bool, bool)>,
     has_arrays: bool,
 }
 pub(crate) fn is_volatile(kind: &Function) -> bool {
@@ -225,39 +227,69 @@ impl Ref {
     }
 }
 
+fn bounded_reference(model: &Model<'_>, node: &Node, cell: Key) -> Option<Ref> {
+    if let Node::DefinedNameKind { name, scope, .. } = node {
+        return match model.get_parsed_defined_name(name, *scope)? {
+            ParsedDefinedName::CellReference(c) => Some(Ref::Cell(c.sheet, c.row, c.column)),
+            ParsedDefinedName::RangeReference(range) => Some(Ref::Range(
+                range.left.sheet,
+                range.left.row,
+                range.left.column,
+                range.right.row,
+                range.right.column,
+            )),
+            _ => None,
+        };
+    }
+    static_reference(node, cell)
+}
+
 /// The conditional aggregates walk the driving range and read each criteria
 /// range at the same offsets. Their reads may extend past a criteria range's
-/// written bounds. Add that footprint when the inputs are direct references;
-/// return true if the footprint needs runtime information.
+/// written bounds. The driver may be clipped to the sheet's used bounds.
+#[derive(Default)]
+pub(crate) struct CriteriaReads {
+    pub unresolved: bool,
+    pub cross_sheet_clipping: bool,
+    driver: Option<(u32, bool, bool)>,
+}
+
 pub(crate) fn criteria_reads(
+    model: &Model<'_>,
     kind: &Function,
     args: &[Node],
     cell: Key,
     mut add: impl FnMut(Ref),
-) -> bool {
+) -> CriteriaReads {
     let (driver, first, step) = match kind {
-        Function::Countifs if args.len() >= 4 && args.len().is_multiple_of(2) => (0, 2, 2),
+        Function::Countifs if args.len() >= 2 && args.len().is_multiple_of(2) => (0, 2, 2),
         Function::Sumif | Function::Averageif if args.len() == 3 => (2, 0, 3),
         Function::Sumifs | Function::Averageifs | Function::Minifs | Function::Maxifs
             if args.len() >= 3 && !args.len().is_multiple_of(2) =>
         {
             (0, 1, 2)
         }
-        _ => return false,
+        _ => return CriteriaReads::default(),
     };
-    let Some(driving_range) = static_reference(&args[driver], cell) else {
-        return true;
+    let Some(driving_range) = bounded_reference(model, &args[driver], cell) else {
+        return CriteriaReads {
+            unresolved: true,
+            ..Default::default()
+        };
     };
     let (driver_sheet, top, left, bottom, right) = driving_range.bounds();
-    let clips_to_used_area =
-        (top == 1 && bottom == LAST_ROW) || (left == 1 && right == LAST_COLUMN);
-    let mut unresolved = false;
+    let clip_rows = top == 1 && bottom == LAST_ROW;
+    let clip_columns = left == 1 && right == LAST_COLUMN;
+    let mut reads = CriteriaReads {
+        driver: (clip_rows || clip_columns).then_some((driver_sheet, clip_rows, clip_columns)),
+        ..Default::default()
+    };
     for criteria_range in args[first..].iter().step_by(step) {
-        if let Some(reference) = static_reference(criteria_range, cell) {
+        if let Some(reference) = bounded_reference(model, criteria_range, cell) {
             let (sheet, r1, c1, r2, c2) = reference.bounds();
             // The driving sheet's used area limits the reads in other
             // sheets and can grow after an edit outside the written ranges.
-            unresolved |= clips_to_used_area && sheet != driver_sheet;
+            reads.cross_sheet_clipping |= reads.driver.is_some() && sheet != driver_sheet;
             let first_row = r1.max(1);
             let first_column = c1.max(1);
             let last_row = (r1 + (bottom - top)).min(LAST_ROW);
@@ -275,10 +307,10 @@ pub(crate) fn criteria_reads(
                 ));
             }
         } else {
-            unresolved = true;
+            reads.unresolved = true;
         }
     }
-    unresolved
+    reads
 }
 
 #[derive(Default)]
@@ -286,6 +318,7 @@ pub(crate) struct FormulaDependencies {
     pub(crate) refs: Vec<Ref>,
     pub(crate) volatile: bool,
     pub(crate) unresolved: bool,
+    clipped_drivers: Vec<(u32, bool, bool)>,
 }
 
 /// Collects the formula's statically bounded reads separately from either
@@ -300,10 +333,10 @@ fn collect_node<'n>(
     model: &Model<'_>,
     node: &'n Node,
     cell: Key,
-    bound: &mut Vec<&'n str>,
+    bound: &mut Vec<(&'n str, bool)>,
     dependencies: &mut FormulaDependencies,
 ) {
-    if let Some(reference) = static_reference(node, cell) {
+    if let Some(reference) = bounded_reference(model, node, cell) {
         dependencies.refs.push(reference);
         return;
     }
@@ -316,7 +349,7 @@ fn collect_node<'n>(
             let (bindings, body) = args.split_at(args.len() - 1);
             for [variable, value] in bindings.as_chunks::<2>().0 {
                 if let Node::NamedVariableKind { name, .. } = variable {
-                    bound.push(name);
+                    bound.push((name, matches!(value, Node::LambdaDefKind { .. })));
                 }
                 collect_node(model, value, cell, bound, dependencies);
             }
@@ -326,7 +359,11 @@ fn collect_node<'n>(
         }
         Node::LambdaDefKind { parameters, body } => {
             let depth = bound.len();
-            bound.extend(parameters.iter().map(|parameter| parameter.name.as_str()));
+            bound.extend(
+                parameters
+                    .iter()
+                    .map(|parameter| (parameter.name.as_str(), false)),
+            );
             collect_node(model, body, cell, bound, dependencies);
             bound.truncate(depth);
             return;
@@ -337,17 +374,37 @@ fn collect_node<'n>(
             } else {
                 dependencies.volatile |= is_volatile(kind);
             }
-            dependencies.unresolved |= criteria_reads(kind, args, cell, |reference| {
+            let reads = criteria_reads(model, kind, args, cell, |reference| {
                 dependencies.refs.push(reference)
             });
+            dependencies.unresolved |= reads.unresolved;
+            dependencies.clipped_drivers.extend(reads.driver);
         }
-        Node::OpRangeKind { .. }
-        | Node::SpillRangeOperator { .. }
-        | Node::NamedFunctionKind { .. }
-        | Node::DefinedNameKind { .. }
-        | Node::TableNameKind(_) => dependencies.unresolved = true,
+        Node::SpillRangeOperator { child } => {
+            if let Some(reference @ Ref::Cell(..)) = static_reference(child, cell) {
+                // In a scalar pass the anchor has no other results. The pass
+                // falls back if it acquires children or becomes blocked.
+                dependencies.refs.push(reference);
+                return;
+            }
+            dependencies.unresolved = true;
+        }
+        Node::NamedFunctionKind { name, .. } => {
+            // The evaluator assigns LET variable ids when it runs. Match the
+            // nearest declaration in the stored AST by the same name.
+            let direct_lambda = bound
+                .iter()
+                .rev()
+                .find(|(binding, _)| binding == name)
+                .is_some_and(|(_, lambda)| *lambda);
+            dependencies.unresolved |= !direct_lambda;
+        }
+        Node::OpRangeKind { .. } | Node::TableNameKind(_) | Node::DefinedNameKind { .. } => {
+            dependencies.unresolved = true
+        }
         Node::NamedVariableKind { name, id: None }
-            if !model.parsed_named_functions.is_empty() && !bound.contains(&name.as_str()) =>
+            if !model.parsed_named_functions.is_empty()
+                && !bound.iter().any(|(binding, _)| binding == name) =>
         {
             // A free variable may be a named function passed as a value, e.g.
             // REDUCE(0, A1, MyFn). Its body may read cells absent from the call.
@@ -510,8 +567,16 @@ impl Model<'_> {
                 };
                 let key = (sheet as u32, row, column);
                 let dependencies = collect(self, node, key);
-                if dependencies.volatile || dependencies.unresolved {
+                if dependencies.volatile
+                    || dependencies.unresolved
+                    || !dependencies.clipped_drivers.is_empty()
+                {
                     index.always_dirty.insert(key);
+                }
+                for (sheet, rows, columns) in dependencies.clipped_drivers {
+                    let driver = index.clipped_drivers.entry(sheet).or_default();
+                    driver.0 |= rows;
+                    driver.1 |= columns;
                 }
                 index.has_unresolved_reads |= dependencies.unresolved;
                 index.formulas.insert(key, Arc::clone(node));
@@ -885,7 +950,22 @@ impl Model<'_> {
                 .and_then(|cell| FormulaIdentity::of(&cell));
             original != current
         });
-        (index.has_unresolved_reads || topology_changed)
+        let clipped_bounds_changed =
+            index
+                .clipped_drivers
+                .iter()
+                .any(|(&sheet, &(rows, columns))| {
+                    let (Some(ws), Some(&(max_row, max_column))) = (
+                        self.workbook.worksheets.get(sheet as usize),
+                        baseline.sheet_bounds.get(sheet as usize),
+                    ) else {
+                        return true;
+                    };
+                    let bounds = ws.dimension();
+                    (rows && bounds.max_row != max_row)
+                        || (columns && bounds.max_column != max_column)
+                });
+        (index.has_unresolved_reads || topology_changed || clipped_bounds_changed)
             .then_some(IncrementalFallback::IterationReuseUnsafe)
     }
 

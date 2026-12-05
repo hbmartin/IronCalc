@@ -21,7 +21,11 @@ impl<'a> UserModel<'a> {
         external: bool,
     ) -> Result<(), String> {
         let mut needs_evaluation = false;
-        for diff in diff_list.iter().rev() {
+        for (index, diff) in diff_list.iter().enumerate().rev() {
+            if !external && arrays.skips_style(index) {
+                continue;
+            }
+            arrays.invalidate_restore_merges(diff);
             match diff {
                 Diff::SetCellValue {
                     sheet,
@@ -724,8 +728,13 @@ impl<'a> UserModel<'a> {
                     old_value,
                     new_value,
                 } => {
-                    needs_evaluation |=
-                        arrays.replay_merges(&mut self.model, *sheet, new_value, old_value)?;
+                    needs_evaluation |= arrays.replay_merges(
+                        &mut self.model,
+                        *sheet,
+                        new_value,
+                        old_value,
+                        true,
+                    )?;
                 }
             }
         }
@@ -746,7 +755,10 @@ impl<'a> UserModel<'a> {
         external: bool,
     ) -> Result<(), String> {
         let mut needs_evaluation = false;
-        for diff in diff_list {
+        for (index, diff) in diff_list.iter().enumerate() {
+            if !external && arrays.skips_style(index) {
+                continue;
+            }
             match diff {
                 Diff::SetCellValue {
                     sheet,
@@ -1258,8 +1270,13 @@ impl<'a> UserModel<'a> {
                     old_value,
                     new_value,
                 } => {
-                    needs_evaluation |=
-                        arrays.replay_merges(&mut self.model, *sheet, old_value, new_value)?;
+                    needs_evaluation |= arrays.replay_merges(
+                        &mut self.model,
+                        *sheet,
+                        old_value,
+                        new_value,
+                        false,
+                    )?;
                 }
             }
         }

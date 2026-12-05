@@ -5,6 +5,140 @@ use crate::constants::{LAST_COLUMN, LAST_ROW};
 use crate::expressions::types::Area;
 use crate::model::{CellStructure, Model};
 use crate::types::{Alignment, Cell, HorizontalAlignment, MergedCell};
+/// An interval tree stored in two arrays. The other axis is checked on each
+/// candidate. This keeps large replay merge indexes off the per-node heap.
+pub(crate) struct MergeIndex {
+    merges: Vec<MergedCell>,
+    max_end: Vec<i64>,
+    by_row: bool,
+}
+
+impl MergeIndex {
+    pub(crate) fn new(merges: impl IntoIterator<Item = MergedCell>) -> Self {
+        let mut merges: Vec<_> = merges.into_iter().collect();
+        let span = |axis: fn(&MergedCell) -> i32| -> i64 {
+            let min = merges.iter().map(axis).min().unwrap_or(0);
+            let max = merges.iter().map(axis).max().unwrap_or(0);
+            i64::from(max) - i64::from(min)
+        };
+        let by_row = span(|m| m.row) >= span(|m| m.column);
+        merges.sort_unstable_by_key(|m| if by_row { m.row } else { m.column });
+        let mut max_end = vec![0; merges.len()];
+        Self::index(&merges, &mut max_end, by_row);
+        Self {
+            merges,
+            max_end,
+            by_row,
+        }
+    }
+
+    fn interval(merge: &MergedCell, by_row: bool) -> (i64, i64) {
+        let (start, len) = if by_row {
+            (merge.row, merge.height)
+        } else {
+            (merge.column, merge.width)
+        };
+        (i64::from(start), i64::from(start) + i64::from(len))
+    }
+
+    fn index(merges: &[MergedCell], max_end: &mut [i64], by_row: bool) -> i64 {
+        let mid = merges.len() / 2;
+        let Some((merge, right)) = merges.get(mid..).and_then(<[MergedCell]>::split_first) else {
+            return i64::MIN;
+        };
+        let (left_end, rest) = max_end.split_at_mut(mid);
+        let (end, right_end) = rest.split_at_mut(1);
+        end[0] = Self::interval(merge, by_row)
+            .1
+            .max(Self::index(&merges[..mid], left_end, by_row))
+            .max(Self::index(right, right_end, by_row));
+        end[0]
+    }
+
+    fn any(&self, query: MergedCell, accept: impl Fn(&MergedCell) -> bool) -> bool {
+        fn visit(
+            merges: &[MergedCell],
+            max_end: &[i64],
+            by_row: bool,
+            query_axis: (i64, i64),
+            intersects: &impl Fn(&MergedCell) -> bool,
+        ) -> bool {
+            let mid = merges.len() / 2;
+            let Some(merge) = merges.get(mid) else {
+                return false;
+            };
+            if max_end[mid] <= query_axis.0
+                || MergeIndex::interval(&merges[0], by_row).0 >= query_axis.1
+            {
+                return false;
+            }
+            intersects(merge)
+                || visit(
+                    &merges[..mid],
+                    &max_end[..mid],
+                    by_row,
+                    query_axis,
+                    intersects,
+                )
+                || visit(
+                    &merges[mid + 1..],
+                    &max_end[mid + 1..],
+                    by_row,
+                    query_axis,
+                    intersects,
+                )
+        }
+        let overlaps =
+            |(start, end), (other_start, other_end)| start < other_end && other_start < end;
+        let rows = Self::interval(&query, true);
+        let columns = Self::interval(&query, false);
+        visit(
+            &self.merges,
+            &self.max_end,
+            self.by_row,
+            if self.by_row { rows } else { columns },
+            &|merge| {
+                overlaps(rows, Self::interval(merge, true))
+                    && overlaps(columns, Self::interval(merge, false))
+                    && accept(merge)
+            },
+        )
+    }
+
+    pub(crate) fn intersects(&self, row: i32, column: i32, width: i32, height: i32) -> bool {
+        self.any(
+            MergedCell {
+                row,
+                column,
+                width,
+                height,
+            },
+            |_| true,
+        )
+    }
+
+    pub(crate) fn covers_child(&self, row: i32, column: i32) -> bool {
+        self.any(
+            MergedCell {
+                row,
+                column,
+                width: 1,
+                height: 1,
+            },
+            |merge| (merge.row, merge.column) != (row, column),
+        )
+    }
+
+    pub(crate) fn intersects_spill_children(
+        &self,
+        row: i32,
+        column: i32,
+        (width, height): (i32, i32),
+    ) -> bool {
+        (width > 1 && self.intersects(row, column + 1, width - 1, 1))
+            || (height > 1 && self.intersects(row + 1, column, width, height - 1))
+    }
+}
 
 // Splits `range` into the one-row-tall sub-ranges that "merge across" merges
 // separately.
@@ -301,7 +435,9 @@ impl<'a> Model<'a> {
         if row < 1 || column < 1 || width < 1 || height < 1 {
             return Err("Invalid range".to_string());
         }
-        if row + height - 1 > LAST_ROW || column + width - 1 > LAST_COLUMN {
+        if i64::from(row) + i64::from(height) - 1 > i64::from(LAST_ROW)
+            || i64::from(column) + i64::from(width) - 1 > i64::from(LAST_COLUMN)
+        {
             return Err("Range is out of bounds".to_string());
         }
         if width == 1 && height == 1 {
@@ -438,5 +574,45 @@ impl<'a> Model<'a> {
             },
             None => MergeStructure::None,
         })
+    }
+}
+
+#[cfg(test)]
+mod merge_index_tests {
+    use super::*;
+
+    #[test]
+    fn indexed_queries_match_linear_queries_for_rows_and_columns() {
+        for transpose in [false, true] {
+            let merges: Vec<_> = (1..=40)
+                .map(|n| {
+                    let mut merge = MergedCell {
+                        row: n * 4,
+                        column: n % 7 + 1,
+                        width: 2,
+                        height: if n % 3 == 0 { 20 } else { 3 },
+                    };
+                    if transpose {
+                        std::mem::swap(&mut merge.row, &mut merge.column);
+                        std::mem::swap(&mut merge.width, &mut merge.height);
+                    }
+                    merge
+                })
+                .collect();
+            let index = MergeIndex::new(merges.iter().copied());
+            for n in 1..=180 {
+                let (row, column) = if transpose { (4, n) } else { (n, 4) };
+                assert_eq!(
+                    index.intersects(row, column, 2, 3),
+                    merges.iter().any(|m| m.intersects(row, column, 2, 3))
+                );
+                assert_eq!(
+                    index.covers_child(row, column),
+                    merges
+                        .iter()
+                        .any(|m| m.contains(row, column) && (m.row, m.column) != (row, column))
+                );
+            }
+        }
     }
 }

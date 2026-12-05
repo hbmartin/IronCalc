@@ -6,7 +6,7 @@ use crate::expressions::utils::{is_valid_column_number, is_valid_row};
 use crate::model::CellStructure;
 use crate::{expressions::token::Error, types::*};
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Clone)]
 pub struct WorksheetDimension {
     pub min_row: i32,
     pub max_row: i32,
@@ -68,6 +68,7 @@ impl Worksheet {
         row: i32,
         column: i32,
         cell: Cell,
+        merged: bool,
     ) -> Result<(), String> {
         if let Cell::SpillCell { a: owner, .. } = &cell {
             let available = match self.cell(row, column).as_deref() {
@@ -75,7 +76,7 @@ impl Worksheet {
                 Some(Cell::SpillCell { a, .. }) => a == owner,
                 _ => false,
             };
-            if !available || self.merged_cell_containing(row, column).is_some() {
+            if !available || merged {
                 return Ok(());
             }
         }
@@ -383,62 +384,74 @@ impl Worksheet {
         }
     }
 
-    /// Upgrade missing or legacy CSE children after checking the entire range.
-    /// Populated cells owned by something else disqualify the whole repair.
-    pub(crate) fn repair_cse_children(
-        &mut self,
+    /// A CSE can fill vacant or already owned positions, including legacy
+    /// empty strings. Its declared range alone does not confer ownership.
+    pub(crate) fn cse_can_fill(
+        &self,
         (row, column): (i32, i32),
         (width, height): (i32, i32),
         strings: &[String],
-    ) -> Result<bool, String> {
+    ) -> bool {
         let bottom = row.saturating_add(height);
         let right = column.saturating_add(width);
-        if width < 1 || height < 1 || bottom > LAST_ROW + 1 || right > LAST_COLUMN + 1 {
-            return Ok(false);
-        }
-        if self.merge_intersects_spill_children(row, column, (width, height)) {
-            return Ok(false);
-        }
-        let mut placeholders = Vec::new();
-        for r in row..bottom {
-            for c in column..right {
-                if (r, c) == (row, column) {
-                    continue;
-                }
-                let current = self.cell(r, c);
-                if matches!(current.as_deref(), Some(Cell::SpillCell { a, .. }) if *a == (row,column))
-                {
-                    continue;
-                }
-                if !Self::vacant_cse_child(current.as_deref(), strings) {
-                    return Ok(false);
-                }
-                placeholders.push((r, c, self.get_style(r, c)));
-            }
-        }
-        for (r, c, s) in placeholders {
-            self.update_cell(
-                r,
-                c,
-                Cell::SpillCell {
-                    a: (row, column),
-                    s,
-                    v: SpillValue::Text(String::new()),
-                },
-            )?;
-        }
-        Ok(true)
+        row >= 1
+            && column >= 1
+            && width >= 1
+            && height >= 1
+            && bottom <= LAST_ROW + 1
+            && right <= LAST_COLUMN + 1
+            && !self.is_covered_cell(row, column)
+            && !self.merge_intersects_spill_children(row, column, (width, height))
+            && self
+                .sheet_data
+                .cells_in_rect(row, bottom - 1, column, right - 1)
+                .all(|(r, c, cell)| {
+                    (r, c) == (row, column)
+                        || matches!(&*cell, Cell::SpillCell { a, .. } if *a == (row, column))
+                        || Self::vacant_cse_child(Some(&cell), strings)
+                })
     }
 
-    pub(crate) fn repair_or_retire_cse(
+    pub(crate) fn mark_cse_blocked(&mut self, anchor: (i32, i32), extent: (i32, i32)) {
+        self.clear_spill_children(anchor, extent);
+        if let Some(Cell::ArrayFormula { v, .. }) = self.cell_mut(anchor.0, anchor.1) {
+            *v = FormulaValue::new_error(
+                Error::SPILL,
+                String::new(),
+                "The fixed-size array range is obstructed".into(),
+            );
+        }
+    }
+
+    pub(crate) fn repair_replayed_cse(
         &mut self,
         anchor: (i32, i32),
         extent: (i32, i32),
         strings: &[String],
     ) -> Result<(), String> {
-        if !self.repair_cse_children(anchor, extent, strings)? {
-            self.clear_spill_children(anchor, extent);
-            self.cell_clear_contents(anchor.0, anchor.1)?;
+        if !self.cse_can_fill(anchor, extent, strings) {
+            self.mark_cse_blocked(anchor, extent);
+            return Ok(());
+        }
+        for row in anchor.0..anchor.0 + extent.1 {
+            for column in anchor.1..anchor.1 + extent.0 {
+                if (row, column) == anchor
+                    || matches!(self.cell(row, column).as_deref(),
+                        Some(Cell::SpillCell { a, .. }) if *a == anchor)
+                {
+                    continue;
+                }
+                let s = self.get_style(row, column);
+                self.update_cell(
+                    row,
+                    column,
+                    Cell::SpillCell {
+                        a: anchor,
+                        s,
+                        v: SpillValue::Text(String::new()),
+                    },
+                )?;
+            }
         }
         Ok(())
     }
@@ -465,8 +478,11 @@ impl Worksheet {
         }
         let keep_row_end = row.saturating_add(keep.1);
         let keep_column_end = column.saturating_add(keep.0);
+        if row < 1 || column < 1 || row > last_row || column > last_column {
+            return;
+        }
         let mut columns = Vec::new();
-        for r in row..=last_row {
+        for r in self.sheet_data.populated_rows_between(row, last_row) {
             columns.extend(
                 self.sheet_data
                     .cells_in_row_between(r, column, last_column)
@@ -842,55 +858,9 @@ impl Worksheet {
         Ok(constants::DEFAULT_ROW_HEIGHT)
     }
 
-    /// Calculates dimension of the sheet. This function isn't cheap to calculate.
+    /// Calculates the bounds of the stored cells using row chunk summaries.
     pub fn dimension(&self) -> WorksheetDimension {
-        // FIXME: It's probably better to just track the size as operations happen.
-        if self.sheet_data.is_empty() {
-            return WorksheetDimension {
-                min_row: 1,
-                max_row: 1,
-                min_column: 1,
-                max_column: 1,
-            };
-        }
-
-        let mut row_range: Option<(i32, i32)> = None;
-        let mut column_range: Option<(i32, i32)> = None;
-
-        for (row_index, column_index, _) in self.sheet_data.cells() {
-            row_range = if let Some((current_min, current_max)) = row_range {
-                Some((current_min.min(row_index), current_max.max(row_index)))
-            } else {
-                Some((row_index, row_index))
-            };
-            column_range = if let Some((current_min, current_max)) = column_range {
-                Some((current_min.min(column_index), current_max.max(column_index)))
-            } else {
-                Some((column_index, column_index))
-            };
-        }
-
-        let dimension = if let Some((min_row, max_row)) = row_range {
-            if let Some((min_column, max_column)) = column_range {
-                Some(WorksheetDimension {
-                    min_row,
-                    min_column,
-                    max_row,
-                    max_column,
-                })
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        dimension.unwrap_or(WorksheetDimension {
-            min_row: 1,
-            max_row: 1,
-            min_column: 1,
-            max_column: 1,
-        })
+        self.sheet_data.used_bounds()
     }
 
     /// Returns true if cell is completely empty.
