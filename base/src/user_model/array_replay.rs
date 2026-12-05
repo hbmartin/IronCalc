@@ -201,6 +201,7 @@ pub(super) struct ArrayReplay {
     skipped_styles: HashSet<usize>,
     restore_merges: RefCell<HashMap<u32, MergeIndex>>,
     merge_cse_retirements: Vec<Area>,
+    merge_cse_style_anchors: HashSet<Position>,
     pub(super) remember_array_displacement: bool,
     formulas: HashMap<(u32, i32), String>,
     strings: HashMap<i32, String>,
@@ -709,7 +710,8 @@ impl ArrayReplay {
             for (&sheet, changes) in &merge_changes {
                 for change in changes {
                     let (before, after) = change.in_direction(undo);
-                    replay.plan_merge_cse_retirements(model, sheet, before, after, undo)?;
+                    replay
+                        .plan_merge_cse_retirements(model, sheet, before, after, undo, &writes)?;
                 }
             }
         }
@@ -726,6 +728,10 @@ impl ArrayReplay {
 
     pub(super) fn skips_style(&self, index: usize) -> bool {
         self.skipped_styles.contains(&index)
+    }
+
+    pub(super) fn preserves_merge_anchor_number_format(&self, position: Position) -> bool {
+        self.merge_cse_style_anchors.contains(&position)
     }
 
     pub(super) fn apply_display_delta(
@@ -864,6 +870,7 @@ impl ArrayReplay {
         before: &[MergedCell],
         after: &[MergedCell],
         undo: bool,
+        writes: &Writes<'_>,
     ) -> Result<(), String> {
         let ws = model.workbook.worksheet(sheet)?;
         let mut anchors = ws.sheet_data.array_anchors().peekable();
@@ -873,6 +880,34 @@ impl ArrayReplay {
         let Some(projected) = self.project_merges(model, sheet, before, after, undo)? else {
             return Ok(());
         };
+        let intended = MergeDelta::between(before, after);
+        let projected_set: HashSet<_> = projected.iter().copied().collect();
+        let accepted = intended
+            .added
+            .into_iter()
+            .filter(|merge| projected_set.contains(merge))
+            .chain(
+                intended
+                    .removed
+                    .into_iter()
+                    .filter(|merge| !projected_set.contains(merge)),
+            );
+        for merge in accepted {
+            let position = (sheet, merge.row, merge.column);
+            if writes.index_at(position, false).is_none()
+                && !self.blocks_range(&merge_area(sheet, &merge))
+                && matches!(
+                    ws.cell(merge.row, merge.column).as_deref(),
+                    Some(Cell::ArrayFormula {
+                        kind: ArrayKind::Cse,
+                        r: (1, 1),
+                        ..
+                    })
+                )
+            {
+                self.merge_cse_style_anchors.insert(position);
+            }
+        }
         let added = MergeDelta::between(&ws.merged_cells, &projected).added;
         if added.is_empty() {
             return Ok(());
@@ -918,7 +953,7 @@ impl ArrayReplay {
 
     pub(super) fn retire_cse_for_merges(&self, model: &mut Model<'_>) -> Result<(), String> {
         for area in &self.merge_cse_retirements {
-            let ws = model.workbook.worksheet_mut(area.sheet)?;
+            let ws = model.workbook.worksheet(area.sheet)?;
             let anchor = (area.row, area.column);
             let before = ws
                 .sheet_data
@@ -926,7 +961,7 @@ impl ArrayReplay {
                 .ok_or(MERGE_RESYNC)?;
             // The array's children may have been replaced since the write.
             // Restore only the positions still owned by the same live array.
-            let styles_and_cells = before
+            let mut styles_and_cells = before
                 .cells
                 .keys()
                 .chain(
@@ -945,14 +980,17 @@ impl ArrayReplay {
                         .get(&(row, column))
                         .cloned()
                         .unwrap_or_default();
-                    let style = live.get_style();
-                    cell.set_style(match before.styles.get(&(row, column)) {
-                        Some(&(original, written)) if written == style => original,
-                        _ => style,
-                    });
+                    cell.set_style(live.get_style());
                     Some((row, column, cell))
                 })
                 .collect::<Vec<_>>();
+            for (row, column, cell) in &mut styles_and_cells {
+                if let Some(change) = before.styles.get(&(*row, *column)) {
+                    let style = change.restore(cell.get_style(), &mut model.workbook.styles)?;
+                    cell.set_style(style);
+                }
+            }
+            let ws = model.workbook.worksheet_mut(area.sheet)?;
             ws.clear_spill_children(anchor, before.extent);
             ws.cell_clear_contents(area.row, area.column)?;
             for (row, column, cell) in styles_and_cells {
@@ -1891,10 +1929,10 @@ fn foreign_merge(ws: &Worksheet, area: &Area, expected: Option<&[MergedCell]>) -
     })
 }
 
-struct ReplayPreflight<'a> {
+struct ReplayPreflight<'a, 'diff> {
     formulas: &'a HashMap<(u32, i32), String>,
     strings: &'a HashMap<i32, String>,
-    writes: &'a Writes<'a>,
+    writes: &'a Writes<'diff>,
     merges: &'a Areas<(i32, i32)>,
 }
 
@@ -1911,7 +1949,7 @@ impl CseGroup {
     fn can_replay(
         &self,
         model: &mut Model<'_>,
-        plan: &ReplayPreflight<'_>,
+        plan: &ReplayPreflight<'_, '_>,
         undo: bool,
         replacement_arrays: &mut HashMap<usize, bool>,
         retire: &mut HashSet<Position>,
