@@ -3,16 +3,20 @@ use bitcode::{Decode, Encode};
 use crate::cf_types::{CfRule, Cfvo};
 use crate::constants::{LAST_COLUMN, LAST_ROW};
 use crate::cut_paste::cf_sqref_anchor;
+use crate::display::AxisEdit;
 use crate::expressions::parser::displace::{displaced_node, Displacement};
 use crate::expressions::parser::static_analysis::{run_static_analysis_on_node, StaticResult};
 use crate::expressions::parser::stringify::{to_string_displaced, DisplaceData};
 use crate::expressions::parser::Parser as ExprParser;
-use crate::expressions::types::CellReferenceRC;
+use crate::expressions::types::{Area, CellReferenceRC};
 use crate::expressions::utils;
 use crate::language::get_default_language;
 use crate::locale::get_default_locale;
 use crate::model::{CellStructure, Model};
 use crate::types::{ArrayKind, Cell, FormulaValue, Link, MergedCell, Worksheet};
+
+mod cse_before_image;
+use cse_before_image::CseAxisEdit;
 
 /// A formula that was rewritten when rows or columns were deleted: where its
 /// cell was before the delete and the shared formula it had there. Undoing
@@ -703,7 +707,7 @@ impl<'a> Model<'a> {
                     }
                 }
             }
-            self.set_user_array_formula(
+            self.set_structural_array_formula(
                 sheet,
                 target_row,
                 target_column,
@@ -726,6 +730,30 @@ impl<'a> Model<'a> {
             worksheet.remove_cell(source_row, source_column)?;
         }
         Ok(())
+    }
+
+    fn set_structural_array_formula(
+        &mut self,
+        sheet: u32,
+        row: i32,
+        column: i32,
+        width: i32,
+        height: i32,
+        formula: &str,
+    ) -> Result<(), String> {
+        // The destination is temporary during a structural move. Before-images
+        // follow the source through the full operation.
+        self.set_user_array_formula_with_styles(
+            &Area {
+                sheet,
+                row,
+                column,
+                width,
+                height,
+            },
+            formula,
+            &|model, cell| model.get_style_for_cell(cell.sheet, cell.row, cell.column),
+        )
     }
 
     /// Inserts one or more new columns into the model at the specified index.
@@ -782,6 +810,7 @@ impl<'a> Model<'a> {
             );
         }
         self.reset_dynamic_array_spills(sheet)?;
+        let before_images = self.take_axis_before_images();
         // Move cells
         self.workbook
             .worksheet_mut(sheet)?
@@ -832,6 +861,15 @@ impl<'a> Model<'a> {
                 delta: column_count,
             },
         )?;
+        self.restore_axis_before_images(
+            before_images,
+            CseAxisEdit {
+                sheet,
+                rows: false,
+                start: column,
+                edit: AxisEdit::Insert(column_count),
+            },
+        );
         self.displace_cf_ranges(sheet, &disp);
 
         // In the list of columns:
@@ -925,6 +963,7 @@ impl<'a> Model<'a> {
         }
 
         self.reset_dynamic_array_spills(sheet)?;
+        let before_images = self.take_axis_before_images();
         // first column being deleted
         let column_start = column;
         // last column being deleted
@@ -986,6 +1025,15 @@ impl<'a> Model<'a> {
                 delta: -column_count,
             },
         )?;
+        self.restore_axis_before_images(
+            before_images,
+            CseAxisEdit {
+                sheet,
+                rows: false,
+                start: column,
+                edit: AxisEdit::Delete(column_count),
+            },
+        );
         self.displace_cf_ranges(sheet, &disp);
         let worksheet = &mut self.workbook.worksheet_mut(sheet)?;
 
@@ -1194,6 +1242,7 @@ impl<'a> Model<'a> {
         }
 
         self.reset_dynamic_array_spills(sheet)?;
+        let before_images = self.take_axis_before_images();
         // Move cells
         self.workbook
             .worksheet_mut(sheet)?
@@ -1259,6 +1308,15 @@ impl<'a> Model<'a> {
                 delta: row_count,
             },
         )?;
+        self.restore_axis_before_images(
+            before_images,
+            CseAxisEdit {
+                sheet,
+                rows: true,
+                start: row,
+                edit: AxisEdit::Insert(row_count),
+            },
+        );
         self.displace_cf_ranges(sheet, &disp);
 
         Ok(())
@@ -1318,6 +1376,7 @@ impl<'a> Model<'a> {
         }
 
         self.reset_dynamic_array_spills(sheet)?;
+        let before_images = self.take_axis_before_images();
         // Remove the deleted rows and move up the ones below
         self.workbook
             .worksheet_mut(sheet)?
@@ -1389,6 +1448,15 @@ impl<'a> Model<'a> {
                 delta: -row_count,
             },
         )?;
+        self.restore_axis_before_images(
+            before_images,
+            CseAxisEdit {
+                sheet,
+                rows: true,
+                start: row,
+                edit: AxisEdit::Delete(row_count),
+            },
+        );
         self.displace_cf_ranges(sheet, &disp);
         Ok(displaced)
     }
@@ -1521,7 +1589,7 @@ impl<'a> Model<'a> {
         }
         for (r, value, style_idx, array) in original_cells {
             if let Some(a) = array {
-                self.set_user_array_formula(sheet, r, target_column, a.0, a.1, &value)?;
+                self.set_structural_array_formula(sheet, r, target_column, a.0, a.1, &value)?;
             } else {
                 self.set_user_input(sheet, r, target_column, value)?;
             }
@@ -1648,7 +1716,7 @@ impl<'a> Model<'a> {
         }
         for (c, value, style_idx, array) in original_cells {
             if let Some(array_range) = array {
-                self.set_user_array_formula(
+                self.set_structural_array_formula(
                     sheet,
                     target_row,
                     c,
@@ -1929,6 +1997,7 @@ impl<'a> Model<'a> {
             return Err("Cannot move columns because that would split a merged cell".to_string());
         }
         self.reset_dynamic_array_spills(sheet)?;
+        let before_images = self.take_axis_before_images();
 
         // Merged ranges are remapped wholesale at the end; take them out so the
         // per-column rebuild (which goes through `set_user_input`) does not trip
@@ -1963,6 +2032,18 @@ impl<'a> Model<'a> {
             })
             .collect();
 
+        self.restore_axis_before_images(
+            before_images,
+            CseAxisEdit {
+                sheet,
+                rows: false,
+                start: column,
+                edit: AxisEdit::Move {
+                    count: column_count,
+                    delta,
+                },
+            },
+        );
         Ok(())
     }
 
@@ -2032,6 +2113,7 @@ impl<'a> Model<'a> {
             return Err("Cannot move rows because that would split a merged cell".to_string());
         }
         self.reset_dynamic_array_spills(sheet)?;
+        let before_images = self.take_axis_before_images();
 
         // Merged ranges are remapped wholesale at the end; take them out so the
         // per-row rebuild (which goes through `set_user_input`) does not trip
@@ -2066,6 +2148,18 @@ impl<'a> Model<'a> {
             })
             .collect();
 
+        self.restore_axis_before_images(
+            before_images,
+            CseAxisEdit {
+                sheet,
+                rows: true,
+                start: row,
+                edit: AxisEdit::Move {
+                    count: row_count,
+                    delta,
+                },
+            },
+        );
         Ok(())
     }
 }

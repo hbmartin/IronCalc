@@ -14,6 +14,21 @@ use crate::user_model::common::selected_sheet_after_move;
 use crate::user_model::history::Diff;
 
 impl<'a> UserModel<'a> {
+    fn apply_replay_style(
+        &mut self,
+        (sheet, row, column): (u32, i32, i32),
+        style: &Style,
+        arrays: &ArrayReplay,
+    ) -> Result<(), String> {
+        if arrays.preserves_merge_anchor_number_format((sheet, row, column)) {
+            let mut style = style.clone();
+            style.num_fmt = self.model.get_style_for_cell(sheet, row, column)?.num_fmt;
+            self.model.set_cell_style(sheet, row, column, &style)
+        } else {
+            self.model.set_cell_style(sheet, row, column, style)
+        }
+    }
+
     pub(super) fn apply_undo_diff_list(
         &mut self,
         diff_list: &[Diff],
@@ -228,8 +243,7 @@ impl<'a> UserModel<'a> {
                     name: _,
                 } => {
                     if let Some(old_style) = old_value.as_ref() {
-                        self.model
-                            .set_cell_style(*sheet, *row, *column, old_style)?;
+                        self.apply_replay_style((*sheet, *row, *column), old_style, arrays)?;
                     } else {
                         // The cell had no explicit style before this operation.
                         // If it still holds formula/value content, only reset the style
@@ -246,8 +260,11 @@ impl<'a> UserModel<'a> {
                             .map(|c| !matches!(*c, Cell::EmptyCell { .. }))
                             .unwrap_or(false);
                         if has_content {
-                            self.model
-                                .set_cell_style(*sheet, *row, *column, &Style::default())?;
+                            self.apply_replay_style(
+                                (*sheet, *row, *column),
+                                &Style::default(),
+                                arrays,
+                            )?;
                         } else {
                             let area = Area {
                                 sheet: *sheet,
@@ -876,9 +893,7 @@ impl<'a> UserModel<'a> {
                     column,
                     old_value: _,
                     new_value,
-                } => self
-                    .model
-                    .set_cell_style(*sheet, *row, *column, new_value)?,
+                } => self.apply_replay_style((*sheet, *row, *column), new_value, arrays)?,
                 Diff::ApplyNamedStyle {
                     sheet,
                     row,

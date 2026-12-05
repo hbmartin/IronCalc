@@ -3221,9 +3221,18 @@ impl<'a> Model<'a> {
             return Err("Cannot set an array formula over merged cells".to_string());
         }
         let mut before = if remember_displaced && value.starts_with('=') {
-            self.workbook
-                .worksheet(sheet)?
-                .capture_cse_before_image((row, column), (width, height))
+            let ws = self.workbook.worksheet(sheet)?;
+            if matches!(
+                ws.cell(row, column).as_deref(),
+                Some(Cell::ArrayFormula { kind: ArrayKind::Cse, r, .. }) if *r == (width, height)
+            ) {
+                ws.sheet_data
+                    .cse_before_image(row, column)
+                    .filter(|image| image.extent == (width, height))
+                    .map(|image| image.as_ref().clone())
+            } else {
+                ws.capture_cse_before_image((row, column), (width, height))
+            }
         } else {
             None
         };
@@ -3309,9 +3318,12 @@ impl<'a> Model<'a> {
                 }
                 if let Some(before) = &mut before {
                     let written = self.get_cell_style_index(sheet, row, column)?;
-                    if written != style_index {
-                        before.styles.insert((row, column), (style_index, written));
-                    }
+                    before.record_style(
+                        (row, column),
+                        style_index,
+                        written,
+                        &self.workbook.styles,
+                    )?;
                 }
                 // Fill the area with spill cells pointing at the anchor. Their
                 // placeholder value is never observed: reading a spill cell
@@ -3336,11 +3348,12 @@ impl<'a> Model<'a> {
                                 .get_style_without_quote_prefix(new_style_index_spill)?;
                         }
                         if let Some(before) = &mut before {
-                            if new_style_index_spill != original_style {
-                                before
-                                    .styles
-                                    .insert((r, c), (original_style, new_style_index_spill));
-                            }
+                            before.record_style(
+                                (r, c),
+                                original_style,
+                                new_style_index_spill,
+                                &self.workbook.styles,
+                            )?;
                         }
                         self.workbook.worksheet_mut(sheet)?.update_cell(
                             r,

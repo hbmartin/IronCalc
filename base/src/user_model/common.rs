@@ -499,7 +499,7 @@ impl<'a> UserModel<'a> {
 
     /// This are external diffs that need to be applied to the model
     ///
-    /// Batches with changed locale/timezone transitions are rejected atomically
+    /// Batches with changed locale/timezone/date-system transitions are rejected atomically
     /// while evaluation is paused or enabled iteration settings are invalid at
     /// that transition. Iteration-setting changes alone remain allowed while paused.
     /// Queues containing a clipboard edit that changes merges, an added
@@ -534,10 +534,17 @@ impl<'a> UserModel<'a> {
 
         let queue = bitcode::decode::<Vec<QueueDiffs>>(diff_list_str)
             .map_err(|_| ResyncRequired("Error parsing diff list".into()))?;
-        self.preflight_context_queue(&queue)
-            .map_err(ResyncRequired)?;
         for item in &queue {
             array_replay::validate_wire(&item.list).map_err(ResyncRequired)?;
+        }
+        if self
+            .preflight_context_queue(&queue)
+            .map_err(ResyncRequired)?
+            && self.pause_evaluation
+        {
+            return Err(RetryableConflict(
+                super::display::PAUSED_CONTEXT_CHANGE.into(),
+            ));
         }
         if queue.iter().any(|item| {
             let undo = matches!(item.r#type, DiffType::Undo);

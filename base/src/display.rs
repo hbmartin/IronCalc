@@ -1653,6 +1653,7 @@ impl Model<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum AxisEdit {
     Insert(i32),
     Delete(i32),
