@@ -354,7 +354,7 @@ impl<'a> UserModel<'a> {
         is_cut: bool,
         mut plan: ClipboardPastePlan,
         styles: &crate::units::StyleResolver<'_>,
-    ) -> Result<(), String> {
+    ) -> Result<(Vec<Diff>, Vec<CseMove>), String> {
         let retained_cut = is_cut.then(|| self.model.display_snapshot());
         if let Some(before) = &retained_cut {
             self.model.record_snapshot_links(before);
@@ -996,14 +996,9 @@ impl<'a> UserModel<'a> {
                 }
             });
         }
-        // Selection is validated by the prepared footprint; publish history last.
+        // Selection is validated by the prepared footprint.
         self.set_selected_range(selected_row, selected_column, max_row, max_column)?;
-        if !cse_moves.is_empty() {
-            super::array_replay::record_metadata(&self.model, &mut diff_list, cse_moves)?;
-        }
-        self.push_cell_diffs(diff_list)?;
-        self.evaluate_if_not_paused();
-        Ok(())
+        Ok((diff_list, cse_moves))
     }
 
     pub(super) fn clipboard_cse_sources(
@@ -1196,9 +1191,11 @@ impl<'a> UserModel<'a> {
         let mut old_values: HashMap<(i32, i32), Option<Cell>> = HashMap::new();
         {
             let ws = self.model.workbook.worksheet(sheet)?;
+            let bounds =
+                super::array_replay::CellTextBounds::new(ws, &self.model.workbook.shared_strings);
             for r in area.row..area.row + records.len() as i32 {
                 for c in area.column..area.column + max_width {
-                    old_values.insert((r, c), ws.cell(r, c).map(Cow::into_owned));
+                    old_values.insert((r, c), bounds.snapshot(ws.cell(r, c)));
                 }
             }
         }

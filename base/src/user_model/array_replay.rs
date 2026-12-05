@@ -26,6 +26,19 @@ pub(super) fn has_cut(diffs: &[Diff]) -> bool {
     metadata(diffs).is_some_and(|data| !data.moves.is_empty())
 }
 
+pub(super) fn clipboard_changes_merges(diffs: &[Diff]) -> bool {
+    // Clipboard batches clear the destination as a range. Standalone merges
+    // record individual covered cells and structural edits use equal snapshots.
+    diffs.iter().any(|diff| {
+        matches!(diff, Diff::SetMergedCells { old_value, new_value, .. } if old_value != new_value)
+    }) && diffs.iter().any(|diff| matches!(diff, Diff::RangeClearContents { .. }))
+}
+
+const CSE_CUT_CONFLICT: &str =
+    "CSE cut is blocked by a conflicting edit. Clear the conflict before retrying.";
+const CLIPBOARD_CONFLICT: &str =
+    "Clipboard replay is blocked by a conflicting edit. Clear the conflict before retrying.";
+
 pub(super) fn has_cse_recovery(diffs: &[Diff]) -> bool {
     let Some(data) = metadata(diffs) else {
         return false;
@@ -38,8 +51,8 @@ pub(super) fn has_cse_recovery(diffs: &[Diff]) -> bool {
     !saved_literal_groups(&groups, &Writes::new(diffs), &strings).is_empty()
 }
 pub(super) use payload::{
-    missing_cell_text, record_metadata, validate_portable_snapshot_area, validate_snapshot_area,
-    validate_wire,
+    prepare_clipboard_snapshots, record_metadata, validate_portable_snapshot_area,
+    validate_snapshot_area, validate_wire, CellTextBounds,
 };
 
 type Position = (u32, i32, i32);
@@ -112,6 +125,7 @@ fn saved_literal_groups(
 #[derive(Default)]
 pub(super) struct ArrayReplay {
     structural_merges: HashSet<u32>,
+    recheck_undo_merges: HashSet<(u32, MergedCell)>,
     groups: Vec<CseGroup>,
     single_groups: HashMap<Position, usize>,
     multi_groups: Areas<usize>,
@@ -481,8 +495,16 @@ impl ArrayReplay {
             retire_by_group.push(retire);
         }
 
-        let (merge_writes, mut rejected) =
-            replay.check_merge_additions(model, &merge_changes, &groups, undo)?;
+        let mut recheck_undo_merges = HashSet::new();
+        let (merge_writes, mut rejected) = replay.check_merge_additions(
+            model,
+            &merge_changes,
+            &groups,
+            &writes,
+            &mut recheck_undo_merges,
+            undo,
+        )?;
+        replay.recheck_undo_merges = recheck_undo_merges;
         let mut retire_by_write = Vec::new();
         for (index, area) in &array_writes {
             // The cut preflight already validates both ends as one transaction.
@@ -518,6 +540,14 @@ impl ArrayReplay {
                 .chain(&merge_writes),
             rejected,
         )?;
+        let clipboard = clipboard_changes_merges(diffs);
+        if clipboard && !blocked.is_empty() {
+            return Err(if has_cut(diffs) {
+                CSE_CUT_CONFLICT.into()
+            } else {
+                CLIPBOARD_CONFLICT.into()
+            });
+        }
         if undo
             && groups.iter().any(|g| g.blocked)
             && saved_literal_groups(&groups, &writes, &replay.strings)
@@ -589,6 +619,9 @@ impl ArrayReplay {
         if let Some(data) = data {
             replay.check_moves(model, &writes, data, undo)?;
         }
+        if clipboard && !has_cut(diffs) && replay.writes_foreign_cse(model, &writes, undo)? {
+            return Err(CLIPBOARD_CONFLICT.into());
+        }
         Ok(replay)
     }
 
@@ -642,23 +675,40 @@ impl ArrayReplay {
         model: &Model<'_>,
         changes: &HashMap<u32, Vec<MergeChange<'_>>>,
         groups: &[CseGroup],
+        writes: &Writes<'_>,
+        recheck_undo_merges: &mut HashSet<(u32, MergedCell)>,
         undo: bool,
     ) -> Result<(Vec<Area>, Vec<Area>), String> {
         let mut written = Vec::new();
         let mut rejected = Vec::new();
+        let moved_destinations: HashMap<_, _> = if undo && !changes.is_empty() {
+            writes
+                .moved_formulas
+                .iter()
+                .filter_map(|(&index, &text)| {
+                    let area = footprint(writes.diffs.get(index)?)?;
+                    Some((
+                        (area.sheet, area.row, area.column),
+                        (index, text, (area.width, area.height)),
+                    ))
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
         for (&sheet, changes) in changes {
             let ws = model.workbook.worksheet(sheet)?;
             let mut deltas: Vec<_> = changes
                 .iter()
                 .map(|change| {
                     let (before, after) = change.in_direction(undo);
-                    MergeDelta::between(before, after)
+                    (change.index, MergeDelta::between(before, after))
                 })
                 .collect();
             if undo {
                 deltas.reverse();
             }
-            let foreign = if deltas.iter().any(|delta| !delta.added.is_empty()) {
+            let foreign = if deltas.iter().any(|(_, delta)| !delta.added.is_empty()) {
                 let known: HashSet<_> = groups
                     .iter()
                     .filter(|g| g.area.sheet == sheet && g.matches_anchor(ws, &self.formulas))
@@ -673,7 +723,7 @@ impl ArrayReplay {
                 Areas::default()
             };
             let mut merges = ws.merged_cells.clone();
-            for delta in deltas {
+            for (index, delta) in deltas {
                 merges.retain(|m| !delta.removed.contains(m));
                 for merge in delta.added {
                     let area = merge_area(sheet, &merge);
@@ -681,7 +731,22 @@ impl ArrayReplay {
                         *m != merge
                             && m.intersects(merge.row, merge.column, merge.width, merge.height)
                     }) || foreign.any(&area, &mut |&(row, column, w, h)| {
-                        (row, column, w, h) != (merge.row, merge.column, 1, 1)
+                        if (row, column, w, h) == (merge.row, merge.column, 1, 1) {
+                            return false;
+                        }
+                        if moved_destinations.get(&(sheet, row, column)).is_some_and(
+                            |&(write, text, extent)| {
+                                // Undo walks backwards. Only the recorded
+                                // destination write can remove this live array.
+                                write > index
+                                    && extent == (w, h)
+                                    && cse_matches(ws, (row, column), (w, h), text)
+                            },
+                        ) {
+                            recheck_undo_merges.insert((sheet, merge));
+                            return false;
+                        }
+                        true
                     });
                     if conflicts {
                         rejected.push(copy_area(&area));
@@ -725,6 +790,23 @@ impl ArrayReplay {
             return Ok((undo && self.structural_merges.contains(&sheet)).then(|| after.to_vec()));
         }
         let ws = model.workbook.worksheet(sheet)?;
+        if undo {
+            let recheck = after.iter().filter(|&merge| {
+                self.recheck_undo_merges.contains(&(sheet, *merge)) && !before.contains(merge)
+            });
+            for merge in recheck {
+                // The inverse writes have now run, including any snapshots
+                // between the cut write and restoration of this merge.
+                if ws.sheet_data.array_anchors().any(|anchor| {
+                    let (w, h) = anchor.extent;
+                    anchor.kind == ArrayKind::Cse
+                        && (anchor.row, anchor.column, w, h) != (merge.row, merge.column, 1, 1)
+                        && merge.intersects(anchor.row, anchor.column, w, h)
+                }) {
+                    return Err(CSE_CUT_CONFLICT.into());
+                }
+            }
+        }
         let mut merges = ws.merged_cells.clone();
         apply_merge_delta(&mut merges, before, after, |m| {
             self.blocks_range(&merge_area(sheet, m))
@@ -1007,10 +1089,7 @@ impl ArrayReplay {
         if data.moves.is_empty() {
             return Ok(());
         }
-        let blocked = || {
-            "CSE cut is blocked by a conflicting edit. Clear the conflict before retrying."
-                .to_owned()
-        };
+        let blocked = || CSE_CUT_CONFLICT.to_owned();
         if !self.blocked.0.is_empty() {
             return Err(blocked());
         }

@@ -1,4 +1,7 @@
-use std::collections::{hash_map::Entry, HashMap, HashSet};
+use std::{
+    borrow::Cow,
+    collections::{hash_map::Entry, HashMap, HashSet},
+};
 
 use super::{footprint, valid_extent};
 use crate::user_model::{
@@ -43,15 +46,9 @@ pub(in crate::user_model) fn record_metadata(
         // An ordinary overwrite can repair a cell that has nothing to
         // recover. Keep its style in history without reintroducing a bad index.
         for diff in diffs {
-            diff.map_old_cells(|sheet, cell| {
-                if model
-                    .workbook
-                    .worksheet(sheet)
-                    .is_ok_and(|ws| missing_cell_text(ws, &model.workbook.shared_strings, cell))
-                {
-                    *cell = Cell::EmptyCell {
-                        s: cell.get_style(),
-                    };
+            diff.map_old_cells(|sheet, _, _, cell| {
+                if let Ok(ws) = model.workbook.worksheet(sheet) {
+                    CellTextBounds::new(ws, &model.workbook.shared_strings).normalize(cell);
                 }
             });
         }
@@ -105,6 +102,44 @@ pub(in crate::user_model) fn record_metadata(
     Ok(())
 }
 
+pub(in crate::user_model) fn prepare_clipboard_snapshots(
+    original: &Model<'_>,
+    diffs: &mut [Diff],
+    has_moves: bool,
+) -> Result<(), String> {
+    let portable = has_moves || needs_metadata(diffs);
+    let mut invalid = false;
+    for diff in diffs {
+        diff.map_old_cells(|sheet, row, column, cell| {
+            let Ok(ws) = original.workbook.worksheet(sheet) else {
+                return;
+            };
+            let bounds = CellTextBounds::new(ws, &original.workbook.shared_strings);
+            // The stage may intern text before it captures a later source
+            // clear. Check the original cell at that position too: a newly
+            // written intermediate value can legitimately use a new index.
+            if !bounds.missing(cell)
+                || !ws.cell(row, column).is_some_and(|before| {
+                    matches!((&*before, &*cell),
+                        (Cell::SharedString { si: old, .. }, Cell::SharedString { si, .. }) if old == si)
+                        || cell.get_formula().is_some_and(|f| before.get_formula() == Some(f))
+                })
+            {
+                return;
+            }
+            if portable {
+                invalid = true;
+            } else {
+                bounds.normalize(cell);
+            }
+        });
+    }
+    if invalid {
+        return Err("Cannot record array replay metadata for a missing formula or string".into());
+    }
+    Ok(())
+}
+
 pub(in crate::user_model) fn validate_snapshot_area(
     model: &Model<'_>,
     area: &Area,
@@ -132,6 +167,7 @@ fn validate_capture_area(model: &Model<'_>, area: &Area, portable: bool) -> Resu
             area.column + area.width - 1,
         )
     };
+    let bounds = CellTextBounds::new(ws, &model.workbook.shared_strings);
     if (portable
         || cells().any(|(_, _, cell)| {
             matches!(
@@ -142,21 +178,48 @@ fn validate_capture_area(model: &Model<'_>, area: &Area, portable: bool) -> Resu
                 }
             )
         }))
-        && cells().any(|(_, _, cell)| missing_cell_text(ws, &model.workbook.shared_strings, &cell))
+        && cells().any(|(_, _, cell)| bounds.missing(&cell))
     {
         return Err("Cannot record array replay metadata for a missing formula or string".into());
     }
     Ok(())
 }
 
-pub(in crate::user_model) fn missing_cell_text(
-    ws: &Worksheet,
-    strings: &[String],
-    cell: &Cell,
-) -> bool {
-    cell.get_formula()
-        .is_some_and(|f| ws.shared_formulas.get(f as usize).is_none())
-        || matches!(cell, Cell::SharedString { si, .. } if strings.get(*si as usize).is_none())
+#[derive(Clone, Copy)]
+pub(in crate::user_model) struct CellTextBounds {
+    formulas: usize,
+    strings: usize,
+}
+
+impl CellTextBounds {
+    pub(in crate::user_model) fn new(ws: &Worksheet, strings: &[String]) -> Self {
+        Self {
+            formulas: ws.shared_formulas.len(),
+            strings: strings.len(),
+        }
+    }
+
+    pub(in crate::user_model) fn missing(self, cell: &Cell) -> bool {
+        cell.get_formula()
+            .is_some_and(|f| f as usize >= self.formulas)
+            || matches!(cell, Cell::SharedString { si, .. } if *si as usize >= self.strings)
+    }
+
+    pub(in crate::user_model) fn normalize(self, cell: &mut Cell) {
+        if self.missing(cell) {
+            *cell = Cell::EmptyCell {
+                s: cell.get_style(),
+            };
+        }
+    }
+
+    pub(in crate::user_model) fn snapshot(self, cell: Option<Cow<'_, Cell>>) -> Option<Cell> {
+        cell.map(|cell| {
+            let mut cell = cell.into_owned();
+            self.normalize(&mut cell);
+            cell
+        })
+    }
 }
 
 pub(super) fn metadata(diffs: &[Diff]) -> Option<&CseReplayMetadata> {

@@ -202,7 +202,7 @@ impl<'a> UserModel<'a> {
         staged.pause_evaluation = true;
         let mut scope = crate::display::DisplayEditGuard::new(&mut staged);
         scope.target().model.start_display_journal();
-        scope.target().paste_from_clipboard_in_display_edit(
+        let (mut diffs, moves) = scope.target().paste_from_clipboard_in_display_edit(
             source_sheet,
             source_range,
             clipboard,
@@ -217,6 +217,13 @@ impl<'a> UserModel<'a> {
                 model.get_style_for_cell(cell.sheet, cell.row, cell.column)
             },
         )?;
+        super::array_replay::prepare_clipboard_snapshots(
+            &self.model,
+            &mut diffs,
+            !moves.is_empty(),
+        )?;
+        super::array_replay::record_metadata(&scope.target().model, &mut diffs, moves)?;
+        scope.target().push_diff_list(diffs);
         #[cfg(test)]
         if let Some(hook) = self.model.evaluation.display.paste_hook {
             hook(&mut scope.target().model);

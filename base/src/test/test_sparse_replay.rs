@@ -2475,6 +2475,180 @@ fn cut_undo_accepts_a_dependent_array_rewritten_by_the_cut() {
 }
 
 #[test]
+fn merge_changing_clipboard_replay_rejects_the_entire_packet_and_retries() {
+    let link = Link::External {
+        target: "https://example.com/source".into(),
+        tooltip: None,
+    };
+    for (destination_sheet, cut) in [(0, true), (1, true), (0, false)] {
+        let mut source = UserModel::from_model(new_empty_model());
+        source.new_sheet().unwrap();
+        source.set_user_input(0, 1, 1, "source").unwrap();
+        source.set_user_input(0, 10, 1, "prefix").unwrap();
+        source.set_cell_link(0, 1, 1, link.clone(), None).unwrap();
+        source
+            .update_range_style(&area(1, 1, 1, 1), "font.b", "true")
+            .unwrap();
+        source.merge_cells(&area(1, 1, 2, 1)).unwrap();
+        source
+            .set_user_input(destination_sheet, 1, 4, "old destination")
+            .unwrap();
+        source.flush_send_queue();
+        let mut peer = replay_peer(&source);
+        peer.set_user_array_formula(destination_sheet, 1, 5, 2, 1, "={7,8}")
+            .unwrap();
+
+        source.insert_rows(0, 9, 1).unwrap();
+        source.set_selected_sheet(0).unwrap();
+        source.set_selected_cell(1, 1).unwrap();
+        source.set_selected_range(1, 1, 1, 2).unwrap();
+        let clip = source.copy_to_clipboard().unwrap();
+        source.set_selected_sheet(destination_sheet).unwrap();
+        source.set_selected_cell(1, 4).unwrap();
+        source
+            .paste_from_clipboard(0, clip.range, &clip.data, cut)
+            .unwrap();
+        let packet = source.flush_send_queue();
+
+        let before = peer.to_bytes();
+        let history = peer.history.undo_stack.len();
+        let pending = bitcode::encode(&peer.history.undo_stack.last().unwrap().diffs);
+        assert!(peer
+            .apply_external_diffs(&packet)
+            .unwrap_err()
+            .contains("Clipboard replay is blocked"));
+        assert_eq!(peer.to_bytes(), before);
+        assert_eq!(peer.history.undo_stack.len(), history);
+        let queued = bitcode::decode::<Vec<QueueDiffs>>(&peer.flush_send_queue()).unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(bitcode::encode(&queued[0].list), pending);
+
+        let mut blocker = area(1, 5, 2, 1);
+        blocker.sheet = destination_sheet;
+        peer.range_clear_contents(&blocker).unwrap();
+        peer.apply_external_diffs(&packet).unwrap();
+        assert_eq!(value(&peer, 10, 1), "");
+        assert_eq!(value(&peer, 11, 1), "prefix");
+        assert_eq!(value(&peer, 12, 1), "");
+        assert_eq!(value(&peer, 1, 1), if cut { "" } else { "source" });
+        assert_eq!(
+            peer.get_cell_link(0, 1, 1).unwrap(),
+            (!cut).then(|| link.clone())
+        );
+        assert_eq!(
+            peer.get_cell_content(destination_sheet, 1, 4).unwrap(),
+            "source"
+        );
+        assert_eq!(
+            peer.get_cell_link(destination_sheet, 1, 4).unwrap(),
+            Some(link.clone())
+        );
+        assert!(peer.get_cell_style(destination_sheet, 1, 4).unwrap().font.b);
+        assert!(peer
+            .get_merged_cells(destination_sheet)
+            .unwrap()
+            .iter()
+            .any(|merge| merge.column == 4 && merge.width == 2));
+        assert_eq!(
+            peer.get_merged_cells(0)
+                .unwrap()
+                .iter()
+                .any(|merge| merge.column == 1),
+            !cut
+        );
+
+        if cut {
+            source.undo().unwrap();
+            source.flush_send_queue();
+            let mut other = replay_peer(&source);
+            other
+                .set_user_array_formula(destination_sheet, 1, 5, 2, 1, "={7,8}")
+                .unwrap();
+            source
+                .apply_external_diffs(&other.flush_send_queue())
+                .unwrap();
+            let before = source.to_bytes();
+            assert!(source
+                .redo()
+                .unwrap_err()
+                .contains("Clipboard replay is blocked"));
+            assert_eq!(source.to_bytes(), before);
+            assert!(source.can_redo());
+            assert_eq!(
+                source.flush_send_queue(),
+                bitcode::encode(&Vec::<QueueDiffs>::new())
+            );
+        }
+    }
+}
+
+#[test]
+fn cse_cut_undo_restores_the_destination_merge_and_rejects_a_replacement_array() {
+    for paused in [false, true] {
+        let mut source = UserModel::from_model(new_empty_model());
+        source
+            .set_user_array_formula(0, 1, 1, 2, 1, "={1,2}")
+            .unwrap();
+        source.set_user_input(0, 1, 4, "original").unwrap();
+        source.merge_cells(&area(1, 4, 2, 1)).unwrap();
+        let original_merges = source.get_merged_cells(0).unwrap().to_vec();
+        source.flush_send_queue();
+        let mut peer = replay_peer(&source);
+        if paused {
+            source.pause_evaluation();
+            peer.pause_evaluation();
+        }
+        source.set_selected_cell(1, 1).unwrap();
+        source.set_selected_range(1, 1, 1, 2).unwrap();
+        let clip = source.copy_to_clipboard().unwrap();
+        source.set_selected_cell(1, 4).unwrap();
+        source
+            .paste_from_clipboard(0, clip.range, &clip.data, true)
+            .unwrap();
+        peer.apply_external_diffs(&source.flush_send_queue())
+            .unwrap();
+        source.undo().unwrap();
+        let inverse = source.flush_send_queue();
+        peer.apply_external_diffs(&inverse).unwrap();
+        for model in [&source, &peer] {
+            assert_eq!(model.get_cell_content(0, 1, 1).unwrap(), "={1,2}");
+            assert_eq!(value(model, 1, 4), "original");
+            assert_eq!(model.get_merged_cells(0).unwrap(), original_merges);
+            assert_spill_owners(model);
+        }
+        source.redo().unwrap();
+        peer.apply_external_diffs(&source.flush_send_queue())
+            .unwrap();
+        for model in [&source, &peer] {
+            assert_eq!(model.get_cell_content(0, 1, 1).unwrap(), "");
+            assert_eq!(model.get_cell_content(0, 1, 4).unwrap(), "={1,2}");
+            assert!(model.get_merged_cells(0).unwrap().is_empty());
+        }
+
+        peer.set_user_array_formula(0, 1, 4, 2, 1, "={3,4}")
+            .unwrap();
+        source
+            .apply_external_diffs(&peer.flush_send_queue())
+            .unwrap();
+        let peer_before = peer.to_bytes();
+        assert!(peer
+            .apply_external_diffs(&inverse)
+            .unwrap_err()
+            .contains("CSE cut is blocked"));
+        assert_eq!(peer.to_bytes(), peer_before);
+        let source_before = source.to_bytes();
+        assert!(source.undo().unwrap_err().contains("CSE cut is blocked"));
+        assert_eq!(source.to_bytes(), source_before);
+        assert!(source.can_undo());
+        assert!(!source.can_redo());
+        assert_eq!(
+            source.flush_send_queue(),
+            bitcode::encode(&Vec::<QueueDiffs>::new())
+        );
+    }
+}
+
+#[test]
 fn unrelated_unmerge_does_not_resurrect_a_stale_merge() {
     let mut source = UserModel::from_model(new_empty_model());
     let unrelated = area(2, 5, 3, 1);
@@ -2558,6 +2732,38 @@ fn malformed_clear_snapshots_are_rejected_before_the_queue_prefix() {
 }
 
 #[test]
+fn cse_recovery_keeps_spill_children_written_during_its_evaluation() {
+    for formula in ["=SEQUENCE(1,3,B2*10)", "=SUM(B2)*10", "=B2/0"] {
+        let mut raw = new_empty_model();
+        raw._set("A1", "=SEQUENCE(2,1,A3)");
+        raw._set("B2", "=SEQUENCE(2)");
+        raw.set_user_array_formula(0, 3, 1, 3, 1, formula).unwrap();
+        raw.workbook.worksheets[0]
+            .set_cell_with_number(3, 3, 99.0, 0)
+            .unwrap();
+        let mut model = UserModel::from_model(raw);
+        model.pause_evaluation();
+        model.range_clear_contents(&area(3, 1, 3, 1)).unwrap();
+        model.undo().unwrap();
+        assert_eq!(value(&model, 3, 1), "#SPILL!");
+        assert_eq!(value(&model, 3, 2), "");
+        assert_eq!(value(&model, 3, 3), "99");
+        model.set_user_input(0, 3, 3, "").unwrap();
+        model.evaluate();
+        assert_eq!(value(&model, 3, 1), "#SPILL!", "{formula}");
+        assert_eq!(model.get_cell_content(0, 3, 1).unwrap(), formula);
+        assert_eq!(value(&model, 3, 2), "2", "{formula}");
+        assert!(
+            matches!(
+                model.model.workbook.worksheets[0].cell(3, 2).as_deref(),
+                Some(Cell::SpillCell { a: (2, 2), .. })
+            ),
+            "{formula}"
+        );
+    }
+}
+
+#[test]
 fn ordinary_overwrite_and_clear_can_repair_dangling_indexes() {
     let mut raw = new_empty_model();
     let ws = raw.workbook.worksheet_mut(0).unwrap();
@@ -2573,6 +2779,189 @@ fn ordinary_overwrite_and_clear_can_repair_dangling_indexes() {
     source.undo().unwrap();
     source.evaluate();
     assert_eq!(value(&source, 2, 1), "");
+}
+
+#[test]
+fn overwrite_captures_dangling_indexes_before_interning_the_replacement() {
+    for formula in [false, true] {
+        let mut raw = new_empty_model();
+        let mut style = raw.get_style_for_cell(0, 1, 1).unwrap();
+        style.font.b = true;
+        raw.set_cell_style(0, 1, 1, &style).unwrap();
+        let string_index = raw.workbook.shared_strings.len() as i32;
+        let ws = raw.workbook.worksheet_mut(0).unwrap();
+        let style_index = ws.get_style(1, 1);
+        if formula {
+            ws.set_cell_with_formula(1, 1, ws.shared_formulas.len() as i32, style_index)
+                .unwrap();
+        } else {
+            ws.set_cell_with_string(1, 1, string_index, style_index)
+                .unwrap();
+        }
+        let mut source = UserModel::from_model(raw);
+        let mut peer = replay_peer(&source);
+        source.pause_evaluation();
+        peer.pause_evaluation();
+        let replacement = if formula { "=41+1" } else { "replacement" };
+        source.set_user_input(0, 1, 1, replacement).unwrap();
+        peer.apply_external_diffs(&source.flush_send_queue())
+            .unwrap();
+        source.undo().unwrap();
+        peer.apply_external_diffs(&source.flush_send_queue())
+            .unwrap();
+        for model in [&source, &peer] {
+            assert_eq!(model.get_cell_content(0, 1, 1).unwrap(), "");
+            assert!(model.get_cell_style(0, 1, 1).unwrap().font.b);
+        }
+    }
+}
+
+#[test]
+fn paste_and_autofill_remember_dangling_indexes_across_multiple_writes() {
+    let mut raw = new_empty_model();
+    let missing = raw.workbook.shared_strings.len() as i32;
+    raw.workbook.worksheets[0]
+        .set_cell_with_string(1, 2, missing, 0)
+        .unwrap();
+    let mut model = UserModel::from_model(raw);
+    model.pause_evaluation();
+    model
+        .paste_csv_string(&area(1, 1, 2, 1), "first\tsecond")
+        .unwrap();
+    model.undo().unwrap();
+    assert_eq!(value(&model, 1, 2), "");
+
+    // Clipboard data can come from another workbook and intern new text.
+    let mut clipboard = UserModel::from_model(new_empty_model());
+    clipboard.set_user_input(0, 1, 1, "new text").unwrap();
+    let clip = clipboard.copy_to_clipboard().unwrap();
+    let mut raw = new_empty_model();
+    let missing = raw.workbook.shared_strings.len() as i32;
+    raw.workbook.worksheets[0]
+        .set_cell_with_string(1, 2, missing, 0)
+        .unwrap();
+    let mut model = UserModel::from_model(raw);
+    model.set_selected_cell(1, 2).unwrap();
+    model
+        .paste_from_clipboard(0, clip.range, &clip.data, false)
+        .unwrap();
+    model.undo().unwrap();
+    assert_eq!(value(&model, 1, 2), "");
+
+    let mut raw = new_empty_model();
+    raw._set("A1", "Monday");
+    raw._set("A2", "Tuesday");
+    let missing = raw.workbook.shared_strings.len() as i32;
+    raw.workbook.worksheets[0]
+        .set_cell_with_string(4, 1, missing, 0)
+        .unwrap();
+    let mut model = UserModel::from_model(raw);
+    model.pause_evaluation();
+    model.auto_fill_rows(&area(1, 1, 1, 2), 4).unwrap();
+    assert_eq!(value(&model, 3, 1), "Wednesday");
+    assert_eq!(value(&model, 4, 1), "Thursday");
+    model.undo().unwrap();
+    assert_eq!(value(&model, 4, 1), "");
+}
+
+#[test]
+fn cse_cut_rejects_a_dangling_snapshot_even_if_the_stage_interns_that_index() {
+    let mut clipboard = UserModel::from_model(new_empty_model());
+    clipboard
+        .set_user_array_formula(0, 1, 1, 2, 1, "={1,2}")
+        .unwrap();
+    clipboard.set_user_input(0, 1, 3, "new text").unwrap();
+    clipboard.set_selected_range(1, 1, 1, 3).unwrap();
+    let clip = clipboard.copy_to_clipboard().unwrap();
+
+    let mut raw = new_empty_model();
+    raw.set_user_array_formula(0, 1, 1, 2, 1, "={1,2}").unwrap();
+    raw.evaluate_headless();
+    let missing = raw.workbook.shared_strings.len() as i32;
+    raw.workbook.worksheets[0]
+        .set_cell_with_string(1, 3, missing, 0)
+        .unwrap();
+    let mut model = UserModel::from_model(raw);
+    model.pause_evaluation();
+    model.set_selected_cell(4, 1).unwrap();
+    let before = model.to_bytes();
+    let error = model
+        .paste_from_clipboard(0, clip.range, &clip.data, true)
+        .unwrap_err();
+    assert!(error.contains("missing formula or string"), "{error}");
+    assert_eq!(model.to_bytes(), before);
+    assert!(!model.can_undo());
+    assert_eq!(
+        model.flush_send_queue(),
+        bitcode::encode(&Vec::<QueueDiffs>::new())
+    );
+}
+
+#[test]
+fn hyperlink_replay_preserves_the_requested_target_with_empty_and_url_labels() {
+    let target = Link::Internal {
+        location: "Sheet1!B2".into(),
+        tooltip: None,
+    };
+    let different = Link::Internal {
+        location: "Sheet1!C3".into(),
+        tooltip: None,
+    };
+    for (damaged, label, previous) in [
+        (true, "", None),
+        (false, "", Some(target.clone())),
+        (false, "", Some(different)),
+        (false, "https://example.com/label", None),
+    ] {
+        let mut raw = new_empty_model();
+        if damaged {
+            let missing = raw.workbook.shared_strings.len() as i32;
+            raw.workbook.worksheets[0]
+                .set_cell_with_string(1, 1, missing, 0)
+                .unwrap();
+        } else {
+            raw._set("A1", "old label");
+        }
+        if let Some(link) = &previous {
+            raw.set_cell_link(0, 1, 1, link.clone()).unwrap();
+        }
+        let mut source = UserModel::from_model(raw);
+        let mut peer = replay_peer(&source);
+        source.pause_evaluation();
+        peer.pause_evaluation();
+        source
+            .set_cell_link(0, 1, 1, target.clone(), Some(label))
+            .unwrap();
+        peer.apply_external_diffs(&source.flush_send_queue())
+            .unwrap();
+        for model in [&source, &peer] {
+            assert_eq!(model.get_cell_link(0, 1, 1).unwrap(), Some(target.clone()));
+            assert_eq!(value(model, 1, 1), label);
+        }
+        source
+            .set_cell_link(0, 1, 1, target.clone(), Some(label))
+            .unwrap();
+        assert_eq!(
+            source.flush_send_queue(),
+            bitcode::encode(&Vec::<QueueDiffs>::new())
+        );
+
+        source.undo().unwrap();
+        peer.apply_external_diffs(&source.flush_send_queue())
+            .unwrap();
+        for model in [&source, &peer] {
+            assert_eq!(model.get_cell_link(0, 1, 1).unwrap(), previous);
+            assert_eq!(value(model, 1, 1), if damaged { "" } else { "old label" });
+            assert!(!model.get_cell_style(0, 1, 1).unwrap().font.u);
+        }
+        source.redo().unwrap();
+        peer.apply_external_diffs(&source.flush_send_queue())
+            .unwrap();
+        for model in [&source, &peer] {
+            assert_eq!(model.get_cell_link(0, 1, 1).unwrap(), Some(target.clone()));
+            assert_eq!(value(model, 1, 1), label);
+        }
+    }
 }
 
 #[test]

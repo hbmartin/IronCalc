@@ -233,10 +233,10 @@ fn bounded_reference(model: &Model<'_>, node: &Node, cell: Key) -> Option<Ref> {
             ParsedDefinedName::CellReference(c) => Some(Ref::Cell(c.sheet, c.row, c.column)),
             ParsedDefinedName::RangeReference(range) => Some(Ref::Range(
                 range.left.sheet,
-                range.left.row,
-                range.left.column,
-                range.right.row,
-                range.right.column,
+                range.left.row.min(range.right.row),
+                range.left.column.min(range.right.column),
+                range.left.row.max(range.right.row),
+                range.left.column.max(range.right.column),
             )),
             _ => None,
         };

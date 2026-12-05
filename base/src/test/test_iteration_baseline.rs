@@ -502,6 +502,47 @@ fn open_criteria_ranges_refresh_when_another_column_extends_the_used_area() {
 }
 
 #[test]
+fn reversed_stored_named_ranges_recalculate_on_edits_to_either_axis() {
+    for (stored, formula, other_input, edited) in [
+        ("Sheet1!$B$1:$A$1", "=COUNTIF(Inputs,1)", "B1", A1),
+        ("Sheet1!$A$2:$A$1", "=COUNTIFS(Inputs,1)", "A2", A1),
+        ("Sheet1!$B$2:$A$1", "=COUNTIFS(Inputs,1)", "B2", A1),
+    ] {
+        // Load the stored endpoints directly. The name editor normalizes
+        // endpoints before it writes them to the workbook.
+        let mut workbook = new_empty_model().workbook;
+        workbook.defined_names.push(crate::types::DefinedName {
+            name: "Inputs".into(),
+            formula: stored.into(),
+            sheet_id: None,
+            hidden: false,
+            comment: String::new(),
+        });
+        let mut model = Model::from_workbook(workbook, "en").unwrap();
+        model._set("A1", "1");
+        model._set(other_input, "1");
+        model._set("D1", formula);
+        model.calculate().check().unwrap();
+        assert_eq!(model._get_text("D1"), "2");
+
+        let mut full = model.fork_evaluation_session().unwrap();
+        for worker in [&mut model, &mut full] {
+            worker._set("A1", "0");
+        }
+        assert!(
+            matches!(
+                path(&mut model, &[edited]),
+                CalculationPath::Incremental { recomputed: 1, .. }
+            ),
+            "{stored}"
+        );
+        full.calculate().check().unwrap();
+        assert_eq!(model._get_text("D1"), "1", "{stored}");
+        assert_matches_full(&model, &full, stored);
+    }
+}
+
+#[test]
 fn bounded_name_lambda_and_spill_reads_reuse_an_unrelated_cycle() {
     for formula in [
         "=Rate*B1",

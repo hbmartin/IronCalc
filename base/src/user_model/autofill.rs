@@ -441,6 +441,10 @@ impl<'a> UserModel<'a> {
                 height: fill_row_end - fill_row_start + 1,
             },
         )?;
+        let text_bounds = super::array_replay::CellTextBounds::new(
+            self.model.workbook.worksheet(sheet)?,
+            &self.model.workbook.shared_strings,
+        );
         let saved_cse = self.collect_and_clear_cse_in_fill_target(
             sheet,
             fill_row_start,
@@ -482,7 +486,7 @@ impl<'a> UserModel<'a> {
                         .workbook
                         .worksheet(sheet)
                         .ok()
-                        .and_then(|ws| ws.cell(row, column).map(Cow::into_owned))
+                        .and_then(|ws| text_bounds.snapshot(ws.cell(row, column)))
                 });
 
                 let source_row = anchor_row + index;
@@ -639,6 +643,10 @@ impl<'a> UserModel<'a> {
                 height,
             },
         )?;
+        let text_bounds = super::array_replay::CellTextBounds::new(
+            self.model.workbook.worksheet(sheet)?,
+            &self.model.workbook.shared_strings,
+        );
         let saved_cse = self.collect_and_clear_cse_in_fill_target(
             sheet,
             row1,
@@ -681,7 +689,7 @@ impl<'a> UserModel<'a> {
                         .workbook
                         .worksheet(sheet)
                         .ok()
-                        .and_then(|ws| ws.cell(row, column).map(Cow::into_owned))
+                        .and_then(|ws| text_bounds.snapshot(ws.cell(row, column)))
                 });
 
                 let source_column = anchor_column + index;
