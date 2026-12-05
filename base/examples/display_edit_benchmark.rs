@@ -4,6 +4,7 @@
 //! Pass -- --merge-replay for operation, spill size, merge count, sample, undo
 //! ns, and redo ns. Add a sample number to run only that sample.
 //! Pass -- --cse-replay for median paused replay time for single-cell arrays.
+//! Pass -- --paste-history for median CSV paste undo and redo time by history size.
 #![allow(clippy::unwrap_used, clippy::print_stdout)]
 use ironcalc_base::{expressions::types::Area, types::MergedCell, ClipboardData, Model, UserModel};
 use std::{
@@ -194,6 +195,52 @@ fn populated(rows: i32) -> UserModel<'static> {
     model.pause_evaluation();
     model
 }
+
+fn paste_history() {
+    const SAMPLES: usize = 31;
+    let area = Area {
+        sheet: 0,
+        row: 1,
+        column: 1,
+        width: 2,
+        height: 1,
+    };
+    println!("older_edits,median_undo_ns,median_redo_ns");
+    for older_edits in [0, 1_000, 10_000] {
+        let mut raw = Model::new_empty("paste history", "en", "UTC", "en").unwrap();
+        raw.set_user_input(0, 1, 1, "original".into()).unwrap();
+        raw.update_cell_with_number(0, 1, 26, 0.0).unwrap();
+        raw.merge_cells(&area).unwrap();
+        let mut model = UserModel::from_model(raw);
+        model.pause_evaluation();
+        // End with the same workbook and vary only the retained history.
+        for edit in 0..older_edits {
+            model
+                .set_user_input(0, 1, 26, if edit % 2 == 0 { "1" } else { "0" })
+                .unwrap();
+        }
+        model.paste_csv_string(&area, "1\t2").unwrap();
+        model.flush_send_queue();
+        let mut undo = Vec::with_capacity(SAMPLES);
+        let mut redo = Vec::with_capacity(SAMPLES);
+        for _ in 0..SAMPLES {
+            let start = Instant::now();
+            model.undo().unwrap();
+            undo.push(start.elapsed().as_nanos());
+            assert_eq!(model.get_merged_cells(0).unwrap().len(), 1);
+            model.flush_send_queue();
+            let start = Instant::now();
+            model.redo().unwrap();
+            redo.push(start.elapsed().as_nanos());
+            assert!(model.get_merged_cells(0).unwrap().is_empty());
+            model.flush_send_queue();
+        }
+        undo.sort_unstable();
+        redo.sort_unstable();
+        println!("{older_edits},{},{}", undo[SAMPLES / 2], redo[SAMPLES / 2]);
+    }
+}
+
 fn main() {
     let mut merge_args = std::env::args().skip_while(|arg| arg != "--merge-replay");
     if merge_args.next().is_some() {
@@ -206,6 +253,10 @@ fn main() {
     }
     if std::env::args().any(|arg| arg == "--cse-replay") {
         cse_replay();
+        return;
+    }
+    if std::env::args().any(|arg| arg == "--paste-history") {
+        paste_history();
         return;
     }
     if std::env::args().any(|arg| arg == "--spills") {
