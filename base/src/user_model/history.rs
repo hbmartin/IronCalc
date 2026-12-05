@@ -354,8 +354,8 @@ pub(crate) enum Diff {
         priority_a: u32,
         priority_b: u32,
     },
-    /// Sets the full list of merged cells of a sheet: apply installs
-    /// `new_value`, undo installs `old_value`. Structural actions (insert,
+    /// Records the before and after merge lists. Replay applies their delta.
+    /// Structural actions (insert,
     /// delete or move of rows and columns) displace merged ranges on their own
     /// when they are replayed, but their undo cannot always reconstruct the
     /// original ranges; those actions push this diff with
@@ -375,6 +375,36 @@ pub(crate) enum Diff {
 }
 
 impl Diff {
+    pub(super) fn map_old_cells(&mut self, mut map: impl FnMut(u32, &mut Cell)) {
+        match self {
+            Self::SetCellValue {
+                sheet, old_value, ..
+            } => {
+                if let Some(cell) = old_value.as_mut() {
+                    map(*sheet, cell);
+                }
+            }
+            Self::SetArrayValue {
+                sheet, old_values, ..
+            }
+            | Self::RangeClearContents {
+                sheet,
+                old_value: old_values,
+                ..
+            }
+            | Self::RangeClearAll {
+                sheet,
+                old_value: old_values,
+                ..
+            } => {
+                for cell in old_values.iter_mut().flatten().flatten() {
+                    map(*sheet, cell);
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn visit_old_cells(&self, mut visit: impl FnMut(u32, i32, i32, &Cell)) {
         match self {
             Self::SetCellValue {

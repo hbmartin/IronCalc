@@ -58,8 +58,8 @@ pub struct Precedents {
     /// some reads are only known by evaluating; treat any cell as a
     /// possible precedent.
     pub complete: bool,
-    /// Whether the result can change with nothing it reads changing: the
-    /// formula calls NOW, TODAY, RAND, RANDBETWEEN, RANDARRAY, CELL or INFO.
+    /// Whether the formula or a named function it calls uses NOW, TODAY, RAND,
+    /// RANDBETWEEN, RANDARRAY, CELL or INFO.
     pub volatile: bool,
 }
 
@@ -201,11 +201,17 @@ impl<'m, 'a> Walk<'m, 'a> {
                 for arg in args {
                     self.node(arg, bound);
                 }
-                self.complete &=
-                    !criteria_reads(kind, args, (self.cell.sheet, row0, column0), |reference| {
+                let reads = criteria_reads(
+                    self.model,
+                    kind,
+                    args,
+                    (self.cell.sheet, row0, column0),
+                    |reference| {
                         let (sheet, row1, column1, row2, column2) = reference.bounds();
                         self.push(sheet, row1, column1, row2, column2);
-                    });
+                    },
+                );
+                self.complete &= !(reads.unresolved || reads.cross_sheet_clipping);
                 if is_volatile(kind) {
                     if matches!(kind, Function::Indirect | Function::Offset) {
                         self.complete = false;

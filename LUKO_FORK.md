@@ -148,8 +148,10 @@ preserves its caller's explicit intent without silently substituting another.
 Reference rewrites do not force equal results into history. Spill ownership
 footprints are deduplicated within the edit; activity-only scopes skip history
 expansion. Finalization and replay resolve sheet IDs through one lookup map per
-operation. Merge operations transfer cached formula results and dynamic links to their anchor; paused autofill marks
-calculation out of date without running a pass.
+operation. Merge operations transfer cached formula results and dynamic links to
+their anchor. Paused autofill marks calculation out of date. A dynamic spill that
+becomes blocked while paused can keep its cached top-left value until the next
+calculation shows `#SPILL!`.
 
 All outer edit scopes observe mutation activity, including raw batches and
 undo/redo/external replay that do not record local history. Unrecorded scopes
@@ -330,8 +332,9 @@ optional `position()`; it implements `Display`, `std::error::Error` and
 an incremental one. Both are `#[must_use]` and return a non-exhaustive
 `CalculationOutcome { report, path }`, with `path` one of `Full`,
 `Incremental { recomputed, index_rebuilt }` or `Fallback { reason }`.
-`index_rebuilt` is true on the first incremental call after a full calculation
-and after a formula edit. `check()` returns the report's `CalculationFailure`,
+`index_rebuilt` reports whether this pass built the dependency index. An explicit
+full calculation drops the index. A compatible incremental fallback can retain
+it for the next pass. `check()` returns the report's `CalculationFailure`,
 or `NotEvaluated` for an unsuccessful report naming none. A fallback has already
 run the full evaluation; its report stands. `evaluate()`, `evaluate_headless()`
 and `evaluate_incremental_headless()` keep their signatures and behavior; the
@@ -363,7 +366,7 @@ meaning, and new variants get new codes.
 | `SettingsChanged` | `settings_changed` | Settings were written directly since the last calculation |
 | `IterationBaselineUnavailable` | `iteration_baseline_unavailable` | Iteration is enabled, and no converged iteration under the current settings is retained |
 | `EditsReachCycles` | `edits_reach_cycles` | An edit touched a cycle member, or a dirty formula is on or downstream of a cycle of the converged iteration |
-| `IterationReuseUnsafe` | `iteration_reuse_unsafe` | A cyclic baseline has a formula change or unresolved reads |
+| `IterationReuseUnsafe` | `iteration_reuse_unsafe` | A cyclic baseline has a formula change, unresolved reads, or a change to the used bounds that clip a conditional aggregate |
 | `CycleDetected` | `cycle_detected` | The pass found a circular reference |
 | `SpillRestart` | `spill_restart` | A spill contradicted an earlier read of the pass |
 | `BecameArray` | `became_array` | A recalculated formula now spills or is blocked |
@@ -414,8 +417,9 @@ draws. Random cells feeding a cycle still report `VolatileCycle`.
 Conditional-formatting rules use separate streams keyed by the seed, calculation
 number, sheet, and rule's storage index. Draws within a rule are numbered in
 evaluation order, including separate draws for each threshold. Redraws and
-priority changes retain the draw sequence for each rule. `None` restores the
-platform generator.
+priority changes retain the draw sequence for each rule. Deleting a rule or
+sheet can shift the indexes of later rules or sheets and change their draws.
+`None` restores the platform generator.
 
 Both hooks are local runtime options. Setting them invalidates nothing; forks
 inherit them, the seed with its calculation number; loading resets them. They

@@ -96,6 +96,8 @@ pub(crate) struct IterationBaseline {
     /// Formula identities at the end of a scalar calculation with cycles.
     /// Sorted by cell so sparse edits can be checked even before an index exists.
     pub(crate) formulas: Vec<(CellKey, FormulaIdentity)>,
+    /// Used row and column limits at convergence, indexed by sheet.
+    pub(crate) sheet_bounds: Vec<(i32, i32)>,
     /// The report of the calculation.
     pub(crate) report: CalculationReport,
 }
@@ -937,11 +939,24 @@ impl<'a> Model<'a> {
             self.scalar_formula_snapshot(self.evaluation.report.converged && !members.is_empty());
         self.evaluation.scalar_only = Some(scalar_only.is_some());
         if settings.enabled && self.evaluation.report.converged {
+            let sheet_bounds = if members.is_empty() || scalar_only.is_none() {
+                Vec::new()
+            } else {
+                self.workbook
+                    .worksheets
+                    .iter()
+                    .map(|ws| {
+                        let bounds = ws.dimension();
+                        (bounds.max_row, bounds.max_column)
+                    })
+                    .collect()
+            };
             self.evaluation.iteration_baseline = Some(Arc::new(IterationBaseline {
                 settings,
                 require_two: self.evaluation.require_two_iterative_passes,
                 members,
                 formulas: scalar_only.unwrap_or_default(),
+                sheet_bounds,
                 report: self.evaluation.report.clone(),
             }));
         }
@@ -1745,7 +1760,19 @@ impl<'a> Model<'a> {
         self.evaluation.depth += 1;
         // Seeded draws are numbered per formula run, whatever ran before it.
         let outer_draws = std::mem::take(&mut self.evaluation.random.draws);
-        let result = if self.evaluation.circular.contains(&key) {
+        let blocked_cse = cell.array.and_then(|(dynamic, extent)| {
+            let ws = &self.workbook.worksheets[cell_reference.sheet as usize];
+            (!dynamic
+                && !ws.cse_can_fill(
+                    (cell_reference.row, cell_reference.column),
+                    extent,
+                    &self.workbook.shared_strings,
+                ))
+            .then_some(extent)
+        });
+        let result = if blocked_cse.is_some() {
+            CalcResult::EmptyCell
+        } else if self.evaluation.circular.contains(&key) {
             circular_reference(cell_reference)
         } else {
             self.compute_formula(cell_reference, cell.f)
@@ -1765,6 +1792,10 @@ impl<'a> Model<'a> {
         };
         let stored = if self.evaluation.restart.is_some() {
             // Abandoned pass: store nothing.
+            Ok(())
+        } else if let Some(extent) = blocked_cse {
+            self.workbook.worksheets[cell_reference.sheet as usize]
+                .mark_cse_blocked((cell_reference.row, cell_reference.column), extent);
             Ok(())
         } else {
             self.set_cells_with_result(cell_reference, cell, &result)

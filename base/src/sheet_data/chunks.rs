@@ -1,13 +1,20 @@
 //! The rows of a sheet, by position: chunks of consecutive rows, allocated as
 //! they are needed.
 
-use std::borrow::Cow;
+use std::{
+    borrow::Cow,
+    sync::{Arc, OnceLock},
+};
 
 use bitcode::{Decode, Encode};
 
 use super::row::Row;
 use crate::constants::{LAST_COLUMN, LAST_ROW};
-use crate::{display::MutationObserver, types::Cell};
+use crate::{
+    display::MutationObserver,
+    types::{ArrayKind, Cell},
+    worksheet::WorksheetDimension,
+};
 
 #[cfg(test)]
 thread_local! {static CELL_VISITS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};}
@@ -33,7 +40,9 @@ const CHUNK_MASK: usize = CHUNK_ROWS - 1;
 #[derive(Encode, Decode, Debug, Clone, Default)]
 pub struct SheetData {
     /// `chunks[i]` holds rows `i * CHUNK_ROWS ..`, if any of them exists.
-    chunks: Vec<Option<Box<Chunk>>>,
+    // Arc and Box encode their contents identically. A staged replay copies
+    // only the chunks it changes.
+    chunks: Vec<Option<Arc<Chunk>>>,
     /// How many rows exist.
     row_count: usize,
     #[bitcode(skip)]
@@ -46,13 +55,94 @@ struct Chunk {
     rows: Vec<Option<Row>>,
     /// How many of them exist. A chunk with none is freed.
     used: usize,
+    #[bitcode(skip)]
+    bounds: OnceLock<Option<WorksheetDimension>>,
+    #[bitcode(skip)]
+    arrays: OnceLock<Vec<ArrayAnchor>>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ArrayAnchor {
+    pub row: i32,
+    pub column: i32,
+    pub extent: (i32, i32),
+    pub kind: ArrayKind,
 }
 
 impl Chunk {
     fn new() -> Self {
         let mut rows = Vec::new();
         rows.resize_with(CHUNK_ROWS, || None);
-        Chunk { rows, used: 0 }
+        Chunk {
+            rows,
+            used: 0,
+            bounds: OnceLock::new(),
+            arrays: OnceLock::new(),
+        }
+    }
+
+    fn edit_rows(chunk: &mut Arc<Self>) -> &mut Self {
+        let chunk = Arc::make_mut(chunk);
+        chunk.bounds.take();
+        chunk.arrays.take();
+        chunk
+    }
+
+    fn bounds(&self) -> Option<&WorksheetDimension> {
+        self.bounds
+            .get_or_init(|| {
+                let mut rows = self.rows.iter().enumerate().filter_map(|(index, row)| {
+                    let (first, last) = match row.as_ref()? {
+                        Row::Cells(cells) => (cells.first()?.0, cells.last()?.0),
+                        Row::Numbers {
+                            first_column,
+                            values,
+                            ..
+                        } => (
+                            *first_column,
+                            *first_column + i32::try_from(values.len()).ok()? - 1,
+                        ),
+                    };
+                    Some((index as i32, first, last))
+                });
+                let (row, first, last) = rows.next()?;
+                let mut bounds = WorksheetDimension {
+                    min_row: row,
+                    max_row: row,
+                    min_column: first,
+                    max_column: last,
+                };
+                for (row, first, last) in rows {
+                    bounds.max_row = row;
+                    bounds.min_column = bounds.min_column.min(first);
+                    bounds.max_column = bounds.max_column.max(last);
+                }
+                Some(bounds)
+            })
+            .as_ref()
+    }
+
+    fn arrays(&self) -> &[ArrayAnchor] {
+        self.arrays.get_or_init(|| {
+            let mut arrays = Vec::new();
+            for (index, row) in self.rows.iter().enumerate() {
+                let Some(Row::Cells(cells)) = row else {
+                    continue;
+                };
+                arrays.extend(cells.iter().filter_map(|(column, cell)| {
+                    let Cell::ArrayFormula { r, kind, .. } = cell else {
+                        return None;
+                    };
+                    Some(ArrayAnchor {
+                        row: index as i32,
+                        column: *column,
+                        extent: *r,
+                        kind: kind.clone(),
+                    })
+                }));
+            }
+            arrays
+        })
     }
 }
 
@@ -126,7 +216,7 @@ impl SheetData {
     #[inline]
     fn row_mut(&mut self, row: i32) -> Option<&mut Row> {
         let (chunk, index) = locate(row)?;
-        self.chunks.get_mut(chunk)?.as_mut()?.rows[index].as_mut()
+        Chunk::edit_rows(self.chunks.get_mut(chunk)?.as_mut()?).rows[index].as_mut()
     }
 
     /// The row, created if it does not exist. `None` outside the sheet.
@@ -135,7 +225,8 @@ impl SheetData {
         if chunk >= self.chunks.len() {
             self.chunks.resize_with(chunk + 1, || None);
         }
-        let chunk = self.chunks[chunk].get_or_insert_with(|| Box::new(Chunk::new()));
+        let chunk =
+            Chunk::edit_rows(self.chunks[chunk].get_or_insert_with(|| Arc::new(Chunk::new())));
         if chunk.rows[index].is_none() {
             chunk.rows[index] = Some(Row::default());
             chunk.used += 1;
@@ -173,7 +264,10 @@ impl SheetData {
     /// The cell at a position, to be changed in place.
     pub fn cell_mut(&mut self, row: i32, column: i32) -> Option<&mut Cell> {
         self.capture(row, column);
-        self.row_mut(row)?.get_mut(column)
+        let (chunk, index) = locate(row)?;
+        let chunk = Arc::make_mut(self.chunks.get_mut(chunk)?.as_mut()?);
+        chunk.arrays.take();
+        chunk.rows[index].as_mut()?.get_mut(column)
     }
 
     /// Puts a cell at a position and returns the one that was there.
@@ -214,6 +308,47 @@ impl SheetData {
                 (row, column, cell)
             })
         })
+    }
+
+    /// Array formula anchors in sheet order, including anchors without children.
+    pub(crate) fn array_anchors(&self) -> impl Iterator<Item = ArrayAnchor> + '_ {
+        self.chunks.iter().enumerate().flat_map(|(index, chunk)| {
+            chunk
+                .iter()
+                .flat_map(|chunk| chunk.arrays())
+                .map(move |anchor| ArrayAnchor {
+                    row: ((index << CHUNK_BITS) as i32) + anchor.row,
+                    ..anchor.clone()
+                })
+        })
+    }
+
+    pub(crate) fn used_bounds(&self) -> WorksheetDimension {
+        self.chunks
+            .iter()
+            .enumerate()
+            .filter_map(|(index, chunk)| {
+                let bounds = chunk.as_ref()?.bounds()?;
+                let base = (index << CHUNK_BITS) as i32;
+                Some(WorksheetDimension {
+                    min_row: base + bounds.min_row,
+                    max_row: base + bounds.max_row,
+                    min_column: bounds.min_column,
+                    max_column: bounds.max_column,
+                })
+            })
+            .reduce(|mut left, right| {
+                left.max_row = right.max_row;
+                left.min_column = left.min_column.min(right.min_column);
+                left.max_column = left.max_column.max(right.max_column);
+                left
+            })
+            .unwrap_or(WorksheetDimension {
+                min_row: 1,
+                max_row: 1,
+                min_column: 1,
+                max_column: 1,
+            })
     }
 
     /// The rows that exist, in ascending order.
@@ -257,14 +392,7 @@ impl SheetData {
             })
     }
 
-    /// Visit only allocated rows and cells within a valid rectangle.
-    pub(crate) fn cells_in_rect(
-        &self,
-        first_row: i32,
-        last_row: i32,
-        first_column: i32,
-        last_column: i32,
-    ) -> impl Iterator<Item = (i32, i32, Cow<'_, Cell>)> {
+    fn rows_between(&self, first_row: i32, last_row: i32) -> impl Iterator<Item = (i32, &Row)> {
         let first_chunk = first_row as usize >> CHUNK_BITS;
         let last_chunk = last_row as usize >> CHUNK_BITS;
         self.chunks
@@ -283,6 +411,24 @@ impl SheetData {
                         Some(((base + first + index) as i32, row.as_ref()?))
                     })
             })
+    }
+
+    pub(crate) fn populated_rows_between(&self, first_row: i32, last_row: i32) -> Vec<i32> {
+        self.rows_between(first_row, last_row)
+            .filter(|(_, data)| !data.is_empty())
+            .map(|(row, _)| row)
+            .collect()
+    }
+
+    /// Visit only allocated rows and cells within a valid rectangle.
+    pub(crate) fn cells_in_rect(
+        &self,
+        first_row: i32,
+        last_row: i32,
+        first_column: i32,
+        last_column: i32,
+    ) -> impl Iterator<Item = (i32, i32, Cow<'_, Cell>)> {
+        self.rows_between(first_row, last_row)
             .flat_map(move |(row, data)| {
                 data.iter_from(first_column)
                     .take_while(move |(column, _)| *column <= last_column)
@@ -327,7 +473,7 @@ impl SheetData {
     /// Takes a row out of the sheet. The row no longer exists afterwards.
     fn take_row(&mut self, row: i32) -> Option<Row> {
         let (chunk_index, index) = locate(row)?;
-        let chunk = self.chunks.get_mut(chunk_index)?.as_mut()?;
+        let chunk = Chunk::edit_rows(self.chunks.get_mut(chunk_index)?.as_mut()?);
         let taken = chunk.rows[index].take()?;
         chunk.used -= 1;
         self.row_count -= 1;
@@ -425,6 +571,7 @@ impl SheetData {
             let Some(chunk) = chunk else {
                 continue;
             };
+            let chunk = Chunk::edit_rows(chunk);
             for (index, row) in chunk.rows.iter_mut().enumerate() {
                 let Some(row_data) = row else {
                     continue;

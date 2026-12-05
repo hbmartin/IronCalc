@@ -501,6 +501,107 @@ fn open_criteria_ranges_refresh_when_another_column_extends_the_used_area() {
     assert_matches_full(&model, &full, "used-area change");
 }
 
+#[test]
+fn bounded_name_lambda_and_spill_reads_reuse_an_unrelated_cycle() {
+    for formula in [
+        "=Rate*B1",
+        "=SUM(Rates)+B1",
+        "=LET(LocalFn,LAMBDA(x,x+$C$1),LocalFn(B1))",
+        "=SUM(C1#)+B1",
+    ] {
+        let mut model = new_empty_model();
+        model
+            .new_defined_name(crate::DefinedNameEntry::new("Rate", "Sheet1!$C$1"))
+            .unwrap();
+        model
+            .new_defined_name(crate::DefinedNameEntry::new("Rates", "Sheet1!$C$1:$C$2"))
+            .unwrap();
+        model._set("A1", "=A1/2+10");
+        model._set("B1", "1");
+        model._set("C1", "=SEQUENCE(1,1,2)");
+        model._set("C2", "3");
+        model._set("Z1", formula);
+        model.set_iterative_calculation(true, 200, 1e-12).unwrap();
+        let mut full = model.fork_evaluation_session().unwrap();
+        for worker in [&mut model, &mut full] {
+            worker._set("B1", "4");
+        }
+        assert!(
+            matches!(
+                path(&mut model, &[(0, 1, 2)]),
+                CalculationPath::Incremental { recomputed: 1, .. }
+            ),
+            "{formula}"
+        );
+        full.calculate().check().unwrap();
+        assert_matches_full(&model, &full, formula);
+    }
+}
+
+#[test]
+fn direct_spill_reference_still_falls_back_when_the_anchor_grows() {
+    let mut model = iterative(&[
+        ("A1", "=A1/2+10"),
+        ("B1", "1"),
+        ("C1", "=SEQUENCE(B1)"),
+        ("D1", "=SUM(C1#)"),
+    ]);
+    let mut full = model.fork_evaluation_session().unwrap();
+    for worker in [&mut model, &mut full] {
+        worker._set("B1", "2");
+    }
+    assert!(matches!(
+        path(&mut model, &[(0, 1, 2)]),
+        CalculationPath::Fallback { .. }
+    ));
+    full.calculate().check().unwrap();
+    assert_eq!(model._get_text("D1"), "3");
+    assert_matches_full(&model, &full, "spill growth");
+}
+
+#[test]
+fn clipped_criteria_reuse_cycles_until_the_driver_sheet_grows() {
+    for formula in [
+        "=COUNTIFS(Sheet1!A:A,7,B:B,1)",
+        "=SUMIFS(Sheet1!A:A,B:B,1)",
+        "=AVERAGEIFS(Sheet1!A:A,B:B,1)",
+        "=MINIFS(Sheet1!A:A,B:B,1)",
+        "=MAXIFS(Sheet1!A:A,B:B,1)",
+    ] {
+        let mut model = new_empty_model();
+        model.add_sheet("Data").unwrap();
+        model._set("A1", "7");
+        model._set("C3", "=C3/2+10");
+        model._set("Z2", "1");
+        model._set("Data!A1", formula);
+        model._set("Data!B1", "1");
+        model._set("Data!B5", "=A1");
+        model.set_iterative_calculation(true, 200, 1e-12).unwrap();
+        let mut full = model.fork_evaluation_session().unwrap();
+        for worker in [&mut model, &mut full] {
+            worker._set("Z2", "2");
+        }
+        assert!(
+            matches!(
+                path(&mut model, &[(0, 2, 26)]),
+                CalculationPath::Incremental { .. }
+            ),
+            "{formula}"
+        );
+        full.calculate().check().unwrap();
+        assert_matches_full(&model, &full, "unchanged driver bounds");
+        for worker in [&mut model, &mut full] {
+            worker._set("Z5", "1");
+        }
+        assert_eq!(
+            path(&mut model, &[(0, 5, 26)]),
+            fallback(IncrementalFallback::IterationReuseUnsafe)
+        );
+        full.calculate().check().unwrap();
+        assert_matches_full(&model, &full, "extended driver bounds");
+    }
+}
+
 /// Inputs in `A1:A6`; a cycle fed by A1, an isolated cycle in B2 with a
 /// dependent that A2 also feeds, acyclic formulas on A3:A6, seeded RAND, and
 /// F1, whose formula is rewritten, sometimes into a cycle of its own.
