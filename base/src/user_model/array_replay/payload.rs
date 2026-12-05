@@ -7,7 +7,7 @@ use crate::user_model::{
 };
 use crate::{
     expressions::types::Area,
-    types::{ArrayKind, Cell},
+    types::{ArrayKind, Cell, Worksheet},
     Model,
 };
 
@@ -36,7 +36,25 @@ pub(in crate::user_model) fn record_metadata(
     diffs: &mut Vec<Diff>,
     moves: Vec<CseMove>,
 ) -> Result<(), String> {
-    if metadata(diffs).is_some() || (moves.is_empty() && !needs_metadata(diffs)) {
+    if metadata(diffs).is_some() {
+        return Ok(());
+    }
+    if moves.is_empty() && !needs_metadata(diffs) {
+        // An ordinary overwrite can repair a cell that has nothing to
+        // recover. Keep its style in history without reintroducing a bad index.
+        for diff in diffs {
+            diff.map_old_cells(|sheet, cell| {
+                if model
+                    .workbook
+                    .worksheet(sheet)
+                    .is_ok_and(|ws| missing_cell_text(ws, &model.workbook.shared_strings, cell))
+                {
+                    *cell = Cell::EmptyCell {
+                        s: cell.get_style(),
+                    };
+                }
+            });
+        }
         return Ok(());
     }
     let mut formulas = HashMap::new();
@@ -91,28 +109,54 @@ pub(in crate::user_model) fn validate_snapshot_area(
     model: &Model<'_>,
     area: &Area,
 ) -> Result<(), String> {
+    validate_capture_area(model, area, false)
+}
+
+pub(in crate::user_model) fn validate_portable_snapshot_area(
+    model: &Model<'_>,
+    area: &Area,
+) -> Result<(), String> {
+    validate_capture_area(model, area, true)
+}
+
+fn validate_capture_area(model: &Model<'_>, area: &Area, portable: bool) -> Result<(), String> {
     if !valid_extent(area) {
         return Err("Invalid cell snapshot range".into());
     }
     let ws = model.workbook.worksheet(area.sheet)?;
-    for (_, _, cell) in ws.sheet_data.cells_in_rect(
-        area.row,
-        area.row + area.height - 1,
-        area.column,
-        area.column + area.width - 1,
-    ) {
-        let missing_formula = cell
-            .get_formula()
-            .is_some_and(|f| ws.shared_formulas.get(f as usize).is_none());
-        let missing_string = matches!(&*cell, Cell::SharedString { si, .. }
-            if model.workbook.shared_strings.get(*si as usize).is_none());
-        if missing_formula || missing_string {
-            return Err(
-                "Cannot record array replay metadata for a missing formula or string".into(),
-            );
-        }
+    let cells = || {
+        ws.sheet_data.cells_in_rect(
+            area.row,
+            area.row + area.height - 1,
+            area.column,
+            area.column + area.width - 1,
+        )
+    };
+    if (portable
+        || cells().any(|(_, _, cell)| {
+            matches!(
+                &*cell,
+                Cell::ArrayFormula {
+                    kind: ArrayKind::Cse,
+                    ..
+                }
+            )
+        }))
+        && cells().any(|(_, _, cell)| missing_cell_text(ws, &model.workbook.shared_strings, &cell))
+    {
+        return Err("Cannot record array replay metadata for a missing formula or string".into());
     }
     Ok(())
+}
+
+pub(in crate::user_model) fn missing_cell_text(
+    ws: &Worksheet,
+    strings: &[String],
+    cell: &Cell,
+) -> bool {
+    cell.get_formula()
+        .is_some_and(|f| ws.shared_formulas.get(f as usize).is_none())
+        || matches!(cell, Cell::SharedString { si, .. } if strings.get(*si as usize).is_none())
 }
 
 pub(super) fn metadata(diffs: &[Diff]) -> Option<&CseReplayMetadata> {
@@ -122,30 +166,46 @@ pub(super) fn metadata(diffs: &[Diff]) -> Option<&CseReplayMetadata> {
     }
 }
 
-pub(super) fn validate_array_writes(diffs: &[Diff]) -> Result<(), String> {
+pub(super) fn validate_snapshots(diffs: &[Diff]) -> Result<(), String> {
     for diff in diffs {
-        if let Diff::SetArrayValue {
-            width,
-            height,
-            old_values,
-            ..
-        } = diff
-        {
-            if !footprint(diff).is_some_and(|area| valid_extent(&area)) {
-                return Err("Array replay range is out of bounds".into());
-            }
-            if old_values.len() != *height as usize
-                || old_values.iter().any(|row| row.len() != *width as usize)
-            {
-                return Err("Invalid array replay snapshot size".into());
+        let Some(area) = footprint(diff) else {
+            continue;
+        };
+        let (old_values, out_of_bounds, invalid_size) = match diff {
+            Diff::SetArrayValue { old_values, .. } => (
+                old_values,
+                "Array replay range is out of bounds",
+                "Invalid array replay snapshot size",
+            ),
+            Diff::RangeClearContents { old_value, .. } | Diff::RangeClearAll { old_value, .. } => (
+                old_value,
+                "Range clear replay range is out of bounds",
+                "Invalid range clear replay snapshot size",
+            ),
+            _ => continue,
+        };
+        if !valid_extent(&area) {
+            return Err(out_of_bounds.into());
+        }
+        if !snapshot_size_matches(old_values, &area) {
+            return Err(invalid_size.into());
+        }
+        if let Diff::RangeClearAll { old_style, .. } = diff {
+            if !snapshot_size_matches(old_style, &area) {
+                return Err("Invalid range clear replay style snapshot size".into());
             }
         }
     }
     Ok(())
 }
 
+fn snapshot_size_matches<T>(snapshot: &[Vec<T>], area: &Area) -> bool {
+    snapshot.len() == area.height as usize
+        && snapshot.iter().all(|row| row.len() == area.width as usize)
+}
+
 pub(in crate::user_model) fn validate_wire(diffs: &[Diff]) -> Result<(), String> {
-    validate_array_writes(diffs)?;
+    validate_snapshots(diffs)?;
     if diffs
         .iter()
         .take(diffs.len().saturating_sub(1))

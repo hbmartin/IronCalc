@@ -412,16 +412,7 @@ fn assert_matching_trials(
     }
 }
 
-fn monte_carlo(trials: u64) {
-    println!();
-    println!(
-        "scenario,formulas,workers,trials,full_ms_per_trial,incremental_ms_per_trial,\
-         fallbacks,avg_recomputed,index_rebuilds,failed_trials,checksum,outputs_match"
-    );
-    let named = |name, mut scenario: Scenario| {
-        scenario.name = name;
-        scenario
-    };
+fn monte_carlo_scenarios() -> [(&'static str, Build); 9] {
     let iterative = Shape {
         iterative: true,
         ..Shape::default()
@@ -429,7 +420,7 @@ fn monte_carlo(trials: u64) {
     // A loop between C1 and C2 for about 30% of the trials.
     let occasional = Some(("=IF(Inputs!$B$1>0.0022,C2,0)", "=C1+1"));
     let converging = Some(("=IF(Inputs!$B$1>0.0022,C2/2+1,0)", "=C1+1"));
-    let scenarios: [(&str, Build); 9] = [
+    [
         ("mc deep", Box::new(|| projection(Shape::default()))),
         ("reverse chain", Box::new(|| reverse_chain(20_000))),
         (
@@ -490,17 +481,18 @@ fn monte_carlo(trials: u64) {
                 })
             }),
         ),
-    ];
-    let filter = std::env::var("BENCH_FILTER").unwrap_or_default();
-    assert!(
-        scenarios.iter().any(|(name, _)| name.contains(&filter)),
-        "BENCH_FILTER matches no scenario: {filter:?}"
+    ]
+}
+
+fn monte_carlo(trials: u64, scenarios: impl IntoIterator<Item = (&'static str, Build)>) {
+    println!();
+    println!(
+        "scenario,formulas,workers,trials,full_ms_per_trial,incremental_ms_per_trial,\
+         fallbacks,avg_recomputed,index_rebuilds,failed_trials,checksum,outputs_match"
     );
     for (name, build) in scenarios {
-        if !name.contains(filter.as_str()) {
-            continue;
-        }
-        let scenario = named(name, build());
+        let mut scenario = build();
+        scenario.name = name;
         let formulas = scenario
             .model
             .get_all_cells()
@@ -556,15 +548,35 @@ fn monte_carlo(trials: u64) {
     }
 }
 
-fn main() {
-    let trials = std::env::var("BENCH_TRIALS")
+fn parse_trials(value: Option<&str>) -> Result<u64, String> {
+    let Some(value) = value else { return Ok(12) };
+    value
+        .parse()
         .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(12);
-    assert!(trials > 0, "BENCH_TRIALS must be greater than zero");
+        .filter(|&count| count > 0)
+        .ok_or_else(|| format!("BENCH_TRIALS must be a positive integer, got {value:?}"))
+}
+
+fn benchmark() -> Result<(), String> {
+    fn env(name: &str) -> Result<Option<String>, String> {
+        match std::env::var(name) {
+            Ok(value) => Ok(Some(value)),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(_) => Err(format!("{name} must be valid UTF-8")),
+        }
+    }
+    let trials = parse_trials(env("BENCH_TRIALS")?.as_deref())?;
+    let filter = env("BENCH_FILTER")?.unwrap_or_default();
+    let mut scenarios = monte_carlo_scenarios()
+        .into_iter()
+        .filter(|(name, _)| name.contains(&filter))
+        .peekable();
+    if scenarios.peek().is_none() {
+        return Err(format!("BENCH_FILTER matches no scenario: {filter:?}"));
+    }
     if std::env::var("BENCH_ONLY").is_ok_and(|only| only == "mc") {
-        monte_carlo(trials);
-        return;
+        monte_carlo(trials, scenarios);
+        return Ok(());
     }
     println!("scenario,formulas,edits,full_ms,incremental_ms,fallbacks");
     for (kind, rows, edits) in [
@@ -581,11 +593,27 @@ fn main() {
         let (incremental, fallbacks) = measure(&base, true, edits, edited_row);
         println!("{kind},{rows},{edits},{full:.3},{incremental:.3},{fallbacks}");
     }
-    monte_carlo(trials);
+    monte_carlo(trials, scenarios);
+    Ok(())
+}
+
+fn main() {
+    if let Err(error) = benchmark() {
+        eprintln!("{error}");
+        std::process::exit(2);
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn trials_default_only_when_absent() {
+        assert_eq!(super::parse_trials(None).unwrap(), 12);
+        assert_eq!(super::parse_trials(Some("4")).unwrap(), 4);
+        for value in ["0", "-1", "fifteen", ""] {
+            assert!(super::parse_trials(Some(value)).is_err());
+        }
+    }
     use super::*;
 
     #[test]

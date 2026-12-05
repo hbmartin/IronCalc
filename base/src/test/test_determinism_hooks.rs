@@ -459,6 +459,53 @@ fn seeded_formatting_rules_repeat_across_redraws_and_priority_changes() {
 }
 
 #[test]
+fn formatting_draws_distinguish_sheets_even_with_equal_intermediate_seeds() {
+    let rule = |seed, sheet| {
+        RandomState {
+            seed: Some(seed),
+            calculation: 1,
+            draws: 0,
+        }
+        .for_formatting_rule(sheet, 0)
+        .seed
+        .unwrap()
+    };
+    assert_eq!(rule(0, 0), rule(1, 1));
+    for draw in 0..4 {
+        let first = seeded_draw(rule(0, 0), 1, at(1, 1), draw);
+        let second = seeded_draw(
+            rule(1, 1),
+            1,
+            CellReferenceIndex {
+                sheet: 1,
+                ..at(1, 1)
+            },
+            draw,
+        );
+        assert_ne!(first.to_bits(), second.to_bits());
+    }
+}
+
+#[test]
+fn randbetween_draws_only_in_the_inclusive_integer_interval() {
+    let mut model = new_empty_model();
+    model._set("A1", "=RANDBETWEEN(3,2)");
+    model._set("A2", "=RANDBETWEEN(1.5,2.5)");
+    model._set("A3", "=RANDBETWEEN(1.2,1.8)");
+    model._set("A4", "=RANDBETWEEN(-2.5,-0.5)");
+    model._set("A5", "=RANDBETWEEN(5,5)");
+    for seed in 0..32 {
+        model.set_random_seed(Some(seed));
+        model.evaluate_headless();
+        assert_eq!(model._get_text("A1"), "#NUM!");
+        assert_eq!(number(&model, "A2"), 2.0);
+        assert_eq!(model._get_text("A3"), "#NUM!");
+        assert!([-2.0, -1.0].contains(&number(&model, "A4")));
+        assert_eq!(number(&model, "A5"), 5.0);
+    }
+}
+
+#[test]
 fn seeded_incremental_matches_seeded_full() {
     let build = || {
         let mut model = new_empty_model();

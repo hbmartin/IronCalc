@@ -195,22 +195,30 @@ impl UserModel<'_> {
                 new_value,
             } => {
                 let current = self.model.get_merged_cells(*sheet)?;
-                let desired = if undo { old_value } else { new_value };
-                for m in current
-                    .iter()
-                    .filter(|m| !desired.contains(m))
-                    .chain(desired.iter().filter(|m| !current.contains(m)))
+                let (before, after) = if undo {
+                    (new_value, old_value)
+                } else {
+                    (old_value, new_value)
+                };
+                if let Some(desired) =
+                    arrays.project_merges(&self.model, *sheet, before, after, undo)?
                 {
-                    conflicts.area(
-                        &self.model,
-                        &Area {
-                            sheet: *sheet,
-                            row: m.row,
-                            column: m.column,
-                            width: m.width,
-                            height: m.height,
-                        },
-                    );
+                    for m in current
+                        .iter()
+                        .filter(|m| !desired.contains(m))
+                        .chain(desired.iter().filter(|m| !current.contains(m)))
+                    {
+                        conflicts.area(
+                            &self.model,
+                            &Area {
+                                sheet: *sheet,
+                                row: m.row,
+                                column: m.column,
+                                width: m.width,
+                                height: m.height,
+                            },
+                        );
+                    }
                 }
             }
             Diff::InsertRows { sheet, .. }
@@ -317,6 +325,11 @@ impl UserModel<'_> {
             | Diff::CseReplay(_) => {}
         }
         if let Some(ref area) = area {
+            if matches!(diff, Diff::SetCellValue { .. } | Diff::SetArrayValue { .. })
+                && arrays.blocks_range(area)
+            {
+                return Ok(());
+            }
             conflicts.area(&self.model, area);
         }
         if let Some(sheet) = structural_sheet {

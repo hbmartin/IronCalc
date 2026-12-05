@@ -82,13 +82,16 @@ impl UserModel<'_> {
         }
 
         if let Some(label) = label {
-            if label != self.model.get_formatted_cell_value(sheet, row, column)? {
-                let old_value = self
-                    .model
-                    .workbook
-                    .worksheet(sheet)?
-                    .cell(row, column)
-                    .map(Cow::into_owned);
+            let ws = self.model.workbook.worksheet(sheet)?;
+            let old_value = ws.cell(row, column).map(Cow::into_owned);
+            let needs_repair = old_value.as_ref().is_some_and(|cell| {
+                super::array_replay::missing_cell_text(
+                    ws,
+                    &self.model.workbook.shared_strings,
+                    cell,
+                )
+            });
+            if needs_repair || label != self.model.get_formatted_cell_value(sheet, row, column)? {
                 // If it is a spill cell we want to save the old value as None, because
                 // the value of a spill cell is determined by the anchor cell
                 let old_value = if matches!(old_value, Some(Cell::SpillCell { .. })) {
