@@ -2281,6 +2281,102 @@ fn blank_array_assignment_undo_retires_derived_spill_children() {
 }
 
 #[test]
+fn concurrent_standalone_merge_wins_over_cse_on_both_replicas() {
+    for (paused, move_content) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut source = UserModel::from_model(new_empty_model());
+        if move_content {
+            source.set_user_input(0, 2, 3, "17").unwrap();
+            source.flush_send_queue();
+        }
+        let mut peer = replay_peer(&source);
+        if paused {
+            source.pause_evaluation();
+            peer.pause_evaluation();
+        }
+        source.merge_cells(&area(2, 2, 2, 1)).unwrap();
+        let (width, formula) = if move_content {
+            (4, "={1,2,3,4}")
+        } else {
+            (3, "={1,2,3}")
+        };
+        peer.set_user_array_formula(0, 2, 1, width, 1, formula)
+            .unwrap();
+        let merge = source.flush_send_queue();
+        let array = peer.flush_send_queue();
+        peer.apply_external_diffs(&merge).unwrap();
+        source.apply_external_diffs(&array).unwrap();
+
+        for _ in 0..2 {
+            assert_eq!(source.get_merged_cells(0), peer.get_merged_cells(0));
+            assert_eq!(peer.get_merged_cells(0).unwrap().len(), 1);
+            for model in [&source, &peer] {
+                assert_eq!(model.get_cell_content(0, 2, 1).unwrap(), "");
+                assert_eq!(value(model, 2, 2), if move_content { "17" } else { "" });
+                assert_eq!(value(model, 2, 3), "");
+                assert_eq!(value(model, 2, 4), "");
+                assert_spill_owners(model);
+            }
+            source.evaluate();
+            peer.evaluate();
+        }
+    }
+}
+
+#[test]
+fn standalone_merge_restored_by_undo_or_redo_wins_over_a_peer_array() {
+    for undo in [false, true] {
+        let mut source = UserModel::from_model(new_empty_model());
+        let merge = area(2, 2, 2, 1);
+        source.merge_cells(&merge).unwrap();
+        if undo {
+            source.unmerge_cells(&merge).unwrap();
+        } else {
+            source.undo().unwrap();
+        }
+        source.flush_send_queue();
+        let mut peer = replay_peer(&source);
+        source.pause_evaluation();
+        peer.pause_evaluation();
+        peer.set_user_array_formula(0, 2, 1, 3, 1, "={1,2,3}")
+            .unwrap();
+        source
+            .apply_external_diffs(&peer.flush_send_queue())
+            .unwrap();
+
+        if undo {
+            source.undo().unwrap();
+        } else {
+            source.redo().unwrap();
+        }
+        peer.apply_external_diffs(&source.flush_send_queue())
+            .unwrap();
+        for model in [&mut source, &mut peer] {
+            assert_eq!(model.get_merged_cells(0).unwrap().len(), 1);
+            assert_eq!(model.get_cell_content(0, 2, 1).unwrap(), "");
+            assert_spill_owners(model);
+            model.evaluate();
+            assert_eq!(value(model, 2, 3), "");
+        }
+    }
+}
+
+#[test]
+fn a_rejected_standalone_merge_leaves_the_cse_array_in_place() {
+    let mut source = UserModel::from_model(new_empty_model());
+    let mut peer = replay_peer(&source);
+    source.merge_cells(&area(2, 2, 3, 1)).unwrap();
+    peer.merge_cells(&area(2, 4, 2, 1)).unwrap();
+    peer.set_user_array_formula(0, 2, 1, 3, 1, "={1,2,3}")
+        .unwrap();
+    let before = peer.to_bytes();
+    peer.apply_external_diffs(&source.flush_send_queue())
+        .unwrap();
+    assert_eq!(peer.to_bytes(), before);
+    assert_eq!(value(&peer, 2, 3), "3");
+    assert_spill_owners(&peer);
+}
+
+#[test]
 fn peer_merge_blocks_forward_array_assignment_without_partial_error() {
     let mut model = UserModel::from_model(new_empty_model());
     model
@@ -2393,7 +2489,7 @@ fn cse_undo_restores_both_the_formula_and_literal_snapshot_child() {
 }
 
 #[test]
-fn merge_only_replay_preserves_an_array_even_if_children_are_missing() {
+fn merge_only_replay_retires_a_conflicting_array_with_missing_children() {
     let mut source = UserModel::from_model(new_empty_model());
     source.merge_cells(&area(2, 2, 2, 1)).unwrap();
     source.unmerge_cells(&area(2, 2, 2, 1)).unwrap();
@@ -2413,10 +2509,10 @@ fn merge_only_replay_preserves_an_array_even_if_children_are_missing() {
     peer.apply_external_diffs(&source.flush_send_queue())
         .unwrap();
     for model in [&mut source, &mut peer] {
-        assert_eq!(model.get_cell_content(0, 2, 1).unwrap(), "={1,2,3}");
-        assert!(model.get_merged_cells(0).unwrap().is_empty());
+        assert_eq!(model.get_cell_content(0, 2, 1).unwrap(), "");
+        assert_eq!(model.get_merged_cells(0).unwrap().len(), 1);
         model.evaluate();
-        assert_eq!(value(model, 2, 2), "2");
+        assert_eq!(value(model, 2, 2), "");
         assert_spill_owners(model);
     }
 }
@@ -2729,6 +2825,48 @@ fn malformed_clear_snapshots_are_rejected_before_the_queue_prefix() {
             .contains("snapshot size"));
         assert_eq!(peer.to_bytes(), before);
     }
+}
+
+#[test]
+fn cse_evaluation_rebuilds_its_merge_index_for_each_calculation() {
+    use crate::types::MergedCell;
+
+    let mut model = new_empty_model();
+    for row in [2, 4, 6] {
+        model
+            .set_user_array_formula(0, row, 1, 3, 1, "={1,2,3}")
+            .unwrap();
+    }
+    model.workbook.worksheets[0].merged_cells = vec![
+        MergedCell {
+            row: 1,
+            column: 1,
+            width: 1,
+            height: 2,
+        },
+        MergedCell {
+            row: 4,
+            column: 2,
+            width: 2,
+            height: 1,
+        },
+    ];
+    model.calculate().check().unwrap();
+    assert_eq!(model._get_text("A2"), "#SPILL!");
+    assert_eq!(model._get_text("A4"), "#SPILL!");
+    assert_eq!(model._get_text("C6"), "3");
+
+    model.workbook.worksheets[0].merged_cells = vec![MergedCell {
+        row: 6,
+        column: 2,
+        width: 2,
+        height: 1,
+    }];
+    model.calculate().check().unwrap();
+    assert_eq!(model._get_text("C2"), "3");
+    assert_eq!(model._get_text("C4"), "3");
+    assert_eq!(model._get_text("A6"), "#SPILL!");
+    assert_eq!(model._get_text("C6"), "");
 }
 
 #[test]

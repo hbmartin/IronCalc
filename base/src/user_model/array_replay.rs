@@ -132,10 +132,18 @@ pub(super) struct ArrayReplay {
     blocked: Areas<()>,
     skipped_styles: HashSet<usize>,
     restore_merges: RefCell<HashMap<u32, MergeIndex>>,
+    merge_cse_retirements: Vec<Area>,
     formulas: HashMap<(u32, i32), String>,
     strings: HashMap<i32, String>,
     localized: RefCell<HashMap<(u32, i32), i32>>,
     dynamic_to_retire: HashSet<Position>,
+}
+
+#[derive(Default)]
+struct MergeChecks {
+    written: Vec<Area>,
+    rejected: Vec<Area>,
+    recheck_undo: HashSet<(u32, MergedCell)>,
 }
 
 struct Areas<T>(HashMap<u32, Box<RectangleIndex<T>>>);
@@ -455,6 +463,30 @@ impl ArrayReplay {
         if groups.is_empty() && array_writes.is_empty() && merge_changes.is_empty() {
             return Ok(replay);
         }
+        // Standalone merges carry companion cell edits and one merge delta.
+        let standalone_merge = merge_changes.iter().next().and_then(|(&sheet, changes)| {
+            let [change] = changes.as_slice() else {
+                return None;
+            };
+            (merge_changes.len() == 1
+                && change.before != change.after
+                && diffs.iter().all(|diff| {
+                    matches!(
+                        diff,
+                        Diff::SetMergedCells { .. }
+                            | Diff::SetCellValue { .. }
+                            | Diff::SetArrayValue {
+                                width: 1,
+                                height: 1,
+                                ..
+                            }
+                            | Diff::SetCellStyle { .. }
+                            | Diff::SetCellLink { .. }
+                            | Diff::CseReplay(_)
+                    )
+                }))
+            .then_some((sheet, change))
+        });
         let writes = Writes::new(diffs);
 
         let sheets: HashSet<_> = groups.iter().map(|g| g.area.sheet).collect();
@@ -495,16 +527,19 @@ impl ArrayReplay {
             retire_by_group.push(retire);
         }
 
-        let mut recheck_undo_merges = HashSet::new();
-        let (merge_writes, mut rejected) = replay.check_merge_additions(
+        let MergeChecks {
+            written: merge_writes,
+            mut rejected,
+            recheck_undo,
+        } = replay.check_merge_additions(
             model,
             &merge_changes,
             &groups,
             &writes,
-            &mut recheck_undo_merges,
             undo,
+            standalone_merge.is_some(),
         )?;
-        replay.recheck_undo_merges = recheck_undo_merges;
+        replay.recheck_undo_merges = recheck_undo;
         let mut retire_by_write = Vec::new();
         for (index, area) in &array_writes {
             // The cut preflight already validates both ends as one transaction.
@@ -622,6 +657,10 @@ impl ArrayReplay {
         if clipboard && !has_cut(diffs) && replay.writes_foreign_cse(model, &writes, undo)? {
             return Err(CLIPBOARD_CONFLICT.into());
         }
+        if let Some((sheet, change)) = standalone_merge {
+            let (before, after) = change.in_direction(undo);
+            replay.plan_merge_cse_retirements(model, sheet, before, after, undo)?;
+        }
         Ok(replay)
     }
 
@@ -676,11 +715,10 @@ impl ArrayReplay {
         changes: &HashMap<u32, Vec<MergeChange<'_>>>,
         groups: &[CseGroup],
         writes: &Writes<'_>,
-        recheck_undo_merges: &mut HashSet<(u32, MergedCell)>,
         undo: bool,
-    ) -> Result<(Vec<Area>, Vec<Area>), String> {
-        let mut written = Vec::new();
-        let mut rejected = Vec::new();
+        standalone_merge: bool,
+    ) -> Result<MergeChecks, String> {
+        let mut checks = MergeChecks::default();
         let moved_destinations: HashMap<_, _> = if undo && !changes.is_empty() {
             writes
                 .moved_formulas
@@ -708,20 +746,21 @@ impl ArrayReplay {
             if undo {
                 deltas.reverse();
             }
-            let foreign = if deltas.iter().any(|(_, delta)| !delta.added.is_empty()) {
-                let known: HashSet<_> = groups
-                    .iter()
-                    .filter(|g| g.area.sheet == sheet && g.matches_anchor(ws, &self.formulas))
-                    .map(|g| (g.area.row, g.area.column))
-                    .collect();
-                Areas::new(ws.sheet_data.array_anchors().filter_map(|anchor| {
-                    let (row, column, (w, h)) = (anchor.row, anchor.column, anchor.extent);
-                    (anchor.kind == ArrayKind::Cse && !known.contains(&(row, column)))
-                        .then_some((rect(sheet, row, column, w, h), (row, column, w, h)))
-                }))
-            } else {
-                Areas::default()
-            };
+            let foreign =
+                if !standalone_merge && deltas.iter().any(|(_, delta)| !delta.added.is_empty()) {
+                    let known: HashSet<_> = groups
+                        .iter()
+                        .filter(|g| g.area.sheet == sheet && g.matches_anchor(ws, &self.formulas))
+                        .map(|g| (g.area.row, g.area.column))
+                        .collect();
+                    Areas::new(ws.sheet_data.array_anchors().filter_map(|anchor| {
+                        let (row, column, (w, h)) = (anchor.row, anchor.column, anchor.extent);
+                        (anchor.kind == ArrayKind::Cse && !known.contains(&(row, column)))
+                            .then_some((rect(sheet, row, column, w, h), (row, column, w, h)))
+                    }))
+                } else {
+                    Areas::default()
+                };
             let mut merges = ws.merged_cells.clone();
             for (index, delta) in deltas {
                 merges.retain(|m| !delta.removed.contains(m));
@@ -743,25 +782,75 @@ impl ArrayReplay {
                                     && cse_matches(ws, (row, column), (w, h), text)
                             },
                         ) {
-                            recheck_undo_merges.insert((sheet, merge));
+                            checks.recheck_undo.insert((sheet, merge));
                             return false;
                         }
                         true
                     });
                     if conflicts {
-                        rejected.push(copy_area(&area));
+                        checks.rejected.push(copy_area(&area));
                     } else if !merges.contains(&merge) {
                         merges.push(merge);
                     }
-                    written.push(area);
+                    checks.written.push(area);
                 }
                 // Undoing a merge may block its original content and style writes.
                 if undo {
-                    written.extend(delta.removed.iter().map(|m| merge_area(sheet, m)));
+                    checks
+                        .written
+                        .extend(delta.removed.iter().map(|m| merge_area(sheet, m)));
                 }
             }
         }
-        Ok((written, rejected))
+        Ok(checks)
+    }
+
+    fn plan_merge_cse_retirements(
+        &mut self,
+        model: &Model<'_>,
+        sheet: u32,
+        before: &[MergedCell],
+        after: &[MergedCell],
+        undo: bool,
+    ) -> Result<(), String> {
+        let ws = model.workbook.worksheet(sheet)?;
+        let mut anchors = ws.sheet_data.array_anchors().peekable();
+        if anchors.peek().is_none() {
+            return Ok(());
+        }
+        let Some(projected) = self.project_merges(model, sheet, before, after, undo)? else {
+            return Ok(());
+        };
+        let added = MergeDelta::between(&ws.merged_cells, &projected).added;
+        if added.is_empty() {
+            return Ok(());
+        }
+        let merges = MergeIndex::new(added);
+        self.merge_cse_retirements
+            .extend(anchors.filter_map(|anchor| {
+                let (row, column, (width, height)) = (anchor.row, anchor.column, anchor.extent);
+                let blocked = if (width, height) == (1, 1) {
+                    merges.covers_child(row, column)
+                } else {
+                    merges.intersects(row, column, width, height)
+                };
+                (anchor.kind == ArrayKind::Cse && blocked)
+                    .then_some(rect(sheet, row, column, width, height))
+            }));
+        Ok(())
+    }
+
+    pub(super) fn merge_cse_retirements(&self) -> &[Area] {
+        &self.merge_cse_retirements
+    }
+
+    pub(super) fn retire_cse_for_merges(&self, model: &mut Model<'_>) -> Result<(), String> {
+        for area in &self.merge_cse_retirements {
+            let ws = model.workbook.worksheet_mut(area.sheet)?;
+            ws.clear_spill_children((area.row, area.column), (area.width, area.height));
+            ws.cell_clear_contents(area.row, area.column)?;
+        }
+        Ok(())
     }
 
     pub(super) fn replay_merges(

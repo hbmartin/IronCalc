@@ -48,6 +48,7 @@ use crate::expressions::token::Error;
 use crate::expressions::types::CellReferenceIndex;
 use crate::incremental::DependencyIndex;
 use crate::inspect::{ApiError, ApiErrorKind};
+use crate::merged_cells::MergeIndex;
 use crate::model::Model;
 use crate::types::{
     ArrayKind, CalculationFailure, CalculationOutcome, CalculationPath, CalculationReport, Cell,
@@ -483,6 +484,8 @@ impl RestartLog {
 #[derive(Clone)]
 pub(crate) struct Evaluation {
     pub(crate) pending_scalar_clears: Option<HashSet<CellKey>>,
+    /// Lazily built for sheets with CSE formulas during one full calculation.
+    cse_merge_indexes: Option<HashMap<u32, Arc<MergeIndex>>>,
     /// The dynamic anchors, in the order in which they are evaluated. Kept
     /// across evaluations: the order the restarts arrived at stays, so the
     /// next evaluation needs no restart. New anchors are appended in natural
@@ -642,6 +645,7 @@ impl Default for Evaluation {
     fn default() -> Self {
         Evaluation {
             pending_scalar_clears: None,
+            cse_merge_indexes: None,
             anchor_order: Vec::new(),
             cells: HashMap::default(),
             stack: Vec::new(),
@@ -918,6 +922,7 @@ impl<'a> Model<'a> {
             return;
         }
         let mut members = Vec::new();
+        self.evaluation.cse_merge_indexes = Some(HashMap::new());
         if settings.enabled {
             members = self.evaluate_iteratively(&settings);
         } else {
@@ -931,6 +936,7 @@ impl<'a> Model<'a> {
                 failure: cyclic.then_some(CalculationFailure::CircularReference),
             };
         }
+        self.evaluation.cse_merge_indexes = None;
         if self.evaluation.recursion_limit_hit {
             self.evaluation.report.converged = false;
             self.evaluation.report.failure = Some(CalculationFailure::RecursionLimit);
@@ -1760,8 +1766,12 @@ impl<'a> Model<'a> {
         self.evaluation.depth += 1;
         // Seeded draws are numbered per formula run, whatever ran before it.
         let outer_draws = std::mem::take(&mut self.evaluation.random.draws);
-        let blocked_cse = self.blocked_cse(cell_reference, cell);
-        let result = if blocked_cse.is_some() {
+        let cse_extent = cell
+            .array
+            .and_then(|(dynamic, extent)| (!dynamic).then_some(extent));
+        let cse_can_fill =
+            cse_extent.is_none_or(|extent| self.cse_can_fill(cell_reference, extent));
+        let result = if !cse_can_fill {
             CalcResult::EmptyCell
         } else if self.evaluation.circular.contains(&key) {
             circular_reference(cell_reference)
@@ -1784,8 +1794,15 @@ impl<'a> Model<'a> {
         let stored = if self.evaluation.restart.is_some() {
             // Abandoned pass: store nothing.
             Ok(())
-        } else if let Some(extent) = blocked_cse.or_else(|| self.blocked_cse(cell_reference, cell))
-        {
+        } else if let Some(extent) = cse_extent.filter(|&extent| {
+            !cse_can_fill
+                || !self.workbook.worksheets[cell_reference.sheet as usize]
+                    .cse_children_are_writable(
+                        (cell_reference.row, cell_reference.column),
+                        extent,
+                        &self.workbook.shared_strings,
+                    )
+        }) {
             // A dependency can spill into a vacant CSE child during computation.
             self.remove_dynamic_link(&key);
             self.workbook.worksheets[cell_reference.sheet as usize]
@@ -1812,21 +1829,24 @@ impl<'a> Model<'a> {
         self.stored_value(cell_reference)
     }
 
-    fn blocked_cse(
-        &self,
-        cell_reference: CellReferenceIndex,
-        cell: FormulaCell,
-    ) -> Option<(i32, i32)> {
-        let (false, extent) = cell.array? else {
-            return None;
-        };
+    fn cse_can_fill(&mut self, cell_reference: CellReferenceIndex, extent: (i32, i32)) -> bool {
         let ws = &self.workbook.worksheets[cell_reference.sheet as usize];
-        (!ws.cse_can_fill(
+        let merges = if ws.merged_cells.is_empty() {
+            None
+        } else {
+            self.evaluation.cse_merge_indexes.as_mut().map(|indexes| {
+                let index: &Arc<MergeIndex> = indexes
+                    .entry(cell_reference.sheet)
+                    .or_insert_with(|| Arc::new(MergeIndex::new(ws.merged_cells.iter().copied())));
+                index.as_ref()
+            })
+        };
+        ws.cse_can_fill(
             (cell_reference.row, cell_reference.column),
             extent,
             &self.workbook.shared_strings,
-        ))
-        .then_some(extent)
+            merges,
+        )
     }
 
     /// A formula cell is done for the rest of the pass. The incremental pass

@@ -3,6 +3,7 @@ use std::borrow::Cow;
 use crate::constants::{self, LAST_COLUMN, LAST_ROW};
 use crate::expressions::types::CellReferenceIndex;
 use crate::expressions::utils::{is_valid_column_number, is_valid_row};
+use crate::merged_cells::MergeIndex;
 use crate::model::CellStructure;
 use crate::{expressions::token::Error, types::*};
 
@@ -391,6 +392,7 @@ impl Worksheet {
         (row, column): (i32, i32),
         (width, height): (i32, i32),
         strings: &[String],
+        merges: Option<&MergeIndex>,
     ) -> bool {
         let bottom = row.saturating_add(height);
         let right = column.saturating_add(width);
@@ -400,16 +402,34 @@ impl Worksheet {
             && height >= 1
             && bottom <= LAST_ROW + 1
             && right <= LAST_COLUMN + 1
-            && !self.is_covered_cell(row, column)
-            && !self.merge_intersects_spill_children(row, column, (width, height))
-            && self
-                .sheet_data
-                .cells_in_rect(row, bottom - 1, column, right - 1)
-                .all(|(r, c, cell)| {
-                    (r, c) == (row, column)
-                        || matches!(&*cell, Cell::SpillCell { a, .. } if *a == (row, column))
-                        || Self::vacant_cse_child(Some(&cell), strings)
+            && (self.merged_cells.is_empty()
+                || match merges {
+                    Some(merges) => {
+                        !merges.covers_child(row, column)
+                            && !merges.intersects_spill_children(row, column, (width, height))
+                    }
+                    None => {
+                        !self.is_covered_cell(row, column)
+                            && !self.merge_intersects_spill_children(row, column, (width, height))
+                    }
                 })
+            && self.cse_children_are_writable((row, column), (width, height), strings)
+    }
+
+    /// Recheck ownership in a validated footprint after evaluating dependencies.
+    pub(crate) fn cse_children_are_writable(
+        &self,
+        (row, column): (i32, i32),
+        (width, height): (i32, i32),
+        strings: &[String],
+    ) -> bool {
+        self.sheet_data
+            .cells_in_rect(row, row + height - 1, column, column + width - 1)
+            .all(|(r, c, cell)| {
+                (r, c) == (row, column)
+                    || matches!(&*cell, Cell::SpillCell { a, .. } if *a == (row, column))
+                    || Self::vacant_cse_child(Some(&cell), strings)
+            })
     }
 
     pub(crate) fn mark_cse_blocked(&mut self, anchor: (i32, i32), extent: (i32, i32)) {
@@ -429,7 +449,7 @@ impl Worksheet {
         extent: (i32, i32),
         strings: &[String],
     ) -> Result<(), String> {
-        if !self.cse_can_fill(anchor, extent, strings) {
+        if !self.cse_can_fill(anchor, extent, strings, None) {
             self.mark_cse_blocked(anchor, extent);
             return Ok(());
         }

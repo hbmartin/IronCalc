@@ -378,7 +378,9 @@ fn collect_node<'n>(
                 dependencies.refs.push(reference)
             });
             dependencies.unresolved |= reads.unresolved;
-            dependencies.clipped_drivers.extend(reads.driver);
+            if reads.cross_sheet_clipping {
+                dependencies.clipped_drivers.extend(reads.driver);
+            }
         }
         Node::SpillRangeOperator { child } => {
             if let Some(reference @ Ref::Cell(..)) = static_reference(child, cell) {
