@@ -1,6 +1,9 @@
 use super::history::{Diff, DiffType, QueueDiffs};
 use crate::{types::WorkbookSettings, UserModel};
 
+pub(super) const PAUSED_CONTEXT_CHANGE: &str =
+    "Cannot change calculation context while evaluation is paused";
+
 impl UserModel<'_> {
     pub(super) fn with_user_display_edit<T>(
         &mut self,
@@ -33,16 +36,13 @@ impl UserModel<'_> {
     }
 
     fn preflight_context_transition(
-        &self,
         settings: &mut WorkbookSettings,
         diffs: &[Diff],
         undo: bool,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         // A change of locale, timezone or date system recalculates everything
-        let allow_context_change = |settings: &WorkbookSettings| -> Result<(), String> {
-            if self.pause_evaluation {
-                return Err("Cannot change calculation context while evaluation is paused".into());
-            }
+        let mut context_changes = false;
+        let mut validate_context_change = |settings: &WorkbookSettings| -> Result<(), String> {
             if settings.iterative_calculation.enabled
                 && settings.iterative_calculation.validate().is_err()
             {
@@ -51,9 +51,10 @@ impl UserModel<'_> {
                         .into(),
                 );
             }
+            context_changes = true;
             Ok(())
         };
-        let visit = |diff: &Diff, settings: &mut WorkbookSettings| -> Result<(), String> {
+        let mut visit = |diff: &Diff, settings: &mut WorkbookSettings| -> Result<(), String> {
             match diff {
                 Diff::SetDateSystem {
                     old_value,
@@ -61,7 +62,7 @@ impl UserModel<'_> {
                 } => {
                     let new = *if undo { old_value } else { new_value };
                     if settings.date_system != new {
-                        allow_context_change(settings)?;
+                        validate_context_change(settings)?;
                         settings.date_system = new;
                     }
                 }
@@ -69,8 +70,9 @@ impl UserModel<'_> {
                     old_value,
                     new_value,
                 } => {
-                    settings.iterative_calculation =
-                        if undo { old_value } else { new_value }.clone()
+                    let new = if undo { old_value } else { new_value };
+                    new.validate()?;
+                    settings.iterative_calculation = new.clone();
                 }
                 Diff::SetTimezone {
                     old_value,
@@ -89,7 +91,7 @@ impl UserModel<'_> {
                     if current == new {
                         return Ok(());
                     }
-                    allow_context_change(settings)?;
+                    validate_context_change(settings)?;
                     if matches!(diff, Diff::SetTimezone { .. }) {
                         crate::tz::Tz::parse(new)?;
                         settings.tz = new.clone();
@@ -111,23 +113,32 @@ impl UserModel<'_> {
                 visit(diff, settings)?;
             }
         }
-        Ok(())
+        Ok(context_changes)
     }
 
     pub(super) fn preflight_context_diffs(&self, diffs: &[Diff], undo: bool) -> Result<(), String> {
-        self.preflight_context_transition(&mut self.model.workbook.settings.clone(), diffs, undo)
+        if Self::preflight_context_transition(
+            &mut self.model.workbook.settings.clone(),
+            diffs,
+            undo,
+        )? && self.pause_evaluation
+        {
+            return Err(PAUSED_CONTEXT_CHANGE.into());
+        }
+        Ok(())
     }
 
-    pub(super) fn preflight_context_queue(&self, queue: &[QueueDiffs]) -> Result<(), String> {
+    pub(super) fn preflight_context_queue(&self, queue: &[QueueDiffs]) -> Result<bool, String> {
         let mut settings = self.model.workbook.settings.clone();
+        let mut context_changes = false;
         for item in queue {
-            self.preflight_context_transition(
+            context_changes |= Self::preflight_context_transition(
                 &mut settings,
                 &item.list,
                 matches!(item.r#type, DiffType::Undo),
             )?;
         }
-        Ok(())
+        Ok(context_changes)
     }
 }
 

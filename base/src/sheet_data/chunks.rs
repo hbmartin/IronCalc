@@ -3,13 +3,13 @@
 
 use std::{
     borrow::Cow,
-    collections::HashMap,
     sync::{Arc, OnceLock},
 };
 
 use bitcode::{Decode, Encode};
 
 use super::row::Row;
+use super::{CseBeforeImage, CseBeforeImages};
 use crate::constants::{LAST_COLUMN, LAST_ROW};
 use crate::{
     display::MutationObserver,
@@ -50,16 +50,6 @@ pub struct SheetData {
     observer: MutationObserver,
     #[bitcode(skip)]
     cse_before_images: Option<Arc<CseBeforeImages>>,
-}
-
-type CseBeforeImages = HashMap<(i32, i32), Arc<CseBeforeImage>>;
-
-/// The authored cells and formatting displaced by one live CSE write.
-#[derive(Debug)]
-pub(crate) struct CseBeforeImage {
-    pub extent: (i32, i32),
-    pub cells: HashMap<(i32, i32), Cell>,
-    pub styles: HashMap<(i32, i32), (i32, i32)>,
 }
 
 #[derive(Encode, Decode, Debug, Clone)]
@@ -327,6 +317,14 @@ impl SheetData {
 
     pub(crate) fn clear_cse_before_images(&mut self) {
         self.cse_before_images = None;
+    }
+
+    pub(crate) fn take_cse_before_images(&mut self) -> Option<Arc<CseBeforeImages>> {
+        self.cse_before_images.take()
+    }
+
+    pub(crate) fn restore_cse_before_images(&mut self, images: CseBeforeImages) {
+        self.cse_before_images = (!images.is_empty()).then(|| Arc::new(images));
     }
 
     fn forget_cse_before_image(&mut self, row: i32, column: i32) {
