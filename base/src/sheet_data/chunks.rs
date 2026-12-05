@@ -3,6 +3,7 @@
 
 use std::{
     borrow::Cow,
+    collections::HashMap,
     sync::{Arc, OnceLock},
 };
 
@@ -47,6 +48,18 @@ pub struct SheetData {
     row_count: usize,
     #[bitcode(skip)]
     observer: MutationObserver,
+    #[bitcode(skip)]
+    cse_before_images: Option<Arc<CseBeforeImages>>,
+}
+
+type CseBeforeImages = HashMap<(i32, i32), Arc<CseBeforeImage>>;
+
+/// The authored cells and formatting displaced by one live CSE write.
+#[derive(Debug)]
+pub(crate) struct CseBeforeImage {
+    pub extent: (i32, i32),
+    pub cells: HashMap<(i32, i32), Cell>,
+    pub styles: HashMap<(i32, i32), (i32, i32)>,
 }
 
 #[derive(Encode, Decode, Debug, Clone)]
@@ -272,6 +285,7 @@ impl SheetData {
 
     /// Puts a cell at a position and returns the one that was there.
     pub fn set_cell(&mut self, row: i32, column: i32, cell: Cell) -> Option<Cell> {
+        self.forget_cse_before_image(row, column);
         if self.observer.active() {
             self.observer
                 .replacement(row, column, self.cell(row, column).as_deref(), &cell, self);
@@ -281,6 +295,7 @@ impl SheetData {
 
     /// Removes the cell at a position and returns it.
     pub fn remove_cell(&mut self, row: i32, column: i32) -> Option<Cell> {
+        self.forget_cse_before_image(row, column);
         if self.observer.active() {
             self.observer
                 .removal(row, column, self.cell(row, column).as_deref(), self);
@@ -291,6 +306,49 @@ impl SheetData {
             self.remove_row(row);
         }
         Some(cell)
+    }
+
+    pub(crate) fn remember_cse_before_image(
+        &mut self,
+        row: i32,
+        column: i32,
+        before: CseBeforeImage,
+    ) {
+        let images = self.cse_before_images.get_or_insert_with(Default::default);
+        Arc::make_mut(images).insert((row, column), Arc::new(before));
+    }
+
+    pub(crate) fn cse_before_image(&self, row: i32, column: i32) -> Option<Arc<CseBeforeImage>> {
+        self.cse_before_images
+            .as_ref()?
+            .get(&(row, column))
+            .cloned()
+    }
+
+    pub(crate) fn clear_cse_before_images(&mut self) {
+        self.cse_before_images = None;
+    }
+
+    fn forget_cse_before_image(&mut self, row: i32, column: i32) {
+        if let Some(images) = self.cse_before_images.as_mut() {
+            if images.contains_key(&(row, column)) {
+                Arc::make_mut(images).remove(&(row, column));
+            }
+            if images.is_empty() {
+                self.cse_before_images = None;
+            }
+        }
+    }
+
+    fn forget_row_cse_before_images(&mut self, row: i32) {
+        if let Some(images) = self.cse_before_images.as_mut() {
+            if images.keys().any(|&(r, _)| r == row) {
+                Arc::make_mut(images).retain(|&(r, _), _| r != row);
+            }
+            if images.is_empty() {
+                self.cse_before_images = None;
+            }
+        }
     }
 
     /// True if the sheet has no rows.
@@ -462,6 +520,7 @@ impl SheetData {
 
     /// Removes every cell of a row, and the row.
     pub fn remove_row(&mut self, row: i32) {
+        self.forget_row_cse_before_images(row);
         if self.observer.active() {
             for (c, cell) in self.cells_in_row(row) {
                 self.observer.removal(row, c, Some(&cell), self);
@@ -501,6 +560,7 @@ impl SheetData {
         if delta == 0 {
             return;
         }
+        self.clear_cse_before_images();
         let rows: Vec<i32> = self
             .rows_in_order()
             .map(|(row, _)| row)
@@ -551,6 +611,7 @@ impl SheetData {
         if delta == 0 {
             return;
         }
+        self.clear_cse_before_images();
         if self.observer.active() {
             // Before anything moves, as in `displace_rows`
             let mut positions = Vec::new();
@@ -591,6 +652,7 @@ impl SheetData {
     /// Replaces the cells of a row. The row exists afterwards, even with no
     /// cells. If a column is given twice the last one stays.
     pub fn set_row(&mut self, row: i32, cells: impl IntoIterator<Item = (i32, Cell)>) {
+        self.forget_row_cse_before_images(row);
         // Collected at its exact size: a row grown cell by cell from empty
         // starts with room for four, and a sheet with a million short rows
         // paid for that four times over.

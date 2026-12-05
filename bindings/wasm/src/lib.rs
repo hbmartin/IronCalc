@@ -14,8 +14,9 @@ use ironcalc_base::{
     },
     types::{CellType, Color, Link, Style, StyleIncludes},
     worksheet::NavigationDirection,
-    BorderArea, ClipboardData, DefinedNameEntry, NamedFunctionEntry, UserModel as BaseModel,
-    COLUMN_WIDTH_FACTOR, DEFAULT_COLUMN_WIDTH, DEFAULT_ROW_HEIGHT, ROW_HEIGHT_FACTOR,
+    BorderArea, ClipboardData, DefinedNameEntry, ExternalReplayError, NamedFunctionEntry,
+    UserModel as BaseModel, COLUMN_WIDTH_FACTOR, DEFAULT_COLUMN_WIDTH, DEFAULT_ROW_HEIGHT,
+    ROW_HEIGHT_FACTOR,
 };
 
 fn to_js_error(error: String) -> JsError {
@@ -233,8 +234,22 @@ impl Model {
     }
 
     #[wasm_bindgen(js_name = "applyExternalDiffs")]
-    pub fn apply_external_diffs(&mut self, diffs: &[u8]) -> Result<(), JsError> {
-        self.model.apply_external_diffs(diffs).map_err(to_js_error)
+    pub fn apply_external_diffs(&mut self, diffs: &[u8]) -> Result<(), JsValue> {
+        self.model
+            .apply_external_diffs_classified(diffs)
+            .map_err(|failure| {
+                let (name, message) = match failure {
+                    ExternalReplayError::RetryableConflict(message) => {
+                        ("IronCalcReplayConflict", message)
+                    }
+                    ExternalReplayError::ResyncRequired(message) => {
+                        ("IronCalcReplayResyncRequired", message)
+                    }
+                };
+                let error = js_sys::Error::new(&message);
+                error.set_name(name);
+                error.into()
+            })
     }
 
     #[wasm_bindgen(js_name = "getCellContent")]

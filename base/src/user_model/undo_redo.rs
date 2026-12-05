@@ -784,18 +784,21 @@ impl<'a> UserModel<'a> {
                     new_value,
                     old_values: _,
                 } => {
-                    if arrays.blocks_range(&Area {
+                    let area = Area {
                         sheet: *sheet,
                         row: *row,
                         column: *column,
                         width: *width,
                         height: *height,
-                    }) {
+                    };
+                    if arrays.blocks_range(&area) {
                         continue;
                     }
                     needs_evaluation = true;
-                    self.model.set_user_array_formula(
-                        *sheet, *row, *column, *width, *height, new_value,
+                    self.model.set_replayed_array_formula(
+                        &area,
+                        new_value,
+                        arrays.remember_array_displacement,
                     )?;
                 }
                 Diff::SetColumnWidth {

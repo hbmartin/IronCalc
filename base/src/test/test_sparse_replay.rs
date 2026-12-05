@@ -2281,6 +2281,190 @@ fn blank_array_assignment_undo_retires_derived_spill_children() {
 }
 
 #[test]
+fn csv_merge_undo_rejects_a_foreign_array_atomically_and_can_retry() {
+    use crate::ExternalReplayError;
+
+    for width in [1, 2] {
+        for local in [false, true] {
+            let mut source = UserModel::from_model(new_empty_model());
+            let merged = area(1, 1, 2, 1);
+            source.set_user_input(0, 1, 1, "original").unwrap();
+            source.merge_cells(&merged).unwrap();
+            source.flush_send_queue();
+            let mut peer = replay_peer(&source);
+            source.paste_csv_string(&merged, "1\t2").unwrap();
+            peer.apply_external_diffs(&source.flush_send_queue())
+                .unwrap();
+            assert!(source.get_merged_cells(0).unwrap().is_empty());
+            peer.set_user_array_formula(0, 1, 1, width, 1, "={31,32}")
+                .unwrap();
+
+            if local {
+                source
+                    .apply_external_diffs(&peer.flush_send_queue())
+                    .unwrap();
+                let before = source.to_bytes();
+                assert!(source
+                    .undo()
+                    .unwrap_err()
+                    .contains("Clipboard replay is blocked"));
+                assert_eq!(source.to_bytes(), before);
+                assert!(source.can_undo());
+                assert!(
+                    bitcode::decode::<Vec<QueueDiffs>>(&source.flush_send_queue())
+                        .unwrap()
+                        .is_empty()
+                );
+                source
+                    .model
+                    .range_clear_contents(&area(1, 1, width, 1))
+                    .unwrap();
+                source.undo().unwrap();
+                assert_eq!(source.get_merged_cells(0).unwrap().len(), 1);
+                assert_eq!(value(&source, 1, 1), "original");
+            } else {
+                source.undo().unwrap();
+                assert_eq!(source.get_merged_cells(0).unwrap().len(), 1);
+                let mut packet =
+                    bitcode::decode::<Vec<QueueDiffs>>(&source.flush_send_queue()).unwrap();
+                packet.insert(
+                    0,
+                    QueueDiffs {
+                        r#type: DiffType::Redo,
+                        list: vec![Diff::SetCellValue {
+                            sheet: 0,
+                            row: 1,
+                            column: 26,
+                            new_value: "earlier edit".into(),
+                            old_value: Box::new(None),
+                        }],
+                    },
+                );
+                let packet = bitcode::encode(&packet);
+                let before = peer.to_bytes();
+                assert!(matches!(
+                    peer.apply_external_diffs_classified(&packet),
+                    Err(ExternalReplayError::RetryableConflict(_))
+                ));
+                assert_eq!(peer.to_bytes(), before);
+                assert_eq!(value(&peer, 1, 26), "");
+                peer.range_clear_contents(&area(1, 1, width, 1)).unwrap();
+                peer.apply_external_diffs(&packet).unwrap();
+                assert_eq!(peer.get_merged_cells(0).unwrap().len(), 1);
+                assert_eq!(value(&peer, 1, 1), "original");
+                assert_eq!(value(&peer, 1, 26), "earlier edit");
+            }
+        }
+    }
+}
+
+#[test]
+fn concurrent_merge_recovers_displaced_authored_values_on_live_replicas() {
+    for paused in [false, true] {
+        let mut source = UserModel::from_model(new_empty_model());
+        source.set_user_input(0, 2, 1, "=7*3").unwrap();
+        source.set_user_input(0, 2, 2, "17").unwrap();
+        source.flush_send_queue();
+        let mut writer = replay_peer(&source);
+        let mut observer = replay_peer(&source);
+        if paused {
+            source.pause_evaluation();
+            writer.pause_evaluation();
+            observer.pause_evaluation();
+        }
+        source.merge_cells(&area(2, 2, 2, 1)).unwrap();
+        writer
+            .set_user_array_formula(0, 2, 1, 3, 1, "={1,2,3}")
+            .unwrap();
+        let link = Link::External {
+            target: "https://example.com/later".into(),
+            tooltip: None,
+        };
+        writer.set_cell_link(0, 2, 1, link.clone(), None).unwrap();
+        let array = writer.flush_send_queue();
+        let merge = source.flush_send_queue();
+        observer.apply_external_diffs(&array).unwrap();
+        observer.evaluate();
+        source.apply_external_diffs(&array).unwrap();
+        writer.apply_external_diffs(&merge).unwrap();
+        observer.apply_external_diffs(&merge).unwrap();
+        for replica in [&mut source, &mut writer, &mut observer] {
+            assert_eq!(replica.get_cell_content(0, 2, 1).unwrap(), "=7*3");
+            assert_eq!(value(replica, 2, 2), "17");
+            assert_eq!(replica.get_merged_cells(0).unwrap().len(), 1);
+            assert_eq!(replica.get_cell_link(0, 2, 1).unwrap(), Some(link.clone()));
+            assert!(replica.get_cell_style(0, 2, 1).unwrap().font.u);
+            replica.evaluate();
+            assert_eq!(value(replica, 2, 1), "21");
+            assert_spill_owners(replica);
+        }
+    }
+}
+
+#[test]
+fn standalone_merge_without_the_array_before_image_requires_resync() {
+    use crate::ExternalReplayError;
+
+    let mut source = UserModel::from_model(new_empty_model());
+    source.set_user_input(0, 2, 2, "17").unwrap();
+    source.flush_send_queue();
+    let mut writer = replay_peer(&source);
+    writer
+        .set_user_array_formula(0, 2, 1, 3, 1, "={1,2,3}")
+        .unwrap();
+    let mut reloaded = replay_peer(&writer);
+    source.set_user_input(0, 1, 26, "earlier edit").unwrap();
+    source.merge_cells(&area(2, 2, 2, 1)).unwrap();
+    let packet = source.flush_send_queue();
+
+    // Re-entering the same formula creates a new owner, even though its text
+    // and footprint are identical. Its predecessor's history is unavailable.
+    writer
+        .set_user_array_formula(0, 2, 1, 3, 1, "={1,2,3}")
+        .unwrap();
+    for replica in [&mut reloaded, &mut writer] {
+        let before = replica.to_bytes();
+        assert!(matches!(
+            replica.apply_external_diffs_classified(&packet),
+            Err(ExternalReplayError::ResyncRequired(message)) if message.contains("cannot recover")
+        ));
+        assert_eq!(replica.to_bytes(), before);
+        assert_eq!(value(replica, 1, 26), "");
+        assert_eq!(replica.get_cell_content(0, 2, 1).unwrap(), "={1,2,3}");
+        assert_spill_owners(replica);
+    }
+}
+
+#[test]
+fn single_cell_cse_at_merge_anchor_replays_consistently_in_both_orders() {
+    for (paused, move_content) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut source = UserModel::from_model(new_empty_model());
+        source
+            .set_user_input(0, 1, if move_content { 2 } else { 1 }, "6")
+            .unwrap();
+        source.flush_send_queue();
+        let mut peer = replay_peer(&source);
+        if paused {
+            source.pause_evaluation();
+            peer.pause_evaluation();
+        }
+        source.merge_cells(&area(1, 1, 2, 1)).unwrap();
+        peer.set_user_array_formula(0, 1, 1, 1, 1, "=7").unwrap();
+        let merge = source.flush_send_queue();
+        let array = peer.flush_send_queue();
+        source.apply_external_diffs(&array).unwrap();
+        peer.apply_external_diffs(&merge).unwrap();
+        for replica in [&source, &peer] {
+            assert_eq!(replica.get_merged_cells(0).unwrap().len(), 1);
+            assert_eq!(
+                replica.get_cell_content(0, 1, 1).unwrap(),
+                if move_content { "6" } else { "=7" }
+            );
+        }
+    }
+}
+
+#[test]
 fn concurrent_standalone_merge_wins_over_cse_on_both_replicas() {
     for (paused, move_content) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut source = UserModel::from_model(new_empty_model());

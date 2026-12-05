@@ -42,4 +42,5 @@ mod saved;
 #[cfg(test)]
 mod test;
 
+pub(crate) use chunks::CseBeforeImage;
 pub use chunks::SheetData;

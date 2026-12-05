@@ -415,6 +415,7 @@ impl<'a> Model<'a> {
         let mut new_worksheet = self.workbook.worksheet(source_index)?.clone();
         new_worksheet.name = new_name.clone();
         new_worksheet.sheet_id = new_sheet_id;
+        new_worksheet.sheet_data.clear_cse_before_images();
 
         // Retarget the copied formulas: references to the source sheet become
         // references to the new sheet, everything else is left as-is. Implicit
