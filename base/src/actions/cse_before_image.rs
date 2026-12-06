@@ -256,6 +256,8 @@ impl Model<'_> {
             )
         };
         let mut cells = std::collections::HashMap::with_capacity(before.cells.len());
+        // Saved values hold no positions (captures never save spill cells),
+        // so only hidden formulas need rewriting.
         for (&position, cell) in &before.cells {
             let target = translate(position);
             let mut cell = cell.clone();

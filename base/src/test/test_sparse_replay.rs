@@ -4192,6 +4192,35 @@ fn raw_array_write_does_not_capture_displaced_values() {
 }
 
 #[test]
+fn before_images_never_save_derived_spills_so_moves_need_no_anchor_remap() {
+    let mut model = UserModel::from_model(new_empty_model());
+    model.set_user_input(0, 1, 1, "=SEQUENCE(3)").unwrap();
+    model.set_user_input(0, 3, 2, "kept").unwrap();
+    assert!(matches!(
+        model.model.workbook.worksheets[0].cell(2, 1).as_deref(),
+        Some(Cell::SpillCell { a: (1, 1), .. })
+    ));
+    // The array covers the dynamic spill children A2:A3 and the value B3.
+    model
+        .set_user_array_formula(0, 2, 1, 2, 2, "={1,2;3,4}")
+        .unwrap();
+    model.insert_rows(0, 1, 1).unwrap();
+    let image = model.model.workbook.worksheets[0]
+        .sheet_data
+        .cse_before_image(3, 1)
+        .unwrap();
+    // Relocation leaves saved values' contents alone: a saved spill would
+    // keep a stale anchor, so captures must keep skipping them.
+    assert_eq!(image.cells.len(), 1);
+    assert!(matches!(
+        image.cells.get(&(4, 2)),
+        Some(crate::sheet_data::SavedCseCell::Value(
+            Cell::SharedString { .. }
+        ))
+    ));
+}
+
+#[test]
 fn retiring_blocked_arrays_restores_vacant_children_and_protects_conflicting_edits() {
     use crate::ExternalReplayError;
     let mut merger = UserModel::from_model(new_empty_model());
