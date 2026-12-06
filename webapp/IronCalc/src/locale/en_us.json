@@ -218,6 +218,9 @@
   },
   "historyConflict": {
     "keep": "Keep edit",
+    "message": "Restoring this merge would risk losing values behind a fixed-size array. Resolve the conflict or skip this history entry.",
+    "noLongerBlockedMessage": "Nothing was skipped because the merge no longer blocks this history entry. Try again.",
+    "noLongerBlockedTitle": "History is no longer blocked",
     "skipRedo": "Skip redo",
     "skipUndo": "Skip undo",
     "title": "Merge blocks history replay"
