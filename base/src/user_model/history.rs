@@ -507,11 +507,16 @@ impl History {
         }
     }
 
+    /// Drop a blocked entry. A skipped undo stays applied, so older undo
+    /// entries remain valid; later redo entries were recorded on top of a
+    /// skipped redo, so they are dropped with it, as after a new edit.
     pub fn discard_top(&mut self, direction: &DiffType) {
         match direction {
-            DiffType::Undo => self.undo_stack.pop(),
-            DiffType::Redo => self.redo_stack.pop(),
-        };
+            DiffType::Undo => {
+                self.undo_stack.pop();
+            }
+            DiffType::Redo => self.redo_stack.clear(),
+        }
         self.revision += 1;
     }
 

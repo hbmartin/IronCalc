@@ -419,7 +419,8 @@ impl<'a> UserModel<'a> {
         self.skip_blocked_history(DiffType::Undo)
     }
 
-    /// Discards the same redo entry after a merge recovery conflict, if still blocked.
+    /// Discards the same redo entry after a merge recovery conflict, if still
+    /// blocked, along with the later redo entries recorded on top of it.
     pub fn skip_blocked_redo(&mut self) -> bool {
         self.skip_blocked_history(DiffType::Redo)
     }

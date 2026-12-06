@@ -4228,7 +4228,7 @@ fn retiring_blocked_arrays_restores_vacant_children_and_protects_conflicting_edi
 }
 
 #[test]
-fn blocked_local_merge_replay_can_skip_only_the_current_history_entry() {
+fn blocked_local_merge_replay_can_skip_the_blocked_history_entry() {
     use crate::LocalReplayError;
     let merge = area(2, 2, 2, 1);
     for (undo, resolve) in [(true, false), (false, false), (true, true), (false, true)] {
@@ -4300,8 +4300,12 @@ fn blocked_local_merge_replay_can_skip_only_the_current_history_entry() {
                 .unwrap()
                 .is_empty()
         );
+        // A skipped undo stays applied, so the older "keep" edit still undoes.
+        // The "keep" redo was recorded on top of the skipped merge: it goes too.
+        assert!(receiver.can_undo());
+        assert!(!receiver.can_redo());
         replay(&mut receiver).unwrap();
-        assert_eq!(value(&receiver, 20, 1), if undo { "" } else { "keep" });
+        assert_eq!(value(&receiver, 20, 1), "");
         assert_eq!(receiver.get_cell_content(0, 2, 1).unwrap(), "={1,2,3}");
     }
 }
