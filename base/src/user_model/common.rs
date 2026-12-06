@@ -60,7 +60,8 @@ impl std::error::Error for ExternalReplayError {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HistoryConflict {
     /// A peer array covers a merge, and the values behind it were never saved.
-    /// Editing cannot resolve it: resync or skip the entry.
+    /// Resync to recover the missing values if they are available. Clearing
+    /// the array can unblock a retry if it is safe to discard the array.
     MergeResync,
     /// A merge cannot restore the saved cells behind an array over an intervening edit.
     MergeRestore,
@@ -97,7 +98,7 @@ impl std::fmt::Display for LocalReplayError {
         match self {
             Self::SkippableConflict(conflict) => f.write_str(match conflict {
                 HistoryConflict::MergeResync => {
-                    "Merge replay cannot recover the values behind a fixed-size array. Resync, or skip this history entry."
+                    "Merge replay cannot recover the values behind a fixed-size array. Resync if you need the missing values. If you can discard the array, clear it and retry. You can also skip this history entry."
                 }
                 HistoryConflict::MergeRestore => {
                     "Merge replay cannot restore the saved cells behind a fixed-size array over an intervening edit. Resolve the conflict or skip this history entry."

@@ -14,23 +14,13 @@ use ironcalc_base::{
     },
     types::{CellType, Color, Link, Style, StyleIncludes},
     worksheet::NavigationDirection,
-    BorderArea, ClipboardData, DefinedNameEntry, ExternalReplayError, LocalReplayError,
-    NamedFunctionEntry, UserModel as BaseModel, COLUMN_WIDTH_FACTOR, DEFAULT_COLUMN_WIDTH,
-    DEFAULT_ROW_HEIGHT, ROW_HEIGHT_FACTOR,
+    BorderArea, ClipboardData, DefinedNameEntry, ExternalReplayError, HistoryConflict,
+    LocalReplayError, NamedFunctionEntry, UserModel as BaseModel, COLUMN_WIDTH_FACTOR,
+    DEFAULT_COLUMN_WIDTH, DEFAULT_ROW_HEIGHT, ROW_HEIGHT_FACTOR,
 };
 
 fn to_js_error(error: String) -> JsError {
     JsError::new(&error.to_string())
-}
-
-fn local_replay_error(error: LocalReplayError) -> JsValue {
-    let js_error = js_sys::Error::new(&error.to_string());
-    // The name predates paste and autofill conflicts, and is kept for hosts
-    // that match on it: it marks every skippable history conflict.
-    if matches!(error, LocalReplayError::SkippableConflict(_)) {
-        js_error.set_name("IronCalcMergeHistoryConflict");
-    }
-    js_error.into()
 }
 
 /// Return an array with a list of all the tokens from a formula
@@ -143,9 +133,64 @@ fn leak_str(s: &str) -> &'static str {
     Box::leak(s.to_owned().into_boxed_str())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HistoryDirection {
+    Undo,
+    Redo,
+}
+
 #[wasm_bindgen]
 pub struct Model {
     model: BaseModel<'static>,
+    blocked_history: Option<(HistoryDirection, js_sys::Error)>,
+}
+
+impl Model {
+    fn from_base_model(model: BaseModel<'static>) -> Self {
+        Self {
+            model,
+            blocked_history: None,
+        }
+    }
+
+    fn replay_history(&mut self, direction: HistoryDirection) -> Result<(), JsValue> {
+        self.blocked_history = None;
+        let result = match direction {
+            HistoryDirection::Undo => self.model.undo_classified(),
+            HistoryDirection::Redo => self.model.redo_classified(),
+        };
+        let Err(error) = result else {
+            return Ok(());
+        };
+        let js_error = js_sys::Error::new(&error.to_string());
+        if let LocalReplayError::SkippableConflict(conflict) = error {
+            // Hosts use this name to recognize every skippable history conflict.
+            js_error.set_name("IronCalcMergeHistoryConflict");
+            let kind = match conflict {
+                HistoryConflict::MergeResync => "merge-resync",
+                HistoryConflict::MergeRestore => "merge-restore",
+                HistoryConflict::Autofill => "autofill",
+                HistoryConflict::Clipboard => "clipboard",
+            };
+            js_sys::Reflect::set(&js_error, &"conflictKind".into(), &kind.into())?;
+            self.blocked_history = Some((direction, js_error.clone()));
+        }
+        Err(js_error.into())
+    }
+
+    fn discard_blocked_history(&mut self, direction: HistoryDirection) -> bool {
+        if self
+            .blocked_history
+            .as_ref()
+            .is_some_and(|(blocked_direction, _)| *blocked_direction == direction)
+        {
+            self.blocked_history = None;
+        }
+        match direction {
+            HistoryDirection::Undo => self.model.skip_blocked_undo(),
+            HistoryDirection::Redo => self.model.skip_blocked_redo(),
+        }
+    }
 }
 
 #[wasm_bindgen]
@@ -175,14 +220,14 @@ impl Model {
         let language_id = leak_str(language_id);
         let model =
             BaseModel::new_empty(name, locale, timezone, language_id).map_err(to_js_error)?;
-        Ok(Model { model })
+        Ok(Self::from_base_model(model))
     }
 
     #[wasm_bindgen(js_name = "fromBytes")]
     pub fn from_bytes(bytes: &[u8], language_id: &str) -> Result<Model, JsError> {
         let language_id = leak_str(language_id);
         let model = BaseModel::from_bytes(bytes, language_id).map_err(to_js_error)?;
-        Ok(Model { model })
+        Ok(Self::from_base_model(model))
     }
 
     /// Loads a workbook from the bytes of an xlsx file.
@@ -200,27 +245,40 @@ impl Model {
         let calc_model =
             ironcalc::import::load_from_xlsx_bytes(bytes, name, locale, timezone, language_id)
                 .map_err(|e| to_js_error(e.to_string()))?;
-        Ok(Model {
-            model: BaseModel::from_model(calc_model),
-        })
+        Ok(Self::from_base_model(BaseModel::from_model(calc_model)))
     }
 
     pub fn undo(&mut self) -> Result<(), JsValue> {
-        self.model.undo_classified().map_err(local_replay_error)
+        self.replay_history(HistoryDirection::Undo)
     }
 
     pub fn redo(&mut self) -> Result<(), JsValue> {
-        self.model.redo_classified().map_err(local_replay_error)
+        self.replay_history(HistoryDirection::Redo)
+    }
+
+    /// Skips the history entry associated with the original error thrown by
+    /// this model's latest undo or redo attempt. Returns false if the error
+    /// was superseded, the history changed, or the entry is no longer blocked.
+    /// A successful redo skip also discards later pending redos.
+    #[wasm_bindgen(js_name = "skipBlockedHistory")]
+    pub fn skip_blocked_history(&mut self, error: &js_sys::Error) -> bool {
+        let Some((direction, pending_error)) = &self.blocked_history else {
+            return false;
+        };
+        if !js_sys::Object::is(error.as_ref(), pending_error.as_ref()) {
+            return false;
+        }
+        self.discard_blocked_history(*direction)
     }
 
     #[wasm_bindgen(js_name = "skipBlockedUndo")]
     pub fn skip_blocked_undo(&mut self) -> bool {
-        self.model.skip_blocked_undo()
+        self.discard_blocked_history(HistoryDirection::Undo)
     }
 
     #[wasm_bindgen(js_name = "skipBlockedRedo")]
     pub fn skip_blocked_redo(&mut self) -> bool {
-        self.model.skip_blocked_redo()
+        self.discard_blocked_history(HistoryDirection::Redo)
     }
 
     #[wasm_bindgen(js_name = "canUndo")]

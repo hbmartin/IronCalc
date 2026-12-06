@@ -96,6 +96,7 @@ const Workbook = (
   const [blockedHistory, setBlockedHistory] = useState<{
     direction: "undo" | "redo";
     model: Model;
+    error: Error;
   } | null>(null);
   const activeBlockedHistory =
     canEdit && blockedHistory?.model === model ? blockedHistory : null;
@@ -158,20 +159,49 @@ const Workbook = (
       }
     }
   }, []);
+  const historyConflictMessage = (error: Error) => {
+    const kind = "conflictKind" in error ? error.conflictKind : undefined;
+    switch (kind) {
+      case "merge-resync":
+        return t("historyConflict.mergeResyncMessage");
+      case "merge-restore":
+        return t("historyConflict.mergeRestoreMessage");
+      case "autofill":
+        return t("historyConflict.autofillMessage");
+      case "clipboard":
+        return t("historyConflict.clipboardMessage");
+      default:
+        return t("historyConflict.genericMessage");
+    }
+  };
   // A blocked merge, paste or autofill history entry opens the skip dialog and
   // never throws. Other failures show an alert, and are rethrown when `rethrow`
   // is set so a host application calling the imperative handle learns of them.
   const replayHistory = (direction: "undo" | "redo", rethrow: boolean) => {
     try {
       model[direction]();
+      setBlockedHistory(null);
     } catch (error) {
       if (
         error instanceof Error &&
         error.name === "IronCalcMergeHistoryConflict"
       ) {
-        setBlockedHistory({ direction, model });
+        if (typeof model.skipBlockedHistory === "function") {
+          // This prompt records consent for one failed replay. A later
+          // failure on the same model must get its own confirmation.
+          setBlockedHistory((pending) =>
+            pending?.model === model ? pending : { direction, model, error },
+          );
+        } else {
+          setBlockedHistory(null);
+          setAlertDialog({
+            title: t("historyConflict.title"),
+            message: historyConflictMessage(error),
+          });
+        }
         return;
       }
+      setBlockedHistory(null);
       setAlertDialog({
         title: direction === "undo" ? t("toolbar.undo") : t("toolbar.redo"),
         message: error instanceof Error ? error.message : String(error),
@@ -1433,10 +1463,7 @@ const Workbook = (
           if (!activeBlockedHistory) {
             return;
           }
-          const skipped =
-            activeBlockedHistory.direction === "undo"
-              ? model.skipBlockedUndo()
-              : model.skipBlockedRedo();
+          const skipped = model.skipBlockedHistory(activeBlockedHistory.error);
           if (!skipped) {
             setAlertDialog({
               title: t("historyConflict.keptTitle"),
@@ -1447,9 +1474,16 @@ const Workbook = (
         }}
         title={t("historyConflict.title")}
         message={
-          activeBlockedHistory?.direction === "redo"
-            ? t("historyConflict.redoMessage")
-            : t("historyConflict.undoMessage")
+          activeBlockedHistory && (
+            <>
+              <p>{historyConflictMessage(activeBlockedHistory.error)}</p>
+              <p>
+                {activeBlockedHistory.direction === "redo"
+                  ? t("historyConflict.redoMessage")
+                  : t("historyConflict.undoMessage")}
+              </p>
+            </>
+          )
         }
         confirmLabel={
           activeBlockedHistory?.direction === "redo"

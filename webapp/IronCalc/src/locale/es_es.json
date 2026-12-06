@@ -218,13 +218,18 @@
     "manage_named_ranges": "Gestionar rangos con nombre"
   },
   "historyConflict": {
+    "autofillMessage": "Un cambio incompatible bloquea este autorrelleno. Resuelve el conflicto antes de volver a intentarlo.",
+    "clipboardMessage": "Un cambio incompatible impide pegar. Resuelve el conflicto antes de volver a intentarlo.",
+    "genericMessage": "Revisa el cambio que causa el conflicto antes de volver a intentarlo.",
     "keptMessage": "Revisa la hoja actual antes de elegir otra acción del historial.",
     "keptTitle": "Se ha conservado el historial",
-    "redoMessage": "Resuelve el conflicto para rehacer este cambio. Al descartar las acciones pendientes, se elimina esta entrada y todas las posteriores de la lista de acciones que se pueden rehacer.",
+    "mergeRestoreMessage": "Un cambio posterior impide que esta combinación restaure las celdas guardadas debajo de una matriz de tamaño fijo. Resuelve el conflicto antes de volver a intentarlo.",
+    "mergeResyncMessage": "Faltan las celdas guardadas debajo de una matriz de tamaño fijo. Vuelve a sincronizar el libro si necesitas recuperarlas. Si puedes descartar la matriz, bórrala y vuelve a intentarlo.",
+    "redoMessage": "Al descartar las acciones pendientes, se elimina esta entrada y todas las posteriores de la lista de acciones que se pueden rehacer.",
     "skipRedo": "Descartar acciones pendientes de rehacer",
     "skipUndo": "Omitir deshacer",
     "title": "Un conflicto bloquea el historial",
-    "undoMessage": "Resuelve el conflicto para deshacer este cambio. Si omites esta acción, el cambio se mantiene."
+    "undoMessage": "Si omites esta acción, el cambio se mantiene."
   },
   "link_dialog": {
     "body_placeholder": "Mensaje (opcional)",
