@@ -3,13 +3,19 @@ use std::{borrow::Cow, sync::Arc};
 use crate::{
     constants::{LAST_COLUMN, LAST_ROW},
     display::{map_axis, AxisEdit},
-    expressions::parser::{
-        displace::{displaced_node, Displacement},
-        static_analysis::{run_static_analysis_on_node, StaticResult},
-        stringify::DisplaceData,
-        Node,
+    expressions::{
+        lexer::LexerMode,
+        parser::{
+            displace::{displaced_node, Displacement},
+            static_analysis::{run_static_analysis_on_node, StaticResult},
+            stringify::{to_rc_format, DisplaceData},
+            Node,
+        },
+        types::CellReferenceRC,
     },
-    sheet_data::{CseBeforeImage, CseBeforeImages},
+    language::get_default_language,
+    locale::get_default_locale,
+    sheet_data::{CseBeforeImage, CseBeforeImages, SavedCseCell},
     types::{ArrayKind, Cell, FormulaValue},
     Model,
 };
@@ -178,8 +184,7 @@ impl CseAxisEdit {
 }
 
 impl Model<'_> {
-    /// Detach the sparse images before moving cells. If the structural edit
-    /// fails partway, dropping these images prevents restoring stale history.
+    /// Detach the sparse images before moving cells in the structural stage.
     pub(super) fn take_axis_before_images(&mut self) -> SavedImages {
         self.workbook
             .worksheets
@@ -194,11 +199,18 @@ impl Model<'_> {
     }
 
     pub(super) fn restore_axis_before_images(&mut self, images: SavedImages, edit: CseAxisEdit) {
+        if images.is_empty() {
+            return;
+        }
+        let mut parser = self.parser.clone();
+        parser.set_lexer_mode(LexerMode::R1C1);
+        parser.set_locale(get_default_locale());
+        parser.set_language(get_default_language());
         for (sheet, images) in images {
             let mut restored = CseBeforeImages::with_capacity(images.len());
             for (&anchor, before) in images.iter() {
                 if let Some((destination, before)) =
-                    self.relocate_cse_before_image(&edit, sheet, anchor, before)
+                    self.relocate_cse_before_image(&edit, sheet, anchor, before, &mut parser)
                 {
                     restored.insert(destination, before);
                 }
@@ -210,11 +222,12 @@ impl Model<'_> {
     }
 
     fn relocate_cse_before_image(
-        &mut self,
+        &self,
         edit: &CseAxisEdit,
         sheet: u32,
         anchor: (i32, i32),
         before: &Arc<CseBeforeImage>,
+        parser: &mut crate::expressions::parser::Parser<'_>,
     ) -> Option<((i32, i32), Arc<CseBeforeImage>)> {
         let destination = edit.array_destination(sheet, anchor, before.extent)?;
         let ws = &self.workbook.worksheets[sheet as usize];
@@ -224,7 +237,12 @@ impl Model<'_> {
         ) {
             return None;
         }
-        if destination == anchor && !before.cells.values().any(Cell::has_formula) {
+        if destination == anchor
+            && !before
+                .cells
+                .values()
+                .any(|cell| matches!(cell, SavedCseCell::Formula { .. }))
+        {
             return Some((destination, Arc::clone(before)));
         }
         let translate = |(row, column): (i32, i32)| {
@@ -237,27 +255,22 @@ impl Model<'_> {
         for (&position, cell) in &before.cells {
             let target = translate(position);
             let mut cell = cell.clone();
-            if let Some(formula) = cell.get_formula() {
-                let (node, _) = self
-                    .parsed_formulas
-                    .get(sheet as usize)?
-                    .get(formula as usize)?;
-                if let Cow::Owned(node) = edit.rewrite(sheet, position, target, node)? {
-                    let style = cell.get_style();
-                    let analysis = run_static_analysis_on_node(&node);
-                    let dynamic = !matches!(analysis, StaticResult::Scalar);
-                    let formula = self.shared_formula_index(sheet, node, analysis).ok()?;
-                    cell = if dynamic {
-                        Cell::ArrayFormula {
-                            kind: ArrayKind::Dynamic,
-                            f: formula,
-                            s: style,
-                            r: (1, 1),
-                            v: FormulaValue::Unevaluated,
-                        }
-                    } else {
-                        Cell::new_formula(formula, style)
-                    };
+            if let SavedCseCell::Formula {
+                text,
+                dynamic,
+                value,
+            } = &mut cell
+            {
+                let context = CellReferenceRC {
+                    sheet: ws.get_name(),
+                    row: position.0,
+                    column: position.1,
+                };
+                let node = parser.parse(text, &context);
+                if let Cow::Owned(node) = edit.rewrite(sheet, position, target, &node)? {
+                    *dynamic = !matches!(run_static_analysis_on_node(&node), StaticResult::Scalar);
+                    *text = to_rc_format(&node);
+                    *value = FormulaValue::Unevaluated;
                 }
             }
             cells.insert(target, cell);

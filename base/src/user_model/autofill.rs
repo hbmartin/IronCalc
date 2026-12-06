@@ -546,6 +546,10 @@ impl<'a> UserModel<'a> {
             }
         }
         self.apply_fill_merge_creation(sheet, &plan, &mut diff_list)?;
+        super::array_replay::mark_merge_edit(
+            &mut diff_list,
+            super::history::MergeEditOrigin::Autofill,
+        );
         self.push_cell_diffs(diff_list)?;
         self.evaluate_if_not_paused();
         Ok(())
@@ -751,6 +755,10 @@ impl<'a> UserModel<'a> {
             }
         }
         self.apply_fill_merge_creation(sheet, &plan, &mut diff_list)?;
+        super::array_replay::mark_merge_edit(
+            &mut diff_list,
+            super::history::MergeEditOrigin::Autofill,
+        );
         self.push_cell_diffs(diff_list)?;
         self.evaluate_if_not_paused();
         Ok(())

@@ -333,7 +333,8 @@ impl UserModel<'_> {
             | Diff::UpdateConditionalFormatting { .. }
             | Diff::SwapConditionalFormattingPriority { .. }
             | Diff::SetCellLink { .. }
-            | Diff::CseReplay(_) => {}
+            | Diff::CseReplay(_)
+            | Diff::MergeEditOrigin(_) => {}
         }
         if let Some(ref area) = area {
             if matches!(diff, Diff::SetCellValue { .. } | Diff::SetArrayValue { .. })

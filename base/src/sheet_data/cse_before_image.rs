@@ -1,6 +1,6 @@
 use std::{collections::HashMap, sync::Arc};
 
-use crate::types::{Cell, Styles};
+use crate::types::{Cell, FormulaValue, Styles};
 
 pub(crate) type CseBeforeImages = HashMap<(i32, i32), Arc<CseBeforeImage>>;
 
@@ -8,8 +8,19 @@ pub(crate) type CseBeforeImages = HashMap<(i32, i32), Arc<CseBeforeImage>>;
 #[derive(Clone, Debug)]
 pub(crate) struct CseBeforeImage {
     pub extent: (i32, i32),
-    pub cells: HashMap<(i32, i32), Cell>,
+    pub cells: HashMap<(i32, i32), SavedCseCell>,
     pub styles: HashMap<(i32, i32), CseStyleChange>,
+}
+
+/// A formula hidden by a CSE has no slot in the live formula table.
+#[derive(Clone, Debug)]
+pub(crate) enum SavedCseCell {
+    Value(Cell),
+    Formula {
+        text: String,
+        dynamic: bool,
+        value: FormulaValue,
+    },
 }
 
 /// The only style fields that writing an array formula can change.
@@ -79,5 +90,27 @@ impl CseStyleChange {
         } else {
             index
         })
+    }
+}
+
+pub(crate) fn rewrite_saved_formulas(
+    images: &mut Option<Arc<CseBeforeImages>>,
+    mut rewrite: impl FnMut(&str) -> String,
+) {
+    let Some(images) = images else {
+        return;
+    };
+    for image in Arc::make_mut(images).values_mut() {
+        if image
+            .cells
+            .values()
+            .any(|cell| matches!(cell, SavedCseCell::Formula { .. }))
+        {
+            for cell in Arc::make_mut(image).cells.values_mut() {
+                if let SavedCseCell::Formula { text, .. } = cell {
+                    *text = rewrite(text);
+                }
+            }
+        }
     }
 }

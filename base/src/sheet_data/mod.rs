@@ -44,4 +44,6 @@ mod test;
 
 mod cse_before_image;
 pub use chunks::SheetData;
-pub(crate) use cse_before_image::{CseBeforeImage, CseBeforeImages};
+pub(crate) use cse_before_image::{
+    rewrite_saved_formulas, CseBeforeImage, CseBeforeImages, SavedCseCell,
+};

@@ -40,6 +40,12 @@ pub(crate) struct CseReplayMetadata {
 }
 
 #[derive(Clone, Encode, Decode)]
+pub(crate) enum MergeEditOrigin {
+    CsvPaste,
+    Autofill,
+}
+
+#[derive(Clone, Encode, Decode)]
 pub(crate) enum Diff {
     // Cell diffs
     SetCellValue {
@@ -372,6 +378,7 @@ pub(crate) enum Diff {
         new_value: IterativeCalculation,
     },
     CseReplay(Box<CseReplayMetadata>),
+    MergeEditOrigin(MergeEditOrigin),
 }
 
 impl Diff {
@@ -480,10 +487,12 @@ pub(crate) struct HistoryEntry {
 pub(crate) struct History {
     pub(crate) undo_stack: Vec<HistoryEntry>,
     pub(crate) redo_stack: Vec<HistoryEntry>,
+    pub(super) revision: u64,
 }
 
 impl History {
     pub fn push(&mut self, diff_list: DiffList) {
+        self.revision += 1;
         self.undo_stack.push(HistoryEntry {
             diffs: diff_list,
             display: Default::default(),
@@ -498,18 +507,27 @@ impl History {
         }
     }
 
+    pub fn discard_top(&mut self, direction: &DiffType) {
+        match direction {
+            DiffType::Undo => self.undo_stack.pop(),
+            DiffType::Redo => self.redo_stack.pop(),
+        };
+        self.revision += 1;
+    }
+
     pub fn move_entry(&mut self, direction: &DiffType) -> Option<HistoryEntry> {
         let (from, to) = match direction {
             DiffType::Undo => (&mut self.undo_stack, &mut self.redo_stack),
             DiffType::Redo => (&mut self.redo_stack, &mut self.undo_stack),
         };
         let entry = from.pop()?;
+        self.revision += 1;
         to.push(entry.clone());
         Some(entry)
     }
 }
 
-#[derive(Clone, Encode, Decode)]
+#[derive(Clone, PartialEq, Eq, Encode, Decode)]
 pub enum DiffType {
     Undo,
     Redo,
