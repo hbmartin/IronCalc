@@ -130,8 +130,8 @@ impl PyUserModel {
         self.model.redo().map_err(to_py_err)
     }
 
-    /// Discards the undo entry that the last `undo` reported as blocked by
-    /// merged cells, if it is still blocked. Returns whether it was discarded.
+    /// Discards the undo entry that the last `undo` reported as blocked by a
+    /// merge or autofill conflict, if it is still blocked. Returns whether it was discarded.
     pub fn skip_blocked_undo(&mut self) -> bool {
         self.model.skip_blocked_undo()
     }

@@ -12,7 +12,9 @@
   },
   "common": {
     "apply": "Applica",
-    "cancel": "Annulla"
+    "cancel": "Annulla",
+    "close": "Chiudi",
+    "ok": "OK"
   },
   "conditional_formatting": {
     "add_new_rule": "Aggiungi una nuova regola",
@@ -213,13 +215,13 @@
     "manage_named_ranges": "Gestisci intervalli denominati"
   },
   "historyConflict": {
-    "keep": "Mantieni modifica",
-    "message": "Ripristinare questa unione di celle rischierebbe di perdere valori sotto una formula matriciale di dimensione fissa. Risolvi il conflitto o salta questa voce della cronologia.",
-    "noLongerBlockedMessage": "Non è stato saltato nulla perché l’unione delle celle non blocca più questa voce della cronologia. Riprova.",
-    "noLongerBlockedTitle": "La cronologia non è più bloccata",
-    "skipRedo": "Salta ripristino",
+    "keptMessage": "Controlla il foglio corrente prima di scegliere un’altra azione nella cronologia.",
+    "keptTitle": "Cronologia mantenuta",
+    "redoMessage": "Risolvi il conflitto per ripristinare questa modifica. Se scarti i ripristini in sospeso, questa voce e tutte le successive verranno rimosse.",
+    "skipRedo": "Scarta i ripristini in sospeso",
     "skipUndo": "Salta annullamento",
-    "title": "L’unione delle celle blocca la cronologia"
+    "title": "Un conflitto blocca la cronologia",
+    "undoMessage": "Risolvi il conflitto per annullare questa modifica. Se salti l’annullamento, la modifica rimane applicata."
   },
   "link_dialog": {
     "body_placeholder": "Messaggio (facoltativo)",
