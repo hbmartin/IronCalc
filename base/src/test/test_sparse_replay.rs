@@ -4340,6 +4340,37 @@ fn merge_changing_autofill_reports_its_own_atomic_conflict() {
 }
 
 #[test]
+fn merge_creating_autofill_rejects_a_peer_array_like_other_autofills() {
+    use crate::ExternalReplayError;
+    let mut sender = UserModel::from_model(new_empty_model());
+    sender.set_user_input(0, 1, 2, "1").unwrap();
+    sender.merge_cells(&area(1, 2, 2, 1)).unwrap();
+    sender.flush_send_queue();
+    let mut receiver = replay_peer(&sender);
+    let target = area(2, 2, 2, 1);
+    receiver
+        .set_user_array_formula(0, 2, 2, 2, 1, "={1,2}")
+        .unwrap();
+    sender.set_user_input(0, 1, 26, "earlier").unwrap();
+    // The fill only adds a merge (B2:C2); it removes none.
+    sender.auto_fill_rows(&area(1, 2, 2, 1), 2).unwrap();
+    assert_eq!(sender.get_merged_cells(0).unwrap().len(), 2);
+    let packet = sender.flush_send_queue();
+    let before = receiver.to_bytes();
+    // Atomic, like every autofill: the peer's array is not retired.
+    assert!(matches!(
+        receiver.apply_external_diffs_classified(&packet),
+        Err(ExternalReplayError::RetryableConflict(message)) if message.starts_with("Autofill")
+    ));
+    assert_eq!(receiver.to_bytes(), before);
+    receiver.range_clear_contents(&target).unwrap();
+    receiver.apply_external_diffs(&packet).unwrap();
+    assert_eq!(value(&receiver, 1, 26), "earlier");
+    assert_eq!(value(&receiver, 2, 2), "1");
+    assert_eq!(receiver.get_merged_cells(0).unwrap().len(), 2);
+}
+
+#[test]
 fn staged_external_renames_publish_history_and_pending_rewrites_only_on_success() {
     let mut receiver = UserModel::from_model(new_empty_model());
     receiver.new_sheet().unwrap();
