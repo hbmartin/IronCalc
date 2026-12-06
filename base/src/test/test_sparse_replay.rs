@@ -4134,6 +4134,53 @@ fn failed_axis_move_keeps_all_saved_cells_and_state() {
 }
 
 #[test]
+fn only_live_axis_moves_stage_a_copy_while_saved_cells_exist() {
+    let stagings = |model: &UserModel<'_>| model.model.evaluation.display.structural_stagings;
+    let mut model = UserModel::from_model(new_empty_model());
+    model.set_user_input(0, 5, 2, "17").unwrap();
+    model
+        .set_user_array_formula(0, 5, 1, 3, 1, "={1,2,3}")
+        .unwrap();
+    assert!(model.model.workbook.worksheets[0]
+        .sheet_data
+        .has_cse_before_images());
+
+    model.insert_rows(0, 20, 2).unwrap();
+    model.delete_rows(0, 20, 2).unwrap();
+    model.insert_columns(0, 10, 2).unwrap();
+    model.delete_columns(0, 10, 2).unwrap();
+    model.new_sheet().unwrap();
+    model.rename_sheet(1, "Other").unwrap();
+    model.duplicate_sheet(1).unwrap();
+    model.move_sheet(2, 1).unwrap();
+    model.delete_sheet(1).unwrap();
+    assert_eq!(stagings(&model), 0);
+
+    model.move_rows_action(0, 20, 1, 1).unwrap();
+    assert_eq!(stagings(&model), 1);
+    model.move_columns_action(0, 10, 1, 1).unwrap();
+    assert_eq!(stagings(&model), 2);
+
+    // A staged peer queue is already discarded on failure: no second copy.
+    model.flush_send_queue();
+    let mut peer = replay_peer(&model);
+    peer.merge_cells(&area(30, 1, 2, 1)).unwrap();
+    peer.move_rows_action(0, 20, 1, 1).unwrap();
+    model
+        .apply_external_diffs(&peer.flush_send_queue())
+        .unwrap();
+    assert_eq!(model.get_merged_cells(0).unwrap().len(), 1);
+    assert_eq!(stagings(&model), 2);
+
+    // The committed copy is live again, so local moves stay atomic.
+    model.move_rows_action(0, 20, 1, 1).unwrap();
+    assert_eq!(stagings(&model), 3);
+    assert!(model.model.workbook.worksheets[0]
+        .sheet_data
+        .has_cse_before_images());
+}
+
+#[test]
 fn raw_array_write_does_not_capture_displaced_values() {
     let mut raw = new_empty_model();
     raw._set("B2", "17");

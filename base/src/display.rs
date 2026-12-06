@@ -115,6 +115,8 @@ pub(crate) struct DisplayState {
     pub(crate) formatting_recovery: bool,
     stored_reads: Arc<AtomicBool>,
     journal: Option<Arc<Mutex<MutationJournal>>>,
+    /// Set on a staged replay copy, whose caller discards it on failure.
+    replay_staged: bool,
     #[cfg(test)]
     pub(crate) journal_positions: usize,
     #[cfg(test)]
@@ -134,6 +136,8 @@ pub(crate) struct DisplayState {
     #[cfg(test)]
     pub(crate) history_scans: usize,
     #[cfg(test)]
+    pub(crate) structural_stagings: usize,
+    #[cfg(test)]
     pub(crate) paste_cells: usize,
     #[cfg(test)]
     pub(crate) cse_discovery_visits: usize,
@@ -148,6 +152,12 @@ impl DisplayState {
         debug_assert_eq!(self.edit_depth, 0);
         self.journal = None;
         self.stored_reads = Arc::new(AtomicBool::new(false));
+        self.replay_staged = true;
+    }
+
+    /// Mark a committed staged replay copy as the live model again.
+    pub(crate) fn attach_after_replay(&mut self) {
+        self.replay_staged = false;
     }
 }
 
@@ -1433,21 +1443,29 @@ impl Model<'_> {
         }
     }
 
-    /// Preserve derived fields while structural code rewrites formulas and cells.
-    pub(crate) fn with_structural_display_edit<T>(
+    /// Like [`Self::with_structural_display_edit`], for an edit that can fail
+    /// after changing cells. While saved CSE cells exist, it runs on a copy
+    /// and keeps it only on success, so a failure loses neither cells nor
+    /// saved cells. A staged replay copy is already discarded on failure.
+    pub(crate) fn with_atomic_structural_display_edit<T>(
         &mut self,
         map: impl Fn(Position) -> Option<Position>,
         edit: impl FnOnce(&mut Self) -> Result<T, String>,
     ) -> Result<T, String> {
-        if !self
-            .workbook
-            .worksheets
-            .iter()
-            .any(|ws| ws.sheet_data.has_cse_before_images())
+        if self.evaluation.display.replay_staged
+            || !self
+                .workbook
+                .worksheets
+                .iter()
+                .any(|ws| ws.sheet_data.has_cse_before_images())
         {
-            return self.run_structural_display_edit(map, edit);
+            return self.with_structural_display_edit(map, edit);
         }
 
+        #[cfg(test)]
+        {
+            self.evaluation.display.structural_stagings += 1;
+        }
         let mut staged = self.clone_for_edit();
         if let Some(journal) = &self.evaluation.display.journal {
             let journal = Arc::new(Mutex::new(
@@ -1463,13 +1481,17 @@ impl Model<'_> {
         }
         staged.evaluation.display.stored_reads =
             Arc::new(AtomicBool::new(self.reading_stored_values()));
-        let result = staged.run_structural_display_edit(map, edit)?;
+        let result = staged.with_structural_display_edit(map, edit)?;
         staged.evaluation.display.stored_reads = Arc::clone(&self.evaluation.display.stored_reads);
         *self = staged;
         Ok(result)
     }
 
-    fn run_structural_display_edit<T>(
+    /// Preserve derived fields while structural code rewrites formulas and cells.
+    ///
+    /// The edit must validate before its first change: a failure part way
+    /// through is not rolled back, and saved CSE cells it detached are dropped.
+    pub(crate) fn with_structural_display_edit<T>(
         &mut self,
         map: impl Fn(Position) -> Option<Position>,
         edit: impl FnOnce(&mut Self) -> Result<T, String>,
