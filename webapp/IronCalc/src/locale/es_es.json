@@ -212,6 +212,12 @@
   "formula_bar": {
     "manage_named_ranges": "Gestionar rangos con nombre"
   },
+  "historyConflict": {
+    "keep": "Conservar el cambio",
+    "skipRedo": "Omitir rehacer",
+    "skipUndo": "Omitir deshacer",
+    "title": "La combinación de celdas bloquea el historial"
+  },
   "link_dialog": {
     "body_placeholder": "Mensaje (opcional)",
     "cell_reference_placeholder": "Referencia de celda",

@@ -2783,6 +2783,8 @@ fn merge_and_center_preserves_a_concurrent_single_cell_array_number_format() {
     use crate::types::HorizontalAlignment;
 
     let mut merger = UserModel::from_model(new_empty_model());
+    merger.set_user_input(0, 1, 1, "'42").unwrap();
+    merger.flush_send_queue();
     let mut writer = replay_peer(&merger);
     let formula = "=DATE(2025,1,2)";
     merger.merge_cells_center(&area(1, 1, 2, 1)).unwrap();
@@ -2809,6 +2811,7 @@ fn merge_and_center_preserves_a_concurrent_single_cell_array_number_format() {
         for replica in [&merger, &writer] {
             let style = replica.get_cell_style(0, 1, 1).unwrap();
             assert_eq!(style.num_fmt, date_format);
+            assert!(!style.quote_prefix);
             assert_eq!(
                 style.alignment.unwrap_or_default().horizontal == HorizontalAlignment::Center,
                 merged
@@ -3950,4 +3953,384 @@ fn local_rename_keeps_earlier_queue_items_in_their_original_namespace() {
         "=Renamed!$A$1*{1,2}"
     );
     assert_eq!(value(&peer, 2, 2), "18");
+}
+
+#[test]
+fn hidden_formula_displacement_keeps_history_and_undo_localizes_formula_text() {
+    let mut merger = UserModel::from_model(new_empty_model());
+    merger.new_sheet().unwrap();
+    merger.set_user_input(1, 1, 1, "11").unwrap();
+    merger.set_user_input(1, 1, 2, "22").unwrap();
+    merger.set_user_input(0, 3, 1, "=Sheet2!$A$1").unwrap();
+    merger.set_user_input(0, 3, 2, "=Sheet2!$B$1").unwrap();
+    merger.flush_send_queue();
+    let mut writer = replay_peer(&merger);
+    let mut observer = replay_peer(&merger);
+    writer
+        .set_user_array_formula(0, 3, 1, 3, 1, "={1,2,3}")
+        .unwrap();
+    observer
+        .apply_external_diffs(&writer.flush_send_queue())
+        .unwrap();
+    observer.set_user_input(0, 10, 1, "=SEQUENCE(1,3)").unwrap();
+    observer.pause_evaluation();
+    observer.set_user_input(0, 10, 1, "10").unwrap();
+    let history = observer
+        .history
+        .undo_stack
+        .last()
+        .unwrap()
+        .display
+        .cell_count();
+    let formulas = observer.model.workbook.worksheets[0]
+        .shared_formulas
+        .clone();
+
+    merger.insert_rows(1, 1, 1).unwrap();
+    let insert = merger.flush_send_queue();
+    writer.apply_external_diffs(&insert).unwrap();
+    observer.apply_external_diffs(&insert).unwrap();
+    assert_eq!(
+        observer.model.workbook.worksheets[0].shared_formulas,
+        formulas
+    );
+    assert!(history > 0);
+    assert_eq!(
+        observer
+            .history
+            .undo_stack
+            .last()
+            .unwrap()
+            .display
+            .cell_count(),
+        history
+    );
+    observer.undo().unwrap();
+    assert_eq!(value(&observer, 10, 2), "2");
+    observer.resume_evaluation();
+
+    merger.merge_cells(&area(3, 3, 2, 1)).unwrap();
+    let merge = merger.flush_send_queue();
+    writer.apply_external_diffs(&merge).unwrap();
+    observer.apply_external_diffs(&merge).unwrap();
+    assert_ne!(
+        writer.model.workbook.worksheets[0]
+            .cell(3, 1)
+            .unwrap()
+            .get_formula(),
+        observer.model.workbook.worksheets[0]
+            .cell(3, 1)
+            .unwrap()
+            .get_formula(),
+    );
+    writer.set_user_input(0, 3, 1, "123").unwrap();
+    observer
+        .apply_external_diffs(&writer.flush_send_queue())
+        .unwrap();
+    writer.undo().unwrap();
+    observer
+        .apply_external_diffs(&writer.flush_send_queue())
+        .unwrap();
+    assert_eq!(observer.get_cell_content(0, 3, 1).unwrap(), "=Sheet2!$A$2");
+    assert_eq!(value(&observer, 3, 1), "11");
+
+    writer.range_clear_contents(&area(3, 1, 2, 1)).unwrap();
+    observer
+        .apply_external_diffs(&writer.flush_send_queue())
+        .unwrap();
+    writer.undo().unwrap();
+    observer
+        .apply_external_diffs(&writer.flush_send_queue())
+        .unwrap();
+    assert_eq!(observer.get_cell_content(0, 3, 2).unwrap(), "=Sheet2!$B$2");
+    assert_eq!(value(&observer, 3, 2), "22");
+}
+
+#[test]
+fn hidden_formulas_follow_renames_without_being_interned() {
+    use crate::{DefinedNameEntry, NamedFunctionEntry};
+    let mut merger = UserModel::from_model(new_empty_model());
+    merger.new_sheet().unwrap();
+    merger.set_user_input(1, 1, 1, "41").unwrap();
+    merger
+        .new_defined_name(DefinedNameEntry::new("OldName", "2"))
+        .unwrap();
+    merger
+        .new_named_function(NamedFunctionEntry::new("OldFunc", "3"))
+        .unwrap();
+    merger
+        .set_user_input(0, 2, 1, "=Sheet2!$A$1+OldName+OldFunc()")
+        .unwrap();
+    merger.flush_send_queue();
+    let mut writer = replay_peer(&merger);
+    writer
+        .set_user_array_formula(0, 2, 1, 3, 1, "={1,2,3}")
+        .unwrap();
+    merger.insert_rows(1, 1, 1).unwrap();
+    merger.rename_sheet(1, "Inputs").unwrap();
+    merger
+        .update_defined_name("OldName", None, DefinedNameEntry::new("NewName", "2"))
+        .unwrap();
+    merger
+        .update_named_function("OldFunc", None, NamedFunctionEntry::new("NewFunc", "3"))
+        .unwrap();
+    merger.merge_cells(&area(2, 3, 2, 1)).unwrap();
+    writer
+        .apply_external_diffs(&merger.flush_send_queue())
+        .unwrap();
+    assert_eq!(
+        writer.get_cell_content(0, 2, 1).unwrap(),
+        "=Inputs!$A$2+NewName+NewFunc()"
+    );
+    assert_eq!(value(&writer, 2, 1), "46");
+}
+
+#[test]
+fn failed_axis_move_keeps_all_saved_cells_and_state() {
+    for rows in [false, true] {
+        let mut merger = UserModel::from_model(new_empty_model());
+        merger.new_sheet().unwrap();
+        merger.set_user_input(1, 2, 2, "17").unwrap();
+        merger.flush_send_queue();
+        let mut model = replay_peer(&merger);
+        model
+            .set_user_array_formula(1, 2, 1, 3, 1, "={1,2,3}")
+            .unwrap();
+        let (width, height, row, column) = if rows { (1, 2, 3, 1) } else { (2, 1, 1, 3) };
+        model
+            .set_user_array_formula(0, 1, 1, width, height, "=SEQUENCE(2)")
+            .unwrap();
+        model
+            .set_user_array_formula(0, row, column, width, height, "=SEQUENCE(2)")
+            .unwrap();
+        let before = model.to_bytes();
+        let history = model.history.undo_stack.len();
+        model.flush_send_queue();
+        let result = if rows {
+            model.move_rows_action(0, 3, 2, -2)
+        } else {
+            model.move_columns_action(0, 3, 2, -2)
+        };
+        assert!(result.is_err());
+        assert_eq!(model.to_bytes(), before);
+        assert_eq!(model.history.undo_stack.len(), history);
+        assert!(
+            bitcode::decode::<Vec<QueueDiffs>>(&model.flush_send_queue())
+                .unwrap()
+                .is_empty()
+        );
+
+        merger
+            .merge_cells(&Area {
+                sheet: 1,
+                ..area(2, 3, 2, 1)
+            })
+            .unwrap();
+        model
+            .apply_external_diffs(&merger.flush_send_queue())
+            .unwrap();
+        assert_eq!(model.get_cell_content(1, 2, 2).unwrap(), "17");
+    }
+}
+
+#[test]
+fn raw_array_write_does_not_capture_displaced_values() {
+    let mut raw = new_empty_model();
+    raw._set("B2", "17");
+    raw.set_user_array_formula(0, 2, 1, 3, 1, "={1,2,3}")
+        .unwrap();
+    assert!(!raw.workbook.worksheets[0]
+        .sheet_data
+        .has_cse_before_images());
+}
+
+#[test]
+fn retiring_blocked_arrays_restores_vacant_children_and_protects_conflicting_edits() {
+    use crate::ExternalReplayError;
+    let mut merger = UserModel::from_model(new_empty_model());
+    merger.set_user_input(0, 2, 2, "17").unwrap();
+    merger.flush_send_queue();
+    for blocked_column in [2, 3] {
+        let mut writer = replay_peer(&merger);
+        writer
+            .set_user_array_formula(0, 2, 1, 3, 1, "={1,2,3}")
+            .unwrap();
+        writer.model.workbook.worksheets[0]
+            .update_cell(2, blocked_column, Cell::NumberCell { v: 9.0, s: 0 })
+            .unwrap();
+        writer.evaluate();
+        assert_eq!(value(&writer, 2, 1), "#SPILL!");
+        let mut source = replay_peer(&merger);
+        source.set_user_input(0, 1, 26, "earlier edit").unwrap();
+        source.merge_cells(&area(2, 3, 2, 1)).unwrap();
+        let packet = source.flush_send_queue();
+        let before = writer.to_bytes();
+        if blocked_column == 2 {
+            assert!(matches!(
+                writer.apply_external_diffs_classified(&packet),
+                Err(ExternalReplayError::RetryableConflict(message)) if message.contains("intervening")
+            ));
+            assert_eq!(writer.to_bytes(), before);
+        } else {
+            writer.apply_external_diffs(&packet).unwrap();
+            assert_eq!(value(&writer, 2, 2), "17");
+            assert_eq!(value(&writer, 2, 3), "9");
+            assert_eq!(value(&writer, 1, 26), "earlier edit");
+        }
+    }
+}
+
+#[test]
+fn blocked_local_merge_replay_can_skip_only_the_current_history_entry() {
+    use crate::LocalReplayError;
+    let merge = area(2, 2, 2, 1);
+    for (undo, resolve) in [(true, false), (false, false), (true, true), (false, true)] {
+        let mut receiver = UserModel::from_model(new_empty_model());
+        receiver
+            .set_user_array_formula(0, 5, 1, 3, 1, "={1,2,3}")
+            .unwrap();
+        receiver.merge_cells(&merge).unwrap();
+        receiver.set_user_input(0, 20, 1, "keep").unwrap();
+        if undo {
+            receiver.unmerge_cells(&merge).unwrap();
+        } else {
+            receiver.undo().unwrap();
+            receiver.undo().unwrap();
+        }
+        receiver.flush_send_queue();
+        let mut sender = replay_peer(&receiver);
+        sender.set_selected_cell(5, 1).unwrap();
+        sender.set_selected_range(5, 1, 5, 3).unwrap();
+        let clip = sender.copy_to_clipboard().unwrap();
+        sender.set_selected_cell(2, 1).unwrap();
+        sender
+            .paste_from_clipboard(0, clip.range, &clip.data, true)
+            .unwrap();
+        receiver
+            .apply_external_diffs(&sender.flush_send_queue())
+            .unwrap();
+        let before = receiver.to_bytes();
+        let replay = |model: &mut UserModel<'_>| {
+            if undo {
+                model.undo_classified()
+            } else {
+                model.redo_classified()
+            }
+        };
+        let skip = |model: &mut UserModel<'_>, direction| {
+            if direction {
+                model.skip_blocked_undo()
+            } else {
+                model.skip_blocked_redo()
+            }
+        };
+
+        assert!(!skip(&mut receiver, undo));
+        for _ in 0..2 {
+            assert_eq!(
+                replay(&mut receiver),
+                Err(LocalReplayError::MergeRecoveryConflict)
+            );
+            assert!(!skip(&mut receiver, !undo));
+            assert_eq!(receiver.to_bytes(), before);
+        }
+        if resolve {
+            let mut resolver = replay_peer(&receiver);
+            resolver.range_clear_contents(&area(2, 1, 3, 1)).unwrap();
+            receiver
+                .apply_external_diffs(&resolver.flush_send_queue())
+                .unwrap();
+            assert!(!skip(&mut receiver, undo));
+            replay(&mut receiver).unwrap();
+            assert_eq!(receiver.get_merged_cells(0).unwrap().len(), 1);
+            continue;
+        }
+        assert!(skip(&mut receiver, undo));
+        assert!(!skip(&mut receiver, undo));
+        assert_eq!(receiver.to_bytes(), before);
+        assert!(
+            bitcode::decode::<Vec<QueueDiffs>>(&receiver.flush_send_queue())
+                .unwrap()
+                .is_empty()
+        );
+        replay(&mut receiver).unwrap();
+        assert_eq!(value(&receiver, 20, 1), if undo { "" } else { "keep" });
+        assert_eq!(receiver.get_cell_content(0, 2, 1).unwrap(), "={1,2,3}");
+    }
+}
+
+#[test]
+fn merge_changing_autofill_reports_its_own_atomic_conflict() {
+    use crate::ExternalReplayError;
+    let mut sender = UserModel::from_model(new_empty_model());
+    sender.set_user_input(0, 1, 2, "1").unwrap();
+    sender.set_user_input(0, 1, 3, "2").unwrap();
+    let merge = area(2, 2, 2, 1);
+    sender.merge_cells(&merge).unwrap();
+    sender.flush_send_queue();
+    let mut receiver = replay_peer(&sender);
+    receiver.unmerge_cells(&merge).unwrap();
+    receiver
+        .set_user_array_formula(0, 2, 2, 2, 1, "={1,2}")
+        .unwrap();
+    sender.set_user_input(0, 1, 26, "earlier").unwrap();
+    sender.auto_fill_rows(&area(1, 2, 2, 1), 2).unwrap();
+    let packet = sender.flush_send_queue();
+    let before = receiver.to_bytes();
+    assert!(matches!(
+        receiver.apply_external_diffs_classified(&packet),
+        Err(ExternalReplayError::RetryableConflict(message)) if message.starts_with("Autofill")
+    ));
+    assert_eq!(receiver.to_bytes(), before);
+    receiver.range_clear_contents(&merge).unwrap();
+    receiver.apply_external_diffs(&packet).unwrap();
+    assert_eq!(value(&receiver, 1, 26), "earlier");
+    assert_eq!(value(&receiver, 2, 2), "1");
+}
+
+#[test]
+fn staged_external_renames_publish_history_and_pending_rewrites_only_on_success() {
+    let mut receiver = UserModel::from_model(new_empty_model());
+    receiver.new_sheet().unwrap();
+    receiver.set_user_input(1, 1, 1, "11").unwrap();
+    receiver.flush_send_queue();
+    let mut sender = replay_peer(&receiver);
+    receiver.set_user_input(0, 1, 1, "=Sheet2!A1").unwrap();
+    receiver.set_user_input(0, 2, 1, "=Sheet2!A1").unwrap();
+    receiver.undo().unwrap();
+    let diffs = receiver.history.undo_stack.last().unwrap().diffs.as_ptr();
+    sender.rename_sheet(1, "Intermediate").unwrap();
+    sender.merge_cells(&area(2, 3, 2, 1)).unwrap();
+    sender.rename_sheet(1, "Inputs").unwrap();
+    let packet = sender.flush_send_queue();
+    let mut rejected = bitcode::decode::<Vec<QueueDiffs>>(&packet).unwrap();
+    rejected.push(QueueDiffs {
+        r#type: DiffType::Redo,
+        list: vec![cell_diff(u32::MAX, "invalid")],
+    });
+    let before = receiver.to_bytes();
+    assert!(receiver
+        .apply_external_diffs(&bitcode::encode(&rejected))
+        .is_err());
+    assert_eq!(receiver.to_bytes(), before);
+    let failed_pending = receiver.flush_send_queue();
+    let pending = bitcode::decode::<Vec<QueueDiffs>>(&failed_pending).unwrap();
+    for item in pending {
+        assert!(
+            matches!(&item.list[0], Diff::SetCellValue { new_value, .. } if new_value == "=Sheet2!A1")
+        );
+    }
+    assert_eq!(
+        receiver.history.undo_stack.last().unwrap().diffs.as_ptr(),
+        diffs
+    );
+    receiver.set_user_input(0, 8, 1, "=Sheet2!A1").unwrap();
+    receiver.apply_external_diffs(&packet).unwrap();
+    receiver.undo().unwrap();
+    receiver.redo().unwrap();
+    let pending = receiver.flush_send_queue();
+    sender.apply_external_diffs(&pending).unwrap();
+    assert_eq!(sender.get_cell_content(0, 8, 1).unwrap(), "=Inputs!A1");
+    assert_eq!(value(&sender, 8, 1), "11");
+    assert_eq!(receiver.get_cell_content(0, 1, 1).unwrap(), "=Inputs!A1");
 }

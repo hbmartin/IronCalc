@@ -45,14 +45,18 @@ pub(in crate::user_model) fn record_metadata(
     if moves.is_empty() && !needs_metadata(diffs) {
         // An ordinary overwrite can repair a cell that has nothing to
         // recover. Keep its style in history without reintroducing a bad index.
-        for diff in diffs {
+        let mut has_formula = false;
+        for diff in diffs.iter_mut() {
             diff.map_old_cells(|sheet, _, _, cell| {
                 if let Ok(ws) = model.workbook.worksheet(sheet) {
                     CellTextBounds::new(ws, &model.workbook.shared_strings).normalize(cell);
                 }
+                has_formula |= cell.has_formula();
             });
         }
-        return Ok(());
+        if !has_formula {
+            return Ok(());
+        }
     }
     let mut formulas = HashMap::new();
     let mut strings = HashMap::new();
@@ -275,6 +279,15 @@ pub(in crate::user_model) fn validate_wire(diffs: &[Diff]) -> Result<(), String>
         .any(|d| matches!(d, Diff::CseReplay(_)))
     {
         return Err("Invalid CSE replay metadata position".into());
+    }
+    let mut origins = diffs
+        .iter()
+        .filter(|d| matches!(d, Diff::MergeEditOrigin(_)));
+    if origins.next().is_some()
+        && (origins.next().is_some()
+            || !diffs.iter().any(|d| matches!(d, Diff::SetMergedCells { old_value, new_value, .. } if old_value != new_value)))
+    {
+        return Err("Invalid merge edit origin".into());
     }
     let Some(data) = metadata(diffs) else {
         if needs_metadata(diffs) {

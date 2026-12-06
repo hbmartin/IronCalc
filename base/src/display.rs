@@ -228,7 +228,7 @@ impl DisplaySheets {
 }
 
 type FormulaIdentity = Option<(i32, Option<ArrayKind>)>;
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct JournalCell {
     before: Option<Cell>,
     expected_formula: FormulaIdentity,
@@ -252,7 +252,7 @@ impl JournalCell {
 }
 
 /// One original image and ownership record per touched position.
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub(crate) struct MutationJournal {
     cells: HashMap<Position, JournalCell>,
     links: HashMap<Position, Option<Link>>,
@@ -1435,6 +1435,41 @@ impl Model<'_> {
 
     /// Preserve derived fields while structural code rewrites formulas and cells.
     pub(crate) fn with_structural_display_edit<T>(
+        &mut self,
+        map: impl Fn(Position) -> Option<Position>,
+        edit: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        if !self
+            .workbook
+            .worksheets
+            .iter()
+            .any(|ws| ws.sheet_data.has_cse_before_images())
+        {
+            return self.run_structural_display_edit(map, edit);
+        }
+
+        let mut staged = self.clone_for_edit();
+        if let Some(journal) = &self.evaluation.display.journal {
+            let journal = Arc::new(Mutex::new(
+                journal.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            ));
+            staged.evaluation.display.journal = Some(Arc::clone(&journal));
+            for ws in &mut staged.workbook.worksheets {
+                ws.sheet_data.observe(MutationObserver {
+                    sheet_id: ws.sheet_id,
+                    journal: Some(Arc::clone(&journal)),
+                });
+            }
+        }
+        staged.evaluation.display.stored_reads =
+            Arc::new(AtomicBool::new(self.reading_stored_values()));
+        let result = staged.run_structural_display_edit(map, edit)?;
+        staged.evaluation.display.stored_reads = Arc::clone(&self.evaluation.display.stored_reads);
+        *self = staged;
+        Ok(result)
+    }
+
+    fn run_structural_display_edit<T>(
         &mut self,
         map: impl Fn(Position) -> Option<Position>,
         edit: impl FnOnce(&mut Self) -> Result<T, String>,

@@ -212,6 +212,12 @@
   "formula_bar": {
     "manage_named_ranges": "Gérer les plages nommées"
   },
+  "historyConflict": {
+    "keep": "Conserver la modification",
+    "skipRedo": "Ignorer le rétablissement",
+    "skipUndo": "Ignorer l’annulation",
+    "title": "La fusion de cellules bloque l’historique"
+  },
   "link_dialog": {
     "body_placeholder": "Message (facultatif)",
     "cell_reference_placeholder": "Référence de cellule",

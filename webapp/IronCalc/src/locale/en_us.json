@@ -212,6 +212,12 @@
   "formula_bar": {
     "manage_named_ranges": "Manage Named Ranges"
   },
+  "historyConflict": {
+    "keep": "Keep edit",
+    "skipRedo": "Skip redo",
+    "skipUndo": "Skip undo",
+    "title": "Merge blocks history replay"
+  },
   "link_dialog": {
     "body_placeholder": "Body (optional)",
     "cell_reference_placeholder": "Cell reference",

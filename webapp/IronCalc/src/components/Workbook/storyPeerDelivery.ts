@@ -9,11 +9,13 @@ export function createPeerDelivery({
   delay,
   onDelivered,
   onFailure,
+  onRefresh,
 }: {
   apply: (packet: Uint8Array) => void;
   delay: () => number;
   onDelivered: () => void;
   onFailure: (failure: PeerDeliveryFailure | null) => void;
+  onRefresh: () => void;
 }) {
   const queue: { packet: Uint8Array; readyAt: number }[] = [];
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -32,6 +34,10 @@ export function createPeerDelivery({
           error instanceof Error && error.name === "IronCalcReplayConflict",
         message: error instanceof Error ? error.message : String(error),
       };
+      if (!failure.retryable) {
+        queue.length = 0;
+        onRefresh();
+      }
       onFailure(failure);
       return false;
     }
@@ -61,7 +67,13 @@ export function createPeerDelivery({
   }
 
   return {
+    canEnqueue() {
+      return failure?.retryable ?? true;
+    },
     enqueue(packet: Uint8Array) {
+      if (failure && !failure.retryable) {
+        return;
+      }
       queue.push({ packet, readyAt: Date.now() + delay() });
       pump();
     },

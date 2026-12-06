@@ -271,9 +271,20 @@ pub struct CellIndex {
 impl<'a> Model<'a> {
     /// Stage a peer transaction without sharing its mutable guards or workbook.
     pub(crate) fn stage_replay(&self) -> Self {
+        let mut staged = self.clone_for_edit();
+        staged.evaluation.display.detach_for_replay();
+        staged.evaluation.calculation_time = Default::default();
+        staged
+    }
+
+    pub(crate) fn clone_for_edit(&self) -> Self {
         let mut evaluation = self.evaluation.clone();
-        evaluation.display.detach_for_replay();
-        evaluation.calculation_time = Default::default();
+        let time = *self
+            .evaluation
+            .calculation_time
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        evaluation.calculation_time = Arc::new(std::sync::Mutex::new(time));
         Self {
             workbook: self.workbook.clone(),
             parsed_formulas: self.parsed_formulas.clone(),
@@ -2902,6 +2913,20 @@ impl<'a> Model<'a> {
             value,
             &|model, cell| model.get_style_for_cell(cell.sheet, cell.row, cell.column),
             false,
+            false,
+        )
+    }
+
+    pub(crate) fn set_authored_array_formula(
+        &mut self,
+        area: &Area,
+        value: &str,
+    ) -> Result<(), String> {
+        self.set_array_input(
+            area,
+            value,
+            &|model, cell| model.get_style_for_cell(cell.sheet, cell.row, cell.column),
+            false,
             true,
         )
     }
@@ -2971,7 +2996,11 @@ impl<'a> Model<'a> {
                     .filter(|image| image.extent == (width, height))
                     .map(|image| image.as_ref().clone())
             } else {
-                ws.capture_cse_before_image((row, column), (width, height))
+                ws.capture_cse_before_image(
+                    (row, column),
+                    (width, height),
+                    self.workbook.shared_strings.len(),
+                )
             }
         } else {
             None

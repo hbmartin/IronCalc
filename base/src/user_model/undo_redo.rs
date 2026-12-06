@@ -20,9 +20,11 @@ impl<'a> UserModel<'a> {
         style: &Style,
         arrays: &ArrayReplay,
     ) -> Result<(), String> {
-        if arrays.preserves_merge_anchor_number_format((sheet, row, column)) {
+        if arrays.preserves_merge_anchor_array_style((sheet, row, column)) {
             let mut style = style.clone();
-            style.num_fmt = self.model.get_style_for_cell(sheet, row, column)?.num_fmt;
+            let live = self.model.get_style_for_cell(sheet, row, column)?;
+            style.num_fmt = live.num_fmt;
+            style.quote_prefix = live.quote_prefix;
             self.model.set_cell_style(sheet, row, column, &style)
         } else {
             self.model.set_cell_style(sheet, row, column, style)
@@ -739,7 +741,7 @@ impl<'a> UserModel<'a> {
                         }
                     }
                 }
-                Diff::CseReplay(_) => {}
+                Diff::CseReplay(_) | Diff::MergeEditOrigin(_) => {}
                 Diff::SetMergedCells {
                     sheet,
                     old_value,
@@ -1282,7 +1284,7 @@ impl<'a> UserModel<'a> {
                         }
                     }
                 }
-                Diff::CseReplay(_) => {}
+                Diff::CseReplay(_) | Diff::MergeEditOrigin(_) => {}
                 Diff::SetMergedCells {
                     sheet,
                     old_value,

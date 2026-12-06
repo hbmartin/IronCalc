@@ -280,6 +280,7 @@ function SyncedWorkbooks({ canEdit }: { canEdit: boolean }) {
           to.actions.current?.refresh();
           setReceived(([a, b]) => (index === 0 ? [a + 1, b] : [a, b + 1]));
         },
+        onRefresh: () => to.actions.current?.refresh(),
         onFailure: (failure) =>
           setFailures(([a, b]) => (index === 0 ? [failure, b] : [a, failure])),
       }),
@@ -288,9 +289,10 @@ function SyncedWorkbooks({ canEdit }: { canEdit: boolean }) {
 
     const timer = setInterval(() => {
       peers.forEach((from, index) => {
+        const delivery = deliveries[1 - index];
         const diffs = from.model.flushSendQueue();
-        if (!bytesEqual(diffs, emptyQueue)) {
-          deliveries[1 - index].enqueue(diffs);
+        if (delivery.canEnqueue() && !bytesEqual(diffs, emptyQueue)) {
+          delivery.enqueue(diffs);
         }
       });
     }, 100);
