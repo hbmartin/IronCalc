@@ -158,9 +158,9 @@ const Workbook = (
       }
     }
   }, []);
-  // A blocked merge or autofill history entry opens the skip dialog and never
-  // throws. Other failures show an alert, and are rethrown when `rethrow` is
-  // set so a host application calling the imperative handle learns of them.
+  // A blocked merge, paste or autofill history entry opens the skip dialog and
+  // never throws. Other failures show an alert, and are rethrown when `rethrow`
+  // is set so a host application calling the imperative handle learns of them.
   const replayHistory = (direction: "undo" | "redo", rethrow: boolean) => {
     try {
       model[direction]();

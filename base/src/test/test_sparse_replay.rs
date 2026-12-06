@@ -1389,6 +1389,8 @@ fn blocked_cse_cut_preserves_both_arrays_and_stays_pending() {
             let bytes = m.to_bytes();
             let reports = m.model.evaluation_report().clone();
             assert!(m.undo().unwrap_err().contains("CSE cut is blocked"));
+            // A CSE cut conflict can also arise mid-apply, so it is never skippable.
+            assert!(!m.skip_blocked_undo());
             assert_eq!(m.to_bytes(), bytes);
             assert_eq!(m.model.evaluation_report(), &reports);
             assert!(m.can_undo());
@@ -1418,6 +1420,7 @@ fn blocked_cse_cut_preserves_both_arrays_and_stays_pending() {
             m.apply_external_diffs(&p.flush_send_queue()).unwrap();
             let bytes = m.to_bytes();
             assert!(m.redo().unwrap_err().contains("CSE cut is blocked"));
+            assert!(!m.skip_blocked_redo());
             assert_eq!(m.to_bytes(), bytes);
             assert!(m.can_redo());
             assert!(!m.can_undo());
@@ -4258,7 +4261,7 @@ fn retiring_blocked_arrays_restores_vacant_children_and_protects_conflicting_edi
 
 #[test]
 fn blocked_local_merge_replay_can_skip_the_blocked_history_entry() {
-    use crate::LocalReplayError;
+    use crate::{HistoryConflict, LocalReplayError};
     let merge = area(2, 2, 2, 1);
     for (undo, resolve) in [(true, false), (false, false), (true, true), (false, true)] {
         let mut receiver = UserModel::from_model(new_empty_model());
@@ -4305,7 +4308,9 @@ fn blocked_local_merge_replay_can_skip_the_blocked_history_entry() {
         for _ in 0..2 {
             assert_eq!(
                 replay(&mut receiver),
-                Err(LocalReplayError::MergeRecoveryConflict)
+                Err(LocalReplayError::SkippableConflict(
+                    HistoryConflict::MergeResync
+                ))
             );
             assert!(!skip(&mut receiver, !undo));
             assert_eq!(receiver.to_bytes(), before);
@@ -4371,7 +4376,7 @@ fn blocked_autofill_model(undo: bool) -> UserModel<'static> {
 
 #[test]
 fn blocked_local_autofill_undo_and_redo_can_be_skipped() {
-    use crate::LocalReplayError;
+    use crate::{HistoryConflict, LocalReplayError};
     for undo in [true, false] {
         let mut model = blocked_autofill_model(undo);
         let expected_diffs = blocked_autofill_model(undo).flush_send_queue();
@@ -4390,7 +4395,12 @@ fn blocked_local_autofill_undo_and_redo_can_be_skipped() {
             assert!(!model.skip_blocked_undo());
             (replayed, model.skip_blocked_redo())
         };
-        assert_eq!(replayed, Err(LocalReplayError::MergeRecoveryConflict));
+        assert_eq!(
+            replayed,
+            Err(LocalReplayError::SkippableConflict(
+                HistoryConflict::Autofill
+            ))
+        );
         assert!(skipped);
         assert_eq!(
             model.history.undo_stack.len(),
@@ -4406,12 +4416,14 @@ fn blocked_local_autofill_undo_and_redo_can_be_skipped() {
 
 #[test]
 fn blocked_autofill_redo_keeps_history_when_a_peer_resolves_the_conflict() {
-    use crate::LocalReplayError;
+    use crate::{HistoryConflict, LocalReplayError};
     let mut model = blocked_autofill_model(false);
     let expected_diffs = blocked_autofill_model(false).flush_send_queue();
     assert_eq!(
         model.redo_classified(),
-        Err(LocalReplayError::MergeRecoveryConflict)
+        Err(LocalReplayError::SkippableConflict(
+            HistoryConflict::Autofill
+        ))
     );
 
     let mut peer = replay_peer(&model);
@@ -4429,6 +4441,91 @@ fn blocked_autofill_redo_keeps_history_when_a_peer_resolves_the_conflict() {
     assert_eq!(model.get_merged_cells(0).unwrap().len(), 2);
     model.redo().unwrap();
     assert_eq!(value(&model, 21, 1), "later");
+}
+
+fn blocked_paste_model(undo: bool) -> UserModel<'static> {
+    let mut model = UserModel::from_model(new_empty_model());
+    model.set_user_input(0, 1, 2, "1").unwrap();
+    model.merge_cells(&area(1, 2, 2, 1)).unwrap();
+    if undo {
+        model
+            .set_user_array_formula(0, 2, 2, 2, 1, "={1,2}")
+            .unwrap();
+    }
+    model.set_user_input(0, 20, 1, "keep").unwrap();
+    // Pasting the merged B1:C1 at B2 adds the merge B2:C2.
+    model.set_selected_cell(1, 2).unwrap();
+    model.set_selected_range(1, 2, 1, 3).unwrap();
+    let clip = model.copy_to_clipboard().unwrap();
+    model.set_selected_cell(2, 2).unwrap();
+    model
+        .paste_from_clipboard(0, clip.range, &clip.data, false)
+        .unwrap();
+    if !undo {
+        model.set_user_input(0, 21, 1, "later").unwrap();
+        model.undo().unwrap();
+        model.undo().unwrap();
+    }
+    let mut peer = replay_peer(&model);
+    if undo {
+        peer.set_user_input(0, 2, 2, "peer edit").unwrap();
+    } else {
+        peer.set_user_array_formula(0, 2, 2, 2, 1, "={1,2}")
+            .unwrap();
+    }
+    model
+        .apply_external_diffs(&peer.flush_send_queue())
+        .unwrap();
+    model
+}
+
+#[test]
+fn blocked_local_paste_undo_and_redo_can_be_skipped() {
+    use crate::{HistoryConflict, LocalReplayError};
+    for undo in [true, false] {
+        let mut model = blocked_paste_model(undo);
+        model.flush_send_queue();
+        let before = model.to_bytes();
+        let undo_count = model.history.undo_stack.len();
+        let (replayed, skipped) = if undo {
+            let replayed = model.undo_classified();
+            assert_eq!(model.to_bytes(), before);
+            assert!(!model.skip_blocked_redo());
+            (replayed, model.skip_blocked_undo())
+        } else {
+            assert_eq!(model.history.redo_stack.len(), 2);
+            let replayed = model.redo_classified();
+            assert_eq!(model.to_bytes(), before);
+            assert!(!model.skip_blocked_undo());
+            (replayed, model.skip_blocked_redo())
+        };
+        assert_eq!(
+            replayed,
+            Err(LocalReplayError::SkippableConflict(
+                HistoryConflict::Clipboard
+            ))
+        );
+        assert!(skipped);
+        assert_eq!(
+            model.history.undo_stack.len(),
+            undo_count - usize::from(undo)
+        );
+        assert!(!model.can_redo());
+        assert_eq!(model.to_bytes(), before);
+        assert!(
+            bitcode::decode::<Vec<QueueDiffs>>(&model.flush_send_queue())
+                .unwrap()
+                .is_empty()
+        );
+        // The skipped paste stays applied, and the older edit still undoes.
+        model.undo().unwrap();
+        assert_eq!(value(&model, 20, 1), "");
+    }
+
+    // The string API names the conflict and how to get past it.
+    let message = blocked_paste_model(true).undo().unwrap_err();
+    assert!(message.starts_with("Clipboard replay is blocked"));
+    assert!(message.ends_with("skip this history entry."));
 }
 
 #[test]

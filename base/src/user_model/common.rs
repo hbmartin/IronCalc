@@ -27,7 +27,8 @@ use crate::user_model::history::{
 
 use super::array_replay::{
     rename::{has_formula_writes, FormulaRename, ReplayFormulaRename},
-    stage_merge_replay, ArrayReplay, AUTOFILL_CONFLICT, MERGE_RESTORE_CONFLICT, MERGE_RESYNC,
+    stage_merge_replay, ArrayReplay, AUTOFILL_CONFLICT, CLIPBOARD_CONFLICT, MERGE_RESTORE_CONFLICT,
+    MERGE_RESYNC,
 };
 use super::border_utils::is_max_border;
 use super::ui::WorkbookView;
@@ -53,11 +54,40 @@ impl std::fmt::Display for ExternalReplayError {
 
 impl std::error::Error for ExternalReplayError {}
 
+/// The conflict that blocks a local history entry which can be skipped.
+///
+/// Each one is detected before replay changes the model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryConflict {
+    /// A peer array covers a merge, and the values behind it were never saved.
+    /// Editing cannot resolve it: resync or skip the entry.
+    MergeResync,
+    /// A merge cannot restore the saved cells behind an array over an intervening edit.
+    MergeRestore,
+    /// A merge-changing autofill overlaps a conflicting edit.
+    Autofill,
+    /// A merge-changing paste is blocked by a conflicting edit.
+    Clipboard,
+}
+
+impl HistoryConflict {
+    fn from_message(message: &str) -> Option<Self> {
+        match message {
+            MERGE_RESYNC => Some(Self::MergeResync),
+            MERGE_RESTORE_CONFLICT => Some(Self::MergeRestore),
+            AUTOFILL_CONFLICT => Some(Self::Autofill),
+            CLIPBOARD_CONFLICT => Some(Self::Clipboard),
+            _ => None,
+        }
+    }
+}
+
 /// A local history failure, including a merge-changing edit that can be skipped explicitly.
 #[derive(Debug, PartialEq, Eq)]
 pub enum LocalReplayError {
-    /// A conflicting edit blocks replay of a merge or a merge-changing autofill.
-    MergeRecoveryConflict,
+    /// A conflicting edit blocks replay of a merge, or of a merge-changing paste or
+    /// autofill. The model is unchanged and the entry can be skipped.
+    SkippableConflict(HistoryConflict),
     /// Another error occurred while replaying the history entry.
     Other(String),
 }
@@ -65,22 +95,26 @@ pub enum LocalReplayError {
 impl std::fmt::Display for LocalReplayError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::MergeRecoveryConflict => f.write_str(
-                "A conflicting edit blocks replay. Resolve the conflict or skip this history entry.",
-            ),
+            Self::SkippableConflict(conflict) => f.write_str(match conflict {
+                HistoryConflict::MergeResync => {
+                    "Merge replay cannot recover the values behind a fixed-size array. Resync, or skip this history entry."
+                }
+                HistoryConflict::MergeRestore => {
+                    "Merge replay cannot restore the saved cells behind a fixed-size array over an intervening edit. Resolve the conflict or skip this history entry."
+                }
+                HistoryConflict::Autofill => {
+                    "Autofill replay overlaps a conflicting edit. Clear the conflict or skip this history entry."
+                }
+                HistoryConflict::Clipboard => {
+                    "Clipboard replay is blocked by a conflicting edit. Clear the conflict or skip this history entry."
+                }
+            }),
             Self::Other(message) => f.write_str(message),
         }
     }
 }
 
 impl std::error::Error for LocalReplayError {}
-
-fn is_skippable_history_conflict(message: &str) -> bool {
-    matches!(
-        message,
-        MERGE_RESYNC | MERGE_RESTORE_CONFLICT | AUTOFILL_CONFLICT
-    )
-}
 
 #[derive(Serialize, Deserialize)]
 pub enum CellArrayStructure {
@@ -396,10 +430,12 @@ impl<'a> UserModel<'a> {
 
     /// Undoes last change if any, places the change in the redo list and evaluates the model if needed.
     ///
-    /// Clipboard edits that change merges are replayed atomically. Other
-    /// undo operations may fail after partial mutation. In that case, applied
-    /// changes invalidate the report and reconcile links and formatting from
-    /// stored results without calculating formulas.
+    /// Paste and autofill edits that change merges, and standalone merge edits
+    /// whose replay adds a merge, replay on a staged copy, so a failure leaves
+    /// the model unchanged. Other undo operations may fail after partial
+    /// mutation. In that case, applied changes invalidate the report and
+    /// reconcile links and formatting from stored results without calculating
+    /// formulas.
     ///
     /// See also:
     /// * [UserModel::redo]
@@ -417,22 +453,22 @@ impl<'a> UserModel<'a> {
         self.redo_classified().map_err(|error| error.to_string())
     }
 
-    /// Undoes the last edit and identifies a skippable merge or autofill conflict.
+    /// Undoes the last edit and identifies a skippable merge, paste or autofill conflict.
     pub fn undo_classified(&mut self) -> Result<(), LocalReplayError> {
         self.replay_history_classified(DiffType::Undo)
     }
 
-    /// Redoes the last edit and identifies a skippable merge or autofill conflict.
+    /// Redoes the last edit and identifies a skippable merge, paste or autofill conflict.
     pub fn redo_classified(&mut self) -> Result<(), LocalReplayError> {
         self.replay_history_classified(DiffType::Redo)
     }
 
-    /// Discards the same undo entry after a merge or autofill conflict, if still blocked.
+    /// Discards the same undo entry after a merge, paste or autofill conflict, if still blocked.
     pub fn skip_blocked_undo(&mut self) -> bool {
         self.skip_blocked_history(DiffType::Undo)
     }
 
-    /// Discards the same redo entry after a merge or autofill conflict, if still
+    /// Discards the same redo entry after a merge, paste or autofill conflict, if still
     /// blocked, along with the later redo entries recorded on top of it.
     pub fn skip_blocked_redo(&mut self) -> bool {
         self.skip_blocked_history(DiffType::Redo)
@@ -441,11 +477,13 @@ impl<'a> UserModel<'a> {
     fn replay_history_classified(&mut self, direction: DiffType) -> Result<(), LocalReplayError> {
         self.blocked_history = None;
         match self.replay_history(direction.clone()) {
-            Err(message) if is_skippable_history_conflict(&message) => {
-                self.blocked_history = Some((direction, self.history.revision));
-                Err(LocalReplayError::MergeRecoveryConflict)
-            }
-            Err(message) => Err(LocalReplayError::Other(message)),
+            Err(message) => match HistoryConflict::from_message(&message) {
+                Some(conflict) => {
+                    self.blocked_history = Some((direction, self.history.revision));
+                    Err(LocalReplayError::SkippableConflict(conflict))
+                }
+                None => Err(LocalReplayError::Other(message)),
+            },
             Ok(()) => Ok(()),
         }
     }
@@ -460,7 +498,7 @@ impl<'a> UserModel<'a> {
         };
         let undo = matches!(direction, DiffType::Undo);
         let mut staged = self.model.stage_replay();
-        if !matches!(ArrayReplay::prepare(&mut staged, &entry.diffs, undo), Err(message) if is_skippable_history_conflict(&message))
+        if !matches!(ArrayReplay::prepare(&mut staged, &entry.diffs, undo), Err(message) if HistoryConflict::from_message(&message).is_some())
         {
             return false;
         }
@@ -623,9 +661,7 @@ impl<'a> UserModel<'a> {
         &mut self,
         diff_list_str: &[u8],
     ) -> Result<(), ExternalReplayError> {
-        use super::array_replay::{
-            self, CLIPBOARD_CONFLICT, CSE_CUT_CONFLICT, CSE_RECOVERY_CONFLICT,
-        };
+        use super::array_replay::{self, CSE_CUT_CONFLICT, CSE_RECOVERY_CONFLICT};
         use ExternalReplayError::{ResyncRequired, RetryableConflict};
 
         let queue = bitcode::decode::<Vec<QueueDiffs>>(diff_list_str)

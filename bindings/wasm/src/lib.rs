@@ -25,7 +25,9 @@ fn to_js_error(error: String) -> JsError {
 
 fn local_replay_error(error: LocalReplayError) -> JsValue {
     let js_error = js_sys::Error::new(&error.to_string());
-    if matches!(error, LocalReplayError::MergeRecoveryConflict) {
+    // The name predates paste and autofill conflicts, and is kept for hosts
+    // that match on it: it marks every skippable history conflict.
+    if matches!(error, LocalReplayError::SkippableConflict(_)) {
         js_error.set_name("IronCalcMergeHistoryConflict");
     }
     js_error.into()

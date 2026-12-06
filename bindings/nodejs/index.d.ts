@@ -781,7 +781,7 @@ export declare class UserModel {
   redo(): void
   /**
    * Discards the undo entry that the last `undo` reported as blocked by a
-   * merge or autofill conflict, if it is still blocked. Returns whether it was discarded.
+   * merge, paste or autofill conflict, if it is still blocked. Returns whether it was discarded.
    */
   skipBlockedUndo(): boolean
   /**
