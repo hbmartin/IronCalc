@@ -780,8 +780,8 @@ export declare class UserModel {
   undo(): void
   redo(): void
   /**
-   * Discards the undo entry that the last `undo` reported as blocked by
-   * merged cells, if it is still blocked. Returns whether it was discarded.
+   * Discards the undo entry that the last `undo` reported as blocked by a
+   * merge or autofill conflict, if it is still blocked. Returns whether it was discarded.
    */
   skipBlockedUndo(): boolean
   /**

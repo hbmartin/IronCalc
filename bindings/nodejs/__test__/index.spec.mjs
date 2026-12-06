@@ -1,5 +1,6 @@
 import test from 'ava'
 import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
 import {
   UserModel,
@@ -239,6 +240,44 @@ test('skipping history needs a blocked entry', (t) => {
   t.regex(declarations, /skipBlockedUndo\(\): boolean/);
   t.regex(declarations, /skipBlockedRedo\(\): boolean/);
 });
+
+for (const direction of ['undo', 'redo']) {
+  test(`can skip blocked autofill ${direction}`, (t) => {
+    // The fixture has a merged A1:G1, so filling down also creates a merge.
+    const workbook = new URL('../../../xlsx/tests/optional_xf_id.xlsx', import.meta.url);
+    const model = UserModel.fromXlsx(fileURLToPath(workbook));
+    const emptyQueue = model.flushSendQueue();
+    model.setUserInput(0, 1, 1, 'source');
+    model.rangeClearContents(0, 2, 1, 2, 7);
+    if (direction === 'undo') {
+      model.setUserArrayFormula(0, 2, 1, 2, 1, '={1,2}');
+    }
+    model.setUserInput(0, 40, 1, 'older');
+    model.autoFillRows(0, 1, 1, 1, 7, 2);
+    if (direction === 'redo') {
+      model.setUserInput(0, 50, 1, 'later');
+      model.undo();
+      model.undo();
+    }
+    model.flushSendQueue();
+    const peer = UserModel.fromBytes(model.toBytes());
+    if (direction === 'undo') {
+      peer.setUserInput(0, 2, 1, 'peer edit');
+    } else {
+      peer.setUserArrayFormula(0, 2, 1, 2, 1, '={1,2}');
+      t.true(model.canRedo());
+    }
+    model.applyExternalDiffs(peer.flushSendQueue());
+    const before = model.toBytes();
+    t.throws(() => model[direction](), { message: /skip this history entry/ });
+    t.true(direction === 'undo' ? model.skipBlockedUndo() : model.skipBlockedRedo());
+    t.false(model.canRedo());
+    t.deepEqual(model.toBytes(), before);
+    t.deepEqual(model.flushSendQueue(), emptyQueue);
+    model.undo();
+    t.is(model.getCellContent(0, 40, 1), '');
+  });
+}
 
 test('bytes roundtrip', (t) => {
   const model = new UserModel("Workbook1");
