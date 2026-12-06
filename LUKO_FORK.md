@@ -664,8 +664,9 @@ Merge recovery restores the cells a CSE array covered only for arrays written
 through `UserModel`; the raw `Model::set_user_array_formula` keeps none, so a
 peer merge over such an array requires a resync (`MERGE_RESYNC`). Every
 autofill that changes merges replays atomically and rejects a peer array under
-its merges as a retryable `AUTOFILL_CONFLICT`. Local merge and autofill
-conflicts can be skipped. Skipping a blocked redo clears all pending redo
+its merges as a retryable `AUTOFILL_CONFLICT`. Local merge, paste and
+autofill conflicts can be skipped; a blocked CSE cut stays pending until the
+conflict is cleared. Skipping a blocked redo clears all pending redo
 entries. While saved CSE cells exist,
 row and column moves run on a staged model copy, so a failed move changes
 nothing; inserts, deletes and sheet edits validate first and run in place.

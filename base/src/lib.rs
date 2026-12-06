@@ -92,5 +92,5 @@ pub use user_model::CellsBlock;
 pub use user_model::ClipboardData;
 pub use user_model::FillRun;
 pub use user_model::UserModel;
-pub use user_model::{ExternalReplayError, LocalReplayError};
+pub use user_model::{ExternalReplayError, HistoryConflict, LocalReplayError};
 pub use utils::get_all_timezones;

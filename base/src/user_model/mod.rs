@@ -18,7 +18,7 @@ mod sequence_detector;
 mod ui;
 mod undo_redo;
 
-pub use common::{ExternalReplayError, LocalReplayError, UserModel};
+pub use common::{ExternalReplayError, HistoryConflict, LocalReplayError, UserModel};
 
 #[cfg(test)]
 pub use ui::SelectedView;
