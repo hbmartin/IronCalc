@@ -1231,6 +1231,10 @@ impl<'a> UserModel<'a> {
             last_column = last_column.max(column - 1);
             row += 1;
         }
+        super::array_replay::mark_merge_edit(
+            &mut diff_list,
+            super::history::MergeEditOrigin::CsvPaste,
+        );
         self.push_cell_diffs(diff_list)?;
         // select the pasted area
         self.set_selected_range(area.row, area.column, row - 1, last_column)?;

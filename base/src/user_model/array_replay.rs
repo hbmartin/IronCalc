@@ -8,12 +8,13 @@ use crate::{
     expressions::types::Area,
     merged_cells::MergeIndex,
     model::ReplayInput,
+    sheet_data::SavedCseCell,
     types::{ArrayKind, Cell, MergedCell, Worksheet},
     Model,
 };
 
 use super::{
-    history::{CseReplayMetadata, Diff},
+    history::{CseReplayMetadata, Diff, MergeEditOrigin},
     rect_index::{Rectangle, RectangleIndex},
 };
 
@@ -30,6 +31,7 @@ pub(super) fn has_cut(diffs: &[Diff]) -> bool {
 enum MergeReplay {
     Other,
     Clipboard,
+    Autofill,
     Standalone,
 }
 
@@ -40,8 +42,17 @@ fn merge_replay(diffs: &[Diff]) -> MergeReplay {
     let Some(Diff::SetMergedCells { sheet, .. }) = changes.next() else {
         return MergeReplay::Other;
     };
-    // Rich paste records a range clear. CSV paste removes merges before its
-    // cell writes, while a standalone merge records its delta after the writes.
+    if let Some(origin) = diffs.iter().find_map(|diff| match diff {
+        Diff::MergeEditOrigin(origin) => Some(origin),
+        _ => None,
+    }) {
+        return match origin {
+            MergeEditOrigin::CsvPaste => MergeReplay::Clipboard,
+            MergeEditOrigin::Autofill => MergeReplay::Autofill,
+        };
+    }
+    // Rich paste records a range clear. Legacy merge-first writes could be
+    // either CSV paste or autofill and retain clipboard conflict protection.
     if diffs
         .iter()
         .any(|diff| matches!(diff, Diff::RangeClearContents { .. }))
@@ -77,7 +88,7 @@ fn merge_replay(diffs: &[Diff]) -> MergeReplay {
 
 pub(super) fn stage_merge_replay(diffs: &[Diff], undo: bool) -> bool {
     match merge_replay(diffs) {
-        MergeReplay::Clipboard => true,
+        MergeReplay::Clipboard | MergeReplay::Autofill => true,
         MergeReplay::Standalone => diffs.iter().any(|diff| {
             let Diff::SetMergedCells {
                 old_value,
@@ -98,14 +109,32 @@ pub(super) fn stage_merge_replay(diffs: &[Diff], undo: bool) -> bool {
     }
 }
 
+pub(super) fn mark_merge_edit(diffs: &mut Vec<Diff>, origin: MergeEditOrigin) {
+    if diffs.iter().any(|diff| matches!(diff, Diff::SetMergedCells { old_value, new_value, .. } if old_value != new_value)) {
+        diffs.push(Diff::MergeEditOrigin(origin));
+    }
+}
+
+pub(super) const AUTOFILL_CONFLICT: &str =
+    "Autofill replay overlaps a conflicting edit. Clear the conflict before retrying.";
+pub(super) const MERGE_RESTORE_CONFLICT: &str =
+    "Merge replay cannot restore the saved cells behind a fixed-size array over an intervening edit.";
 pub(super) const CSE_CUT_CONFLICT: &str =
     "CSE cut is blocked by a conflicting edit. Clear the conflict before retrying.";
 pub(super) const CLIPBOARD_CONFLICT: &str =
     "Clipboard replay is blocked by a conflicting edit. Clear the conflict before retrying.";
 pub(super) const CSE_RECOVERY_CONFLICT: &str =
     "Cannot restore the fixed-size array and its saved values over a conflicting edit";
-const MERGE_RESYNC: &str =
+pub(super) const MERGE_RESYNC: &str =
     "Merge replay cannot recover the values behind a fixed-size array. Resync before retrying.";
+
+fn merge_restore_position(ws: &Worksheet, (row, column): (i32, i32), anchor: (i32, i32)) -> bool {
+    (row, column) == anchor
+        || match ws.cell(row, column).as_deref() {
+            None | Some(Cell::EmptyCell { .. }) => true,
+            live => owned_child(live, anchor),
+        }
+}
 
 pub(super) fn has_cse_recovery(diffs: &[Diff]) -> bool {
     let Some(data) = metadata(diffs) else {
@@ -627,13 +656,16 @@ impl ArrayReplay {
                 .chain(&merge_writes),
             rejected,
         )?;
-        let clipboard = merge_replay == MergeReplay::Clipboard;
-        if clipboard && !blocked.is_empty() {
-            return Err(if has_cut(diffs) {
-                CSE_CUT_CONFLICT.into()
-            } else {
-                CLIPBOARD_CONFLICT.into()
-            });
+        let write_conflict = match merge_replay {
+            MergeReplay::Clipboard if has_cut(diffs) => Some(CSE_CUT_CONFLICT),
+            MergeReplay::Clipboard => Some(CLIPBOARD_CONFLICT),
+            MergeReplay::Autofill => Some(AUTOFILL_CONFLICT),
+            _ => None,
+        };
+        if let Some(message) = write_conflict {
+            if !blocked.is_empty() {
+                return Err(message.into());
+            }
         }
         if undo
             && groups.iter().any(|g| g.blocked)
@@ -703,8 +735,10 @@ impl ArrayReplay {
         if let Some(data) = data {
             replay.check_moves(model, &writes, data, undo)?;
         }
-        if clipboard && !has_cut(diffs) && replay.writes_foreign_cse(model, &writes, undo)? {
-            return Err(CLIPBOARD_CONFLICT.into());
+        if let Some(message) = write_conflict.filter(|_| !has_cut(diffs)) {
+            if replay.writes_foreign_cse(model, &writes, undo)? {
+                return Err(message.into());
+            }
         }
         if standalone {
             for (&sheet, changes) in &merge_changes {
@@ -730,7 +764,7 @@ impl ArrayReplay {
         self.skipped_styles.contains(&index)
     }
 
-    pub(super) fn preserves_merge_anchor_number_format(&self, position: Position) -> bool {
+    pub(super) fn preserves_merge_anchor_array_style(&self, position: Position) -> bool {
         self.merge_cse_style_anchors.contains(&position)
     }
 
@@ -930,16 +964,17 @@ impl ArrayReplay {
             {
                 continue;
             }
-            let bounds = CellTextBounds::new(ws, &model.workbook.shared_strings);
-            if ws
+            let before = ws
                 .sheet_data
                 .cse_before_image(row, column)
-                .is_none_or(|before| {
-                    before.extent != anchor.extent
-                        || before.cells.values().any(|cell| bounds.missing(cell))
-                })
+                .filter(|before| before.extent == anchor.extent)
+                .ok_or(MERGE_RESYNC)?;
+            if before
+                .cells
+                .keys()
+                .any(|&(r, c)| !merge_restore_position(ws, (r, c), (row, column)))
             {
-                return Err(MERGE_RESYNC.into());
+                return Err(MERGE_RESTORE_CONFLICT.into());
             }
             self.merge_cse_retirements
                 .push(rect(sheet, row, column, width, height));
@@ -959,9 +994,7 @@ impl ArrayReplay {
                 .sheet_data
                 .cse_before_image(anchor.0, anchor.1)
                 .ok_or(MERGE_RESYNC)?;
-            // The array's children may have been replaced since the write.
-            // Restore only the positions still owned by the same live array.
-            let mut styles_and_cells = before
+            let mut positions: Vec<_> = before
                 .cells
                 .keys()
                 .chain(
@@ -970,25 +1003,47 @@ impl ArrayReplay {
                         .keys()
                         .filter(|position| !before.cells.contains_key(position)),
                 )
-                .filter_map(|&(row, column)| {
-                    let live = ws.cell(row, column)?;
-                    if (row, column) != anchor && !owned_child(Some(&live), anchor) {
-                        return None;
-                    }
-                    let mut cell = before
-                        .cells
-                        .get(&(row, column))
-                        .cloned()
-                        .unwrap_or_default();
-                    cell.set_style(live.get_style());
-                    Some((row, column, cell))
-                })
-                .collect::<Vec<_>>();
-            for (row, column, cell) in &mut styles_and_cells {
-                if let Some(change) = before.styles.get(&(*row, *column)) {
-                    let style = change.restore(cell.get_style(), &mut model.workbook.styles)?;
-                    cell.set_style(style);
+                .copied()
+                .filter(|&position| merge_restore_position(ws, position, anchor))
+                .collect();
+            positions.sort_unstable();
+            let positions: Vec<_> = positions
+                .into_iter()
+                .map(|(row, column)| ((row, column), ws.get_style(row, column)))
+                .collect();
+            let mut styles_and_cells = Vec::with_capacity(positions.len());
+            for ((row, column), mut style) in positions {
+                if let Some(change) = before.styles.get(&(row, column)) {
+                    style = change.restore(style, &mut model.workbook.styles)?;
                 }
+                let mut cell = match before.cells.get(&(row, column)) {
+                    Some(SavedCseCell::Formula {
+                        text,
+                        dynamic,
+                        value,
+                    }) => {
+                        let f = model.intern_replay_formula(area.sheet, text)?;
+                        if *dynamic {
+                            Cell::ArrayFormula {
+                                f,
+                                s: style,
+                                kind: ArrayKind::Dynamic,
+                                r: (1, 1),
+                                v: value.clone(),
+                            }
+                        } else {
+                            Cell::CellFormula {
+                                f,
+                                s: style,
+                                v: value.clone(),
+                            }
+                        }
+                    }
+                    Some(SavedCseCell::Value(cell)) => cell.clone(),
+                    None => Cell::default(),
+                };
+                cell.set_style(style);
+                styles_and_cells.push((row, column, cell));
             }
             let ws = model.workbook.worksheet_mut(area.sheet)?;
             ws.clear_spill_children(anchor, before.extent);

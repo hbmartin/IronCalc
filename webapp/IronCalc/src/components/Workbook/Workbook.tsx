@@ -48,7 +48,7 @@ import type { WorkbookActions } from "./workbookActions";
 import "./workbook.css";
 import FormatPicker from "../FormatMenu/FormatPicker";
 import { LinkDialog } from "../LinkDialog/LinkDialog";
-import { Alert } from "../Modal";
+import { Alert, Confirm } from "../Modal";
 import {
   applyFollowingSettings,
   saveAndRedrawRegionalSettings,
@@ -91,6 +91,11 @@ const Workbook = (
 
   const [alertDialog, setAlertDialog] = useState<{
     title: string;
+    message: string;
+  } | null>(null);
+  const [blockedHistory, setBlockedHistory] = useState<{
+    direction: "undo" | "redo";
+    model: Model;
     message: string;
   } | null>(null);
   const [isFormatPickerOpen, setFormatPickerOpen] = useState(false);
@@ -145,15 +150,28 @@ const Workbook = (
       }
     }
   }, []);
-  const onRedo = () => {
-    model.redo();
-    setRedrawId((id) => id + 1);
+  const replayHistory = (direction: "undo" | "redo") => {
+    try {
+      model[direction]();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (
+        error instanceof Error &&
+        error.name === "IronCalcMergeHistoryConflict"
+      ) {
+        setBlockedHistory({ direction, model, message });
+      } else {
+        setAlertDialog({
+          title: direction === "undo" ? t("toolbar.undo") : t("toolbar.redo"),
+          message,
+        });
+      }
+    } finally {
+      setRedrawId((id) => id + 1);
+    }
   };
-
-  const onUndo = () => {
-    model.undo();
-    setRedrawId((id) => id + 1);
-  };
+  const onUndo = () => replayHistory("undo");
+  const onRedo = () => replayHistory("redo");
 
   const updateRangeStyle = (stylePath: string, value: string) => {
     const {
@@ -1392,6 +1410,29 @@ const Workbook = (
         onClose={() => setAlertDialog(null)}
         title={alertDialog?.title ?? ""}
         message={alertDialog?.message ?? ""}
+      />
+      <Confirm
+        open={blockedHistory?.model === model}
+        onClose={() => setBlockedHistory(null)}
+        onConfirm={() => {
+          if (blockedHistory?.model === model) {
+            if (blockedHistory.direction === "undo") {
+              model.skipBlockedUndo();
+            } else {
+              model.skipBlockedRedo();
+            }
+            setRedrawId((id) => id + 1);
+          }
+        }}
+        title={t("historyConflict.title")}
+        message={blockedHistory?.message ?? ""}
+        confirmLabel={
+          blockedHistory?.direction === "redo"
+            ? t("historyConflict.skipRedo")
+            : t("historyConflict.skipUndo")
+        }
+        cancelLabel={t("historyConflict.keep")}
+        focusCancel
       />
       <FormatPicker
         open={isFormatPickerOpen}

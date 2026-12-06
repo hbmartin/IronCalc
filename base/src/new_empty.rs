@@ -618,6 +618,11 @@ impl<'a> Model<'a> {
                 formulas.push(to_rc_format(&t));
             }
             worksheet.shared_formulas = formulas;
+            worksheet.sheet_data.rewrite_saved_formulas(|formula| {
+                let mut node = self.parser.parse(formula, cell_reference);
+                rename_sheet_in_node(&mut node, sheet_index, new_name);
+                to_rc_format(&node)
+            });
         }
 
         // Set the mode back to A1

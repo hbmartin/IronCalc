@@ -216,6 +216,12 @@
   "formula_bar": {
     "manage_named_ranges": "Gestisci intervalli denominati"
   },
+  "historyConflict": {
+    "keep": "Mantieni modifica",
+    "skipRedo": "Salta ripristino",
+    "skipUndo": "Salta annullamento",
+    "title": "L’unione delle celle blocca la cronologia"
+  },
   "link_dialog": {
     "body_placeholder": "Messaggio (facoltativo)",
     "cell_reference_placeholder": "Riferimento di cella",

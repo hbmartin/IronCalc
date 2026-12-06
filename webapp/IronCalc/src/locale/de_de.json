@@ -216,6 +216,12 @@
   "formula_bar": {
     "manage_named_ranges": "Benannte Bereiche verwalten"
   },
+  "historyConflict": {
+    "keep": "Bearbeitung behalten",
+    "skipRedo": "Wiederholen überspringen",
+    "skipUndo": "Rückgängig überspringen",
+    "title": "Verbundene Zellen blockieren den Verlauf"
+  },
   "link_dialog": {
     "body_placeholder": "Nachricht (optional)",
     "cell_reference_placeholder": "Zellbezug",

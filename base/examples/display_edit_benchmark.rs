@@ -5,6 +5,7 @@
 //! ns, and redo ns. Add a sample number to run only that sample.
 //! Pass -- --cse-replay for median paused replay time for single-cell arrays.
 //! Pass -- --paste-history for median CSV paste undo and redo time by history size.
+//! Pass -- --incoming-merge-history for median incoming merge time by history size.
 #![allow(clippy::unwrap_used, clippy::print_stdout)]
 use ironcalc_base::{expressions::types::Area, types::MergedCell, ClipboardData, Model, UserModel};
 use std::{
@@ -241,6 +242,49 @@ fn paste_history() {
     }
 }
 
+fn incoming_merge_history() {
+    const SAMPLES: usize = 31;
+    let area = Area {
+        sheet: 0,
+        row: 1,
+        column: 1,
+        width: 2,
+        height: 1,
+    };
+    let mut sender = UserModel::new_empty("merge history", "en", "UTC", "en").unwrap();
+    sender.pause_evaluation();
+    sender.merge_cells(&area).unwrap();
+    let merge = sender.flush_send_queue();
+    sender.undo().unwrap();
+    let unmerge = sender.flush_send_queue();
+
+    println!("older_edits,median_merge_ns");
+    for older_edits in [0, 1_000, 10_000] {
+        let mut model = UserModel::new_empty("merge history", "en", "UTC", "en").unwrap();
+        model.pause_evaluation();
+        model.set_user_input(0, 1, 26, "0").unwrap();
+        // End with the same workbook and vary only the retained history.
+        for edit in 0..older_edits {
+            model
+                .set_user_input(0, 1, 26, if edit % 2 == 0 { "1" } else { "0" })
+                .unwrap();
+        }
+        model.flush_send_queue();
+
+        let mut times = Vec::with_capacity(SAMPLES);
+        for _ in 0..SAMPLES {
+            let start = Instant::now();
+            model.apply_external_diffs(&merge).unwrap();
+            times.push(start.elapsed().as_nanos());
+            assert_eq!(model.get_merged_cells(0).unwrap().len(), 1);
+            model.apply_external_diffs(&unmerge).unwrap();
+            assert!(model.get_merged_cells(0).unwrap().is_empty());
+        }
+        times.sort_unstable();
+        println!("{older_edits},{}", times[SAMPLES / 2]);
+    }
+}
+
 fn main() {
     let mut merge_args = std::env::args().skip_while(|arg| arg != "--merge-replay");
     if merge_args.next().is_some() {
@@ -253,6 +297,10 @@ fn main() {
     }
     if std::env::args().any(|arg| arg == "--cse-replay") {
         cse_replay();
+        return;
+    }
+    if std::env::args().any(|arg| arg == "--incoming-merge-history") {
+        incoming_merge_history();
         return;
     }
     if std::env::args().any(|arg| arg == "--paste-history") {

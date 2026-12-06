@@ -581,10 +581,10 @@ Use XLSX as the interchange format; do not assume old `.icalc` files load.
 `WorkbookSettings` implements `PartialEq`, but not `Eq`, because its tolerance
 is a floating-point value.
 
-`SetIterativeCalculation` is appended to the collaboration diff enum, preserving
-pre-existing upstream variant positions. This changes the earlier fork's
-mid-enum encoding: upgrade communicating clients together. There is no decoder
-for earlier fork queue payloads and no mixed-version compatibility guarantee.
+Collaboration diff variants, including `SetIterativeCalculation` and
+`MergeEditOrigin`, are appended to preserve existing variant positions.
+Upgrade communicating clients together before exchanging packets. There is no
+mixed-version compatibility guarantee.
 
 The toolchain and calculation CI use Rust 1.99.1. Synthetic regressions cover
 report correctness, resource limits, scalar/Boolean cycles, volatility,

@@ -14,13 +14,21 @@ use ironcalc_base::{
     },
     types::{CellType, Color, Link, Style, StyleIncludes},
     worksheet::NavigationDirection,
-    BorderArea, ClipboardData, DefinedNameEntry, ExternalReplayError, NamedFunctionEntry,
-    UserModel as BaseModel, COLUMN_WIDTH_FACTOR, DEFAULT_COLUMN_WIDTH, DEFAULT_ROW_HEIGHT,
-    ROW_HEIGHT_FACTOR,
+    BorderArea, ClipboardData, DefinedNameEntry, ExternalReplayError, LocalReplayError,
+    NamedFunctionEntry, UserModel as BaseModel, COLUMN_WIDTH_FACTOR, DEFAULT_COLUMN_WIDTH,
+    DEFAULT_ROW_HEIGHT, ROW_HEIGHT_FACTOR,
 };
 
 fn to_js_error(error: String) -> JsError {
     JsError::new(&error.to_string())
+}
+
+fn local_replay_error(error: LocalReplayError) -> JsValue {
+    let js_error = js_sys::Error::new(&error.to_string());
+    if matches!(error, LocalReplayError::MergeRecoveryConflict) {
+        js_error.set_name("IronCalcMergeHistoryConflict");
+    }
+    js_error.into()
 }
 
 /// Return an array with a list of all the tokens from a formula
@@ -195,12 +203,22 @@ impl Model {
         })
     }
 
-    pub fn undo(&mut self) -> Result<(), JsError> {
-        self.model.undo().map_err(to_js_error)
+    pub fn undo(&mut self) -> Result<(), JsValue> {
+        self.model.undo_classified().map_err(local_replay_error)
     }
 
-    pub fn redo(&mut self) -> Result<(), JsError> {
-        self.model.redo().map_err(to_js_error)
+    pub fn redo(&mut self) -> Result<(), JsValue> {
+        self.model.redo_classified().map_err(local_replay_error)
+    }
+
+    #[wasm_bindgen(js_name = "skipBlockedUndo")]
+    pub fn skip_blocked_undo(&mut self) -> bool {
+        self.model.skip_blocked_undo()
+    }
+
+    #[wasm_bindgen(js_name = "skipBlockedRedo")]
+    pub fn skip_blocked_redo(&mut self) -> bool {
+        self.model.skip_blocked_redo()
     }
 
     #[wasm_bindgen(js_name = "canUndo")]

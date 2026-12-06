@@ -9,8 +9,8 @@ use crate::{
         },
         types::CellReferenceRC,
     },
-    language::get_default_language,
-    locale::get_default_locale,
+    language::{get_default_language, Language},
+    locale::{get_default_locale, Locale},
     Model,
 };
 
@@ -46,31 +46,58 @@ impl<'a> FormulaRename<'a> {
         }
     }
 
-    pub(in crate::user_model) fn rewrite<'b>(
-        &mut self,
-        model: &Model<'a>,
-        lists: impl Iterator<Item = &'b mut Vec<Diff>>,
-    ) {
-        let changes: Vec<HashMap<&str, &str>> = self
+    pub(in crate::user_model) fn finish(self, model: &Model<'a>) -> ReplayFormulaRename<'a> {
+        let changes = self
             .worksheets
-            .iter()
+            .into_iter()
             .zip(&model.workbook.worksheets)
-            .map(|((_, before), after)| {
-                before
-                    .iter()
-                    .zip(&after.shared_formulas)
-                    .filter(|(old, new)| old != new)
-                    .map(|(old, new)| (old.as_str(), new.as_str()))
-                    .collect()
+            .map(|((old_name, before), ws)| RenameSheet {
+                old_name,
+                new_name: ws.get_name(),
+                formulas: before
+                    .into_iter()
+                    .zip(&ws.shared_formulas)
+                    .filter(|(old, new)| old != *new)
+                    .map(|(old, new)| (old, new.clone()))
+                    .collect(),
             })
             .collect();
-        if changes.iter().all(HashMap::is_empty) {
-            return;
-        }
         let mut internal = model.parser.clone();
         internal.set_locale(get_default_locale());
         internal.set_language(get_default_language());
         internal.set_lexer_mode(LexerMode::R1C1);
+        ReplayFormulaRename {
+            before: self.parser,
+            internal,
+            changes,
+            locale: model.locale,
+            language: model.language,
+        }
+    }
+}
+
+struct RenameSheet {
+    old_name: String,
+    new_name: String,
+    formulas: HashMap<String, String>,
+}
+
+pub(in crate::user_model) struct ReplayFormulaRename<'a> {
+    before: Parser<'a>,
+    internal: Parser<'a>,
+    changes: Vec<RenameSheet>,
+    locale: &'a Locale,
+    language: &'a Language,
+}
+
+impl ReplayFormulaRename<'_> {
+    pub(in crate::user_model) fn rewrite<'b>(
+        &mut self,
+        lists: impl Iterator<Item = &'b mut Vec<Diff>>,
+    ) {
+        if self.changes.iter().all(|sheet| sheet.formulas.is_empty()) {
+            return;
+        }
         for diffs in lists {
             let destinations: Vec<_> = if matches!(diffs.last(), Some(Diff::CseReplay(data)) if !data.moves.is_empty())
             {
@@ -88,12 +115,12 @@ impl<'a> FormulaRename<'a> {
                 match diff {
                     Diff::CseReplay(data) => {
                         for (sheet, _, text) in &mut data.formulas {
-                            replace(&changes, *sheet, text);
+                            replace(&self.changes, *sheet, text);
                         }
                         for movement in &mut data.moves {
                             if let Some(Some(sheet)) = destinations.get(movement.destination_write)
                             {
-                                replace(&changes, *sheet, &mut movement.destination_formula);
+                                replace(&self.changes, *sheet, &mut movement.destination_formula);
                             }
                         }
                     }
@@ -111,33 +138,33 @@ impl<'a> FormulaRename<'a> {
                         new_value,
                         ..
                     } => {
-                        let Some(formula) = model.formula_without_prefix(new_value) else {
-                            continue;
-                        };
-                        let Some((name, _)) = self.worksheets.get(*sheet as usize) else {
-                            continue;
-                        };
-                        let map = &changes[*sheet as usize];
-                        if map.is_empty() {
+                        if !new_value.starts_with(['=', '+', '-']) {
                             continue;
                         }
+                        let Some(sheet) = self.changes.get(*sheet as usize) else {
+                            continue;
+                        };
+                        if sheet.formulas.is_empty() {
+                            continue;
+                        }
+                        let formula = new_value.strip_prefix('=').unwrap_or(new_value);
                         let mut context = CellReferenceRC {
-                            sheet: name.clone(),
+                            sheet: sheet.old_name.clone(),
                             row: *row,
                             column: *column,
                         };
-                        let mut node = self.parser.parse(formula, &context);
+                        let mut node = self.before.parse(formula, &context);
                         if matches!(node, Node::ParseErrorKind { .. }) {
-                            node = self.parser.parse(&format!("{formula})"), &context);
+                            node = self.before.parse(&format!("{formula})"), &context);
                         }
                         let key = to_rc_format(&node);
-                        let Some(rewritten) = map.get(key.as_str()) else {
+                        let Some(rewritten) = sheet.formulas.get(&key) else {
                             continue;
                         };
-                        context.sheet = model.workbook.worksheets[*sheet as usize].get_name();
-                        let node = internal.parse(rewritten, &context);
+                        context.sheet.clone_from(&sheet.new_name);
+                        let node = self.internal.parse(rewritten, &context);
                         let localized =
-                            to_localized_string(&node, &context, model.locale, model.language);
+                            to_localized_string(&node, &context, self.locale, self.language);
                         *new_value = if new_value.starts_with('=') {
                             format!("={localized}")
                         } else if localized.starts_with(['+', '-']) {
@@ -153,11 +180,11 @@ impl<'a> FormulaRename<'a> {
     }
 }
 
-fn replace(changes: &[HashMap<&str, &str>], sheet: u32, text: &mut String) {
+fn replace(changes: &[RenameSheet], sheet: u32, text: &mut String) {
     if let Some(rewritten) = changes
         .get(sheet as usize)
-        .and_then(|map| map.get(text.as_str()))
+        .and_then(|entry| entry.formulas.get(text.as_str()))
     {
-        *text = rewritten.to_string();
+        text.clone_from(rewritten);
     }
 }

@@ -5,7 +5,7 @@ use crate::expressions::types::CellReferenceIndex;
 use crate::expressions::utils::{is_valid_column_number, is_valid_row};
 use crate::merged_cells::MergeIndex;
 use crate::model::CellStructure;
-use crate::sheet_data::CseBeforeImage;
+use crate::sheet_data::{CseBeforeImage, SavedCseCell};
 use crate::{expressions::token::Error, types::*};
 
 #[derive(Debug, PartialEq, Eq, Clone)]
@@ -390,6 +390,7 @@ impl Worksheet {
         &self,
         (row, column): (i32, i32),
         (width, height): (i32, i32),
+        string_count: usize,
     ) -> Option<CseBeforeImage> {
         let bottom = row.checked_add(height)?.checked_sub(1)?;
         let right = column.checked_add(width)?.checked_sub(1)?;
@@ -421,12 +422,19 @@ impl Worksheet {
                     }
                 }
                 Cell::EmptyCell { .. } => {}
+                Cell::CellFormula { f, v, .. } | Cell::ArrayFormula { f, v, .. } => {
+                    cells.insert(
+                        (r, c),
+                        SavedCseCell::Formula {
+                            text: self.shared_formulas.get(*f as usize)?.clone(),
+                            dynamic: matches!(&*cell, Cell::ArrayFormula { .. }),
+                            value: v.clone(),
+                        },
+                    );
+                }
+                Cell::SharedString { si, .. } if *si as usize >= string_count => return None,
                 _ => {
-                    let mut authored = cell.into_owned();
-                    if let Cell::ArrayFormula { r, .. } = &mut authored {
-                        *r = (1, 1);
-                    }
-                    cells.insert((r, c), authored);
+                    cells.insert((r, c), SavedCseCell::Value(cell.into_owned()));
                 }
             }
         }

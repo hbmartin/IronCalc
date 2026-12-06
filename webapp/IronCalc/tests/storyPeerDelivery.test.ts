@@ -19,6 +19,7 @@ test("retries the same rejected packet before delivering later packets", () => {
   const delivery = createPeerDelivery({
     apply,
     delay: () => 100,
+    onRefresh: vi.fn(),
     onDelivered,
     onFailure,
   });
@@ -50,9 +51,12 @@ test("a resync-required failure stops retries and queued delivery", () => {
   });
   const onFailure = vi.fn();
   const onDelivered = vi.fn();
+  const onRefresh = vi.fn();
+  const delay = vi.fn(() => 0);
   const delivery = createPeerDelivery({
     apply,
-    delay: () => 0,
+    delay,
+    onRefresh,
     onDelivered,
     onFailure,
   });
@@ -61,6 +65,9 @@ test("a resync-required failure stops retries and queued delivery", () => {
   delivery.retry();
   vi.runAllTimers();
   expect(apply).toHaveBeenCalledTimes(1);
+  expect(delay).toHaveBeenCalledTimes(1);
+  expect(delivery.canEnqueue()).toBe(false);
+  expect(onRefresh).toHaveBeenCalledTimes(1);
   expect(onDelivered).not.toHaveBeenCalled();
   expect(onFailure).toHaveBeenLastCalledWith({
     retryable: false,
@@ -76,6 +83,7 @@ test("disposing delivery cancels its pending timer", () => {
     delay: () => 100,
     onDelivered: vi.fn(),
     onFailure: vi.fn(),
+    onRefresh: vi.fn(),
   });
   delivery.enqueue(new Uint8Array([1]));
   delivery.dispose();

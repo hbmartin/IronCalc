@@ -18,6 +18,7 @@ export interface ConfirmProperties {
   cancelLabel?: string;
   closeLabel?: string;
   variant?: "default" | "destructive";
+  focusCancel?: boolean;
 }
 
 export function Confirm({
@@ -30,12 +31,14 @@ export function Confirm({
   cancelLabel = "Cancel",
   closeLabel,
   variant = "default",
+  focusCancel = false,
 }: ConfirmProperties) {
   const { t } = useTranslation();
   const modalId = useId();
   const titleId = `${modalId}-title`;
   const { modalRef, restoreFocus } = useModalFocus(open);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const cancelButtonRef = useRef<HTMLButtonElement>(null);
   const confirmButtonRef = useRef<HTMLButtonElement>(null);
 
   const closeModal = (): void => {
@@ -49,8 +52,8 @@ export function Confirm({
   };
 
   const { onKeyDown } = useModalKeyDown({
-    focusableElements: [closeButtonRef, confirmButtonRef],
-    onConfirm: handleConfirm,
+    focusableElements: [closeButtonRef, cancelButtonRef, confirmButtonRef],
+    onConfirm: focusCancel ? undefined : handleConfirm,
   });
 
   if (!open) {
@@ -77,13 +80,19 @@ export function Confirm({
         {typeof message === "string" ? <p>{message}</p> : message}
       </div>
       <div className="ic-modal-dialog-footer">
-        <Button size="md" variant="secondary" onClick={closeModal}>
+        <Button
+          ref={cancelButtonRef}
+          size="md"
+          variant="secondary"
+          onClick={closeModal}
+          autoFocus={focusCancel}
+        >
           {cancelLabel}
         </Button>
         <Button
           ref={confirmButtonRef}
           size="md"
-          autoFocus
+          autoFocus={!focusCancel}
           variant={variant === "destructive" ? "destructive" : undefined}
           onClick={handleConfirm}
         >

@@ -319,6 +319,18 @@ impl SheetData {
         self.cse_before_images = None;
     }
 
+    pub(crate) fn has_cse_before_images(&self) -> bool {
+        self.cse_before_images.is_some()
+    }
+
+    pub(crate) fn rewrite_saved_formulas(&mut self, rewrite: impl FnMut(&str) -> String) {
+        super::rewrite_saved_formulas(&mut self.cse_before_images, rewrite);
+    }
+
+    pub(crate) fn set_cse_before_images(&mut self, images: Option<Arc<CseBeforeImages>>) {
+        self.cse_before_images = images;
+    }
+
     pub(crate) fn take_cse_before_images(&mut self) -> Option<Arc<CseBeforeImages>> {
         self.cse_before_images.take()
     }

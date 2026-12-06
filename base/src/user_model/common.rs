@@ -25,7 +25,10 @@ use crate::user_model::history::{
     ColumnData, Diff, DiffList, DiffType, History, HistoryEntry, QueueDiffs, RowData,
 };
 
-use super::array_replay::{stage_merge_replay, ArrayReplay};
+use super::array_replay::{
+    rename::{has_formula_writes, FormulaRename, ReplayFormulaRename},
+    stage_merge_replay, ArrayReplay, MERGE_RESTORE_CONFLICT, MERGE_RESYNC,
+};
 use super::border_utils::is_max_border;
 use super::ui::WorkbookView;
 
@@ -49,6 +52,32 @@ impl std::fmt::Display for ExternalReplayError {
 }
 
 impl std::error::Error for ExternalReplayError {}
+
+/// A local history failure, including a merge that can be skipped explicitly.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LocalReplayError {
+    /// Restoring the merge could lose values from a conflicting array.
+    MergeRecoveryConflict,
+    /// Another error occurred while replaying the history entry.
+    Other(String),
+}
+
+impl std::fmt::Display for LocalReplayError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MergeRecoveryConflict => f.write_str(
+                "Restoring this merge would risk losing values behind a fixed-size array. Resolve the conflict or skip this history entry.",
+            ),
+            Self::Other(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for LocalReplayError {}
+
+fn is_merge_recovery_error(message: &str) -> bool {
+    matches!(message, MERGE_RESYNC | MERGE_RESTORE_CONFLICT)
+}
 
 #[derive(Serialize, Deserialize)]
 pub enum CellArrayStructure {
@@ -248,6 +277,8 @@ pub struct UserModel<'a> {
     pub(crate) model: Model<'a>,
     pub(super) history: History,
     send_queue: Vec<QueueDiffs>,
+    deferred_replay_renames: Option<Vec<ReplayFormulaRename<'a>>>,
+    blocked_history: Option<(DiffType, u64)>,
     pub(super) pause_evaluation: bool,
     /// What the user is looking at: selected sheet, selection and scroll
     /// position of each sheet, window size. Runtime state only: it is not
@@ -289,6 +320,8 @@ impl<'a> UserModel<'a> {
             model,
             history: History::default(),
             send_queue: vec![],
+            deferred_replay_renames: None,
+            blocked_history: None,
             pause_evaluation: false,
             view: WorkbookView::default(),
         };
@@ -311,6 +344,8 @@ impl<'a> UserModel<'a> {
             model,
             history: History::default(),
             send_queue: vec![],
+            deferred_replay_renames: None,
+            blocked_history: None,
             pause_evaluation: false,
             view: WorkbookView::default(),
         })
@@ -366,7 +401,7 @@ impl<'a> UserModel<'a> {
     /// See also:
     /// * [UserModel::redo]
     pub fn undo(&mut self) -> Result<(), String> {
-        self.replay_history(DiffType::Undo)
+        self.undo_classified().map_err(|error| error.to_string())
     }
 
     /// Redoes the last undone change, places the change in the undo list and evaluates the model if needed.
@@ -376,7 +411,57 @@ impl<'a> UserModel<'a> {
     /// See also:
     /// * [UserModel::redo]
     pub fn redo(&mut self) -> Result<(), String> {
-        self.replay_history(DiffType::Redo)
+        self.redo_classified().map_err(|error| error.to_string())
+    }
+
+    /// Undoes the last edit and identifies a merge recovery conflict.
+    pub fn undo_classified(&mut self) -> Result<(), LocalReplayError> {
+        self.replay_history_classified(DiffType::Undo)
+    }
+
+    /// Redoes the last edit and identifies a merge recovery conflict.
+    pub fn redo_classified(&mut self) -> Result<(), LocalReplayError> {
+        self.replay_history_classified(DiffType::Redo)
+    }
+
+    /// Discards the same undo entry after a merge recovery conflict, if still blocked.
+    pub fn skip_blocked_undo(&mut self) -> bool {
+        self.skip_blocked_history(DiffType::Undo)
+    }
+
+    /// Discards the same redo entry after a merge recovery conflict, if still blocked.
+    pub fn skip_blocked_redo(&mut self) -> bool {
+        self.skip_blocked_history(DiffType::Redo)
+    }
+
+    fn replay_history_classified(&mut self, direction: DiffType) -> Result<(), LocalReplayError> {
+        self.blocked_history = None;
+        match self.replay_history(direction.clone()) {
+            Err(message) if is_merge_recovery_error(&message) => {
+                self.blocked_history = Some((direction, self.history.revision));
+                Err(LocalReplayError::MergeRecoveryConflict)
+            }
+            Err(message) => Err(LocalReplayError::Other(message)),
+            Ok(()) => Ok(()),
+        }
+    }
+
+    fn skip_blocked_history(&mut self, direction: DiffType) -> bool {
+        if self.blocked_history.as_ref() != Some(&(direction.clone(), self.history.revision)) {
+            return false;
+        }
+        self.blocked_history = None;
+        let Some(entry) = self.history.peek(&direction) else {
+            return false;
+        };
+        let undo = matches!(direction, DiffType::Undo);
+        let mut staged = self.model.stage_replay();
+        if !matches!(ArrayReplay::prepare(&mut staged, &entry.diffs, undo), Err(message) if is_merge_recovery_error(&message))
+        {
+            return false;
+        }
+        self.history.discard_top(&direction);
+        true
     }
 
     fn replay_history(&mut self, direction: DiffType) -> Result<(), String> {
@@ -387,7 +472,7 @@ impl<'a> UserModel<'a> {
             .filter(|entry| stage_merge_replay(&entry.diffs, undo))
         {
             // The entry stays in live history until display finalization succeeds.
-            let mut staged = self.staged_replay_model(History::default(), Vec::new());
+            let mut staged = self.staged_replay_model();
             staged.with_user_display_edit(false, |this| {
                 this.preflight_context_diffs(&entry.diffs, undo)?;
                 let arrays = ArrayReplay::prepare(&mut this.model, &entry.diffs, undo)?;
@@ -480,10 +565,11 @@ impl<'a> UserModel<'a> {
     /// Returns the list of pending diffs and removes them from the queue
     ///
     /// Retain the returned bytes until the receiving model successfully applies
-    /// them. Retry atomic rejections after resolving the reported conflict.
+    /// them. Use [Self::apply_external_diffs_classified] to tell whether the
+    /// same bytes can be retried after resolving a conflict.
     ///
-    /// History that captures a fixed-size array includes portable cell metadata.
-    /// Upgrade all collaborators before exchanging these batches.
+    /// History includes portable metadata for formulas saved in cell and range
+    /// edits. Upgrade all collaborators together before exchanging packets.
     ///
     /// This is used together with [apply_external_diffs](UserModel::apply_external_diffs) to keep two remote models
     /// in sync.
@@ -497,16 +583,14 @@ impl<'a> UserModel<'a> {
         q
     }
 
-    /// This are external diffs that need to be applied to the model
+    /// Applies external diffs to the model.
     ///
-    /// Batches with changed locale/timezone/date-system transitions are rejected atomically
-    /// while evaluation is paused or enabled iteration settings are invalid at
-    /// that transition. Iteration-setting changes alone remain allowed while paused.
-    /// Queues containing a clipboard edit that changes merges, an added
-    /// standalone merge, a fixed-size array cut, or an undo recovering an
-    /// obstructed fixed-size array also apply atomically. Retain the same bytes
-    /// to retry after resolving the conflict. This model does not queue rejected
-    /// batches internally.
+    /// Use [Self::apply_external_diffs_classified] to distinguish retryable
+    /// conflicts from failures that require a resync.
+    /// Context validation runs before any packet item is applied. Packets with
+    /// merge-changing clipboard or autofill edits, added standalone merges,
+    /// fixed-size array cuts, or undo recovering an obstructed fixed-size array
+    /// are replayed atomically.
     /// Explicit formatting diffs can apply independently when ordinary array
     /// content writes are skipped.
     /// Other failures may retain partial mutations; value/ownership writes then
@@ -523,12 +607,19 @@ impl<'a> UserModel<'a> {
     }
 
     /// Applies a collaboration packet and distinguishes atomic, retryable conflicts.
+    ///
+    /// Retain the same bytes on [ExternalReplayError::RetryableConflict] and retry
+    /// after resolving the conflict. For context changes blocked by paused
+    /// evaluation, resume evaluation first. Iteration-setting changes alone
+    /// are allowed while paused. Invalid settings and missing merge recovery
+    /// data return [ExternalReplayError::ResyncRequired].
+    /// Rejected packets are never queued internally.
     pub fn apply_external_diffs_classified(
         &mut self,
         diff_list_str: &[u8],
     ) -> Result<(), ExternalReplayError> {
         use super::array_replay::{
-            self, CLIPBOARD_CONFLICT, CSE_CUT_CONFLICT, CSE_RECOVERY_CONFLICT,
+            self, AUTOFILL_CONFLICT, CLIPBOARD_CONFLICT, CSE_CUT_CONFLICT, CSE_RECOVERY_CONFLICT,
         };
         use ExternalReplayError::{ResyncRequired, RetryableConflict};
 
@@ -552,71 +643,87 @@ impl<'a> UserModel<'a> {
                 || array_replay::stage_merge_replay(&item.list, undo)
                 || (undo && array_replay::has_cse_recovery(&item.list))
         }) {
-            self.with_staged_replay(|this| this.apply_external_queue(queue))
+            self.apply_staged_external_queue(queue)
                 .map_err(|message| match message.as_str() {
-                    CLIPBOARD_CONFLICT | CSE_CUT_CONFLICT | CSE_RECOVERY_CONFLICT => {
-                        RetryableConflict(message)
-                    }
+                    AUTOFILL_CONFLICT
+                    | CLIPBOARD_CONFLICT
+                    | CSE_CUT_CONFLICT
+                    | CSE_RECOVERY_CONFLICT
+                    | MERGE_RESTORE_CONFLICT => RetryableConflict(message),
                     _ => ResyncRequired(message),
                 })
         } else {
-            self.with_user_display_edit(false, |this| this.apply_external_queue(queue))
-                .map_err(ResyncRequired)
+            self.with_user_display_edit(false, |this| {
+                let mut conflicts = crate::display::DisplayConflicts::default();
+                let result = this.apply_external_queue(queue, &mut conflicts);
+                this.discard_external_display_conflicts(&conflicts);
+                result
+            })
+            .map_err(ResyncRequired)
         }
     }
 
-    fn with_staged_replay(
-        &mut self,
-        replay: impl FnOnce(&mut Self) -> Result<(), String>,
-    ) -> Result<(), String> {
-        let mut staged = self.staged_replay_model(self.history.clone(), self.send_queue.clone());
-        staged.with_user_display_edit(false, replay)?;
-        *self = staged;
+    fn apply_staged_external_queue(&mut self, queue: Vec<QueueDiffs>) -> Result<(), String> {
+        let mut staged = self.staged_replay_model();
+        staged.deferred_replay_renames = Some(Vec::new());
+        let mut conflicts = crate::display::DisplayConflicts::default();
+        staged.with_user_display_edit(false, |this| {
+            this.apply_external_queue(queue, &mut conflicts)
+        })?;
+        self.model = staged.model;
+        self.view = staged.view;
+        if let Some(renames) = staged.deferred_replay_renames {
+            for mut rename in renames {
+                rename.rewrite(self.replay_formula_lists(true));
+            }
+        }
+        self.discard_external_display_conflicts(&conflicts);
         Ok(())
     }
 
-    fn staged_replay_model(&self, history: History, send_queue: Vec<QueueDiffs>) -> Self {
+    fn staged_replay_model(&self) -> Self {
         Self {
             model: self.model.stage_replay(),
-            history,
-            send_queue,
+            history: History::default(),
+            send_queue: Vec::new(),
+            deferred_replay_renames: None,
+            blocked_history: None,
             pause_evaluation: self.pause_evaluation,
             view: self.view.clone(),
         }
     }
 
-    fn apply_external_queue(&mut self, queue: Vec<QueueDiffs>) -> Result<(), String> {
+    fn apply_external_queue(
+        &mut self,
+        queue: Vec<QueueDiffs>,
+        conflicts: &mut crate::display::DisplayConflicts,
+    ) -> Result<(), String> {
         self.model.begin_spill_replay(None);
-        let mut conflicts = crate::display::DisplayConflicts::default();
-        let result = (|| {
-            for item in queue {
-                let undo = matches!(item.r#type, DiffType::Undo);
-                let arrays =
-                    super::array_replay::ArrayReplay::prepare(&mut self.model, &item.list, undo)?;
-                for area in arrays.merge_cse_retirements() {
-                    conflicts.area(&self.model, area);
-                }
-                arrays.retire_cse_for_merges(&mut self.model)?;
-                if undo {
-                    arrays.retire_dynamic(&mut self.model)?;
-                    for (index, diff) in item.list.iter().enumerate().rev() {
-                        if !arrays.skips_style(index) {
-                            self.apply_external_display_diff(diff, true, &arrays, &mut conflicts)?;
-                        }
+        for item in queue {
+            let undo = matches!(item.r#type, DiffType::Undo);
+            let arrays =
+                super::array_replay::ArrayReplay::prepare(&mut self.model, &item.list, undo)?;
+            for area in arrays.merge_cse_retirements() {
+                conflicts.area(&self.model, area);
+            }
+            arrays.retire_cse_for_merges(&mut self.model)?;
+            if undo {
+                arrays.retire_dynamic(&mut self.model)?;
+                for (index, diff) in item.list.iter().enumerate().rev() {
+                    if !arrays.skips_style(index) {
+                        self.apply_external_display_diff(diff, true, &arrays, conflicts)?;
                     }
-                    arrays.finish_undo(&mut self.model)?;
-                } else {
-                    for (index, diff) in item.list.iter().enumerate() {
-                        if !arrays.skips_style(index) {
-                            self.apply_external_display_diff(diff, false, &arrays, &mut conflicts)?;
-                        }
+                }
+                arrays.finish_undo(&mut self.model)?;
+            } else {
+                for (index, diff) in item.list.iter().enumerate() {
+                    if !arrays.skips_style(index) {
+                        self.apply_external_display_diff(diff, false, &arrays, conflicts)?;
                     }
                 }
             }
-            Ok(())
-        })();
-        self.discard_external_display_conflicts(&conflicts);
-        result
+        }
+        Ok(())
     }
 
     /// Set the input in a cell
@@ -886,33 +993,36 @@ impl<'a> UserModel<'a> {
         external: bool,
         apply: impl FnOnce(&mut Model<'a>) -> Result<(), String>,
     ) -> Result<(), String> {
-        use super::array_replay::rename::{has_formula_writes, FormulaRename};
-        let mut history = self
-            .history
-            .undo_stack
-            .iter_mut()
-            .chain(&mut self.history.redo_stack)
-            .map(|entry| &mut entry.diffs);
-        let mut pending = self
-            .send_queue
-            .iter_mut()
-            .filter(|_| external)
-            .map(|item| &mut item.list);
-        let mut lists = history
-            .by_ref()
-            .chain(pending.by_ref())
-            .filter(|list| has_formula_writes(list))
-            .peekable();
-        let snapshot = if renamed && lists.peek().is_some() {
+        let defer = external && self.deferred_replay_renames.is_some();
+        let snapshot = if renamed && (defer || self.replay_formula_lists(external).next().is_some())
+        {
             Some(FormulaRename::capture(&self.model))
         } else {
             None
         };
         apply(&mut self.model)?;
-        if let Some(mut snapshot) = snapshot {
-            snapshot.rewrite(&self.model, lists);
+        if let Some(snapshot) = snapshot {
+            let mut rewrite = snapshot.finish(&self.model);
+            if let Some(deferred) = self.deferred_replay_renames.as_mut().filter(|_| defer) {
+                deferred.push(rewrite);
+            } else {
+                rewrite.rewrite(self.replay_formula_lists(external));
+            }
         }
         Ok(())
+    }
+
+    fn replay_formula_lists(&mut self, external: bool) -> impl Iterator<Item = &mut Vec<Diff>> {
+        let history = self
+            .history
+            .undo_stack
+            .iter_mut()
+            .chain(&mut self.history.redo_stack);
+        let pending = self.send_queue.iter_mut().filter(move |_| external);
+        history
+            .map(|entry| &mut entry.diffs)
+            .chain(pending.map(|item| &mut item.list))
+            .filter(|list| has_formula_writes(list))
     }
 
     /// Renames a sheet by index
@@ -2607,8 +2717,7 @@ impl<'a> UserModel<'a> {
         super::array_replay::validate_portable_snapshot_area(&self.model, &area)?;
         let old_values =
             self.capture_area_values(&area, super::clipboard::SpillCapture::OmitDynamic)?;
-        self.model
-            .set_user_array_formula(sheet, row, column, width, height, formula)?;
+        self.model.set_authored_array_formula(&area, formula)?;
         self.push_cell_diffs(vec![Diff::SetArrayValue {
             sheet,
             row,

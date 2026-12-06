@@ -1098,7 +1098,23 @@ impl<'a> Model<'a> {
                 );
                 formulas.push(to_rc_format(&t));
             }
-            self.workbook.worksheets[sheet_index].shared_formulas = formulas;
+            let mut saved = self.workbook.worksheets[sheet_index]
+                .sheet_data
+                .take_cse_before_images();
+            crate::sheet_data::rewrite_saved_formulas(&mut saved, |formula| {
+                let mut node = self.parser.parse(formula, &cell_reference);
+                self.rename_named_function_in_node(
+                    &mut node,
+                    sheet_index as u32,
+                    &[],
+                    (scope, name),
+                    new_name,
+                );
+                to_rc_format(&node)
+            });
+            let ws = &mut self.workbook.worksheets[sheet_index];
+            ws.sheet_data.set_cse_before_images(saved);
+            ws.shared_formulas = formulas;
         }
         self.parser.set_lexer_mode(LexerMode::A1);
         self.parser.set_locale(locale);
@@ -1328,6 +1344,11 @@ impl<'a> Model<'a> {
                             formulas.push(to_rc_format(&t));
                         }
                         worksheet.shared_formulas = formulas;
+                        worksheet.sheet_data.rewrite_saved_formulas(|formula| {
+                            let mut node = self.parser.parse(formula, &cell_reference);
+                            rename_defined_name_in_node(&mut node, name, scope, new_name);
+                            to_rc_format(&node)
+                        });
                     }
                     // Se the mode back to A1
                     self.parser.set_lexer_mode(LexerMode::A1);
