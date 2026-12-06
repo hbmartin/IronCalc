@@ -147,6 +147,20 @@ impl UserModel {
     self.model.redo().map_err(to_js_error)
   }
 
+  /// Discards the undo entry that the last `undo` reported as blocked by
+  /// merged cells, if it is still blocked. Returns whether it was discarded.
+  #[napi]
+  pub fn skip_blocked_undo(&mut self) -> bool {
+    self.model.skip_blocked_undo()
+  }
+
+  /// Discards the blocked redo entry and the redo entries recorded after it,
+  /// if it is still blocked. Returns whether it was discarded.
+  #[napi]
+  pub fn skip_blocked_redo(&mut self) -> bool {
+    self.model.skip_blocked_redo()
+  }
+
   #[napi]
   pub fn can_undo(&self) -> bool {
     self.model.can_undo()
