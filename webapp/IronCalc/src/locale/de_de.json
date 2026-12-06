@@ -214,6 +214,9 @@
   },
   "historyConflict": {
     "keep": "Bearbeitung behalten",
+    "message": "Beim Wiederherstellen dieser Zellverbindung könnten Werte hinter einer Matrixformel fester Größe verloren gehen. Lösen Sie den Konflikt oder überspringen Sie diesen Verlaufseintrag.",
+    "noLongerBlockedMessage": "Es wurde nichts übersprungen, weil die verbundenen Zellen diesen Verlaufseintrag nicht mehr blockieren. Versuchen Sie es erneut.",
+    "noLongerBlockedTitle": "Verlauf nicht mehr blockiert",
     "skipRedo": "Wiederholen überspringen",
     "skipUndo": "Rückgängig überspringen",
     "title": "Verbundene Zellen blockieren den Verlauf"

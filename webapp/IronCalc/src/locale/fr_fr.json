@@ -214,6 +214,9 @@
   },
   "historyConflict": {
     "keep": "Conserver la modification",
+    "message": "Rétablir cette fusion de cellules risquerait de perdre des valeurs situées sous une formule matricielle de taille fixe. Résolvez le conflit ou ignorez cette entrée de l’historique.",
+    "noLongerBlockedMessage": "Rien n’a été ignoré, car la fusion de cellules ne bloque plus cette entrée de l’historique. Réessayez.",
+    "noLongerBlockedTitle": "L’historique n’est plus bloqué",
     "skipRedo": "Ignorer le rétablissement",
     "skipUndo": "Ignorer l’annulation",
     "title": "La fusion de cellules bloque l’historique"

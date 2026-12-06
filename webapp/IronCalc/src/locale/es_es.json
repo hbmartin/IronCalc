@@ -214,6 +214,9 @@
   },
   "historyConflict": {
     "keep": "Conservar el cambio",
+    "message": "Restaurar esta combinación de celdas podría perder valores detrás de una fórmula matricial de tamaño fijo. Resuelve el conflicto u omite esta entrada del historial.",
+    "noLongerBlockedMessage": "No se omitió nada porque la combinación de celdas ya no bloquea esta entrada del historial. Inténtalo de nuevo.",
+    "noLongerBlockedTitle": "El historial ya no está bloqueado",
     "skipRedo": "Omitir rehacer",
     "skipUndo": "Omitir deshacer",
     "title": "La combinación de celdas bloquea el historial"
