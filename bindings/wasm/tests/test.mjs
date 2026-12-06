@@ -419,6 +419,64 @@ test('Merged cells', () => {
     assert.strictEqual(model.getFormattedCellValue(0, 3, 3), "42");
 });
 
+function addBlockedPasteUndo(model, row) {
+    model.setUserArrayFormula(0, row, 2, 2, 1, "={1,2}");
+    model.setSelectedCell(1, 2);
+    model.setSelectedRange(1, 2, 1, 3);
+    const clipboard = model.copyToClipboard();
+    model.setSelectedCell(row, 2);
+    model.pasteFromClipboard(0, clipboard.range, clipboard.data, false);
+    model.flushSendQueue();
+
+    const peer = Model.fromBytes(model.toBytes(), "en");
+    peer.setUserInput(0, row, 2, "Peer edit");
+    model.applyExternalDiffs(peer.flushSendQueue());
+
+    let blockedError;
+    assert.throws(() => model.undo(), error => {
+        blockedError = error;
+        return error instanceof Error
+            && error.name === "IronCalcMergeHistoryConflict"
+            && error.conflictKind === "clipboard";
+    });
+    return blockedError;
+}
+
+function newPasteModel() {
+    const model = new Model("History guard", "en", "UTC", "en");
+    model.setUserInput(0, 1, 2, "Source");
+    model.mergeCells({ sheet: 0, row: 1, column: 2, width: 2, height: 1 });
+    return model;
+}
+
+test('only the original error for the latest blocked history attempt can skip', () => {
+    const model = newPasteModel();
+    const first = addBlockedPasteUndo(model, 2);
+    const current = addBlockedPasteUndo(model, 3);
+    const other = newPasteModel();
+    const otherError = addBlockedPasteUndo(other, 2);
+    const copied = Object.assign(new Error(current.message), {
+        name: current.name,
+        conflictKind: current.conflictKind,
+    });
+    const before = model.toBytes();
+    const emptyQueue = model.flushSendQueue();
+
+    assert.equal(model.skipBlockedHistory(first), false);
+    assert.equal(model.skipBlockedHistory(otherError), false);
+    assert.equal(model.skipBlockedHistory(copied), false);
+    assert.equal(model.skipBlockedHistory(current), true);
+    assert.equal(model.skipBlockedHistory(current), false);
+    assert.equal(other.skipBlockedHistory(otherError), true);
+    assert.deepEqual(model.toBytes(), before);
+    assert.deepEqual(model.flushSendQueue(), emptyQueue);
+
+    // The skipped paste and both peer edits stay applied. Undo moves past
+    // the second array write and reaches the first blocked paste again.
+    model.undo();
+    assert.throws(() => model.undo(), { conflictKind: "clipboard" });
+});
+
 test('Merge cells variants', () => {
     const model = new Model('Workbook1', 'en', 'UTC', 'en');
 

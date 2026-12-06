@@ -215,13 +215,18 @@
     "manage_named_ranges": "Benannte Bereiche verwalten"
   },
   "historyConflict": {
+    "autofillMessage": "Eine widersprüchliche Bearbeitung blockiert das automatische Ausfüllen. Beheben Sie den Konflikt und versuchen Sie es erneut.",
+    "clipboardMessage": "Eine widersprüchliche Bearbeitung blockiert das Einfügen. Beheben Sie den Konflikt und versuchen Sie es erneut.",
+    "genericMessage": "Prüfen Sie die widersprüchliche Bearbeitung, bevor Sie es erneut versuchen.",
     "keptMessage": "Prüfen Sie das aktuelle Arbeitsblatt, bevor Sie eine weitere Verlaufsaktion ausführen.",
     "keptTitle": "Verlauf beibehalten",
-    "redoMessage": "Lösen Sie den Konflikt, um diese Bearbeitung zu wiederholen. Beim Verwerfen werden dieser und alle späteren Wiederholungseinträge entfernt.",
+    "mergeRestoreMessage": "Eine zwischenzeitliche Bearbeitung verhindert, dass beim Verbinden die gespeicherten Zellen unter einer Matrix fester Größe wiederhergestellt werden. Beheben Sie den Konflikt und versuchen Sie es erneut.",
+    "mergeResyncMessage": "Die gespeicherten Zellen unter einer Matrix fester Größe fehlen. Synchronisieren Sie die Arbeitsmappe erneut, wenn Sie die Zellen wiederherstellen müssen. Wenn Sie die Matrix verwerfen können, löschen Sie sie und versuchen Sie es erneut.",
+    "redoMessage": "Beim Verwerfen werden dieser und alle späteren Wiederholungseinträge entfernt.",
     "skipRedo": "Ausstehende Wiederholungen verwerfen",
     "skipUndo": "Rückgängig überspringen",
     "title": "Ein Konflikt blockiert den Bearbeitungsverlauf",
-    "undoMessage": "Lösen Sie den Konflikt, um diese Bearbeitung rückgängig zu machen. Wenn Sie das Rückgängigmachen überspringen, bleibt die Bearbeitung bestehen."
+    "undoMessage": "Wenn Sie das Rückgängigmachen überspringen, bleibt die Bearbeitung bestehen."
   },
   "link_dialog": {
     "body_placeholder": "Nachricht (optional)",

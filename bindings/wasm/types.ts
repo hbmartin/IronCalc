@@ -547,6 +547,17 @@ export interface FocusOnOpen {
  */
 export type DateSystem = "IronCalc" | "Excel1900" | "Excel1904";
 
+export type HistoryConflictKind =
+  | "merge-resync"
+  | "merge-restore"
+  | "autofill"
+  | "clipboard";
+
+export interface HistoryConflictError extends Error {
+  readonly name: "IronCalcMergeHistoryConflict";
+  readonly conflictKind: HistoryConflictKind;
+}
+
 export interface SelectedView {
   sheet: number;
   row: number;

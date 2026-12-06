@@ -215,13 +215,18 @@
     "manage_named_ranges": "Gérer les plages nommées"
   },
   "historyConflict": {
+    "autofillMessage": "Une modification en conflit bloque ce remplissage automatique. Résolvez le conflit avant de réessayer.",
+    "clipboardMessage": "Une modification en conflit bloque ce collage. Résolvez le conflit avant de réessayer.",
+    "genericMessage": "Vérifiez la modification à l’origine du conflit avant de réessayer.",
     "keptMessage": "Vérifiez la feuille actuelle avant de choisir une autre action dans l’historique.",
     "keptTitle": "Historique conservé",
-    "redoMessage": "Résolvez le conflit pour rétablir cette modification. Si vous abandonnez les rétablissements en attente, cette entrée et toutes les suivantes seront supprimées.",
+    "mergeRestoreMessage": "Une modification intervenue entre-temps empêche cette fusion de restaurer les cellules sauvegardées sous une matrice de taille fixe. Résolvez le conflit avant de réessayer.",
+    "mergeResyncMessage": "Les cellules sauvegardées sous une matrice de taille fixe sont manquantes. Resynchronisez le classeur si vous devez les récupérer. Si vous pouvez supprimer la matrice, effacez-la et réessayez.",
+    "redoMessage": "Si vous abandonnez les rétablissements en attente, cette entrée et toutes les suivantes seront supprimées.",
     "skipRedo": "Abandonner les rétablissements en attente",
     "skipUndo": "Ignorer l’annulation",
     "title": "Un conflit bloque l’historique",
-    "undoMessage": "Résolvez le conflit pour annuler cette modification. Si vous ignorez l’annulation, la modification reste appliquée."
+    "undoMessage": "Si vous ignorez l’annulation, la modification reste appliquée."
   },
   "link_dialog": {
     "body_placeholder": "Message (facultatif)",

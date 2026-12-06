@@ -7,6 +7,7 @@ import Workbook from "./Workbook";
 import type { WorkbookActions } from "./workbookActions";
 
 type Direction = "undo" | "redo";
+type Scenario = "autofill" | "paste-undo" | "paste-redo" | "merge-resync";
 
 function blockedAutofill(direction: Direction): Model {
   const model = new Model("History conflict", "en", "UTC", "en");
@@ -33,8 +34,72 @@ function blockedAutofill(direction: Direction): Model {
   return model;
 }
 
-function HistoryConflictHarness({ direction }: { direction: Direction }) {
-  const [original] = useState(() => blockedAutofill(direction));
+function editAsPeer(model: Model, edit: (peer: Model) => void) {
+  model.flushSendQueue();
+  const peer = Model.fromBytes(model.toBytes(), "en");
+  edit(peer);
+  model.applyExternalDiffs(peer.flushSendQueue());
+}
+
+function pasteMergedCells(model: Model, row: number) {
+  model.setSelectedCell(1, 2);
+  model.setSelectedRange(1, 2, 1, 3);
+  const clipboard = model.copyToClipboard();
+  model.setSelectedCell(row, 2);
+  model.pasteFromClipboard(0, clipboard.range, clipboard.data, false);
+}
+
+function addBlockedPasteUndo(model: Model, row: number) {
+  model.setUserArrayFormula(0, row, 2, 2, 1, "={1,2}");
+  pasteMergedCells(model, row);
+  editAsPeer(model, (peer) => peer.setUserInput(0, row, 2, "Peer edit"));
+}
+
+function createHistoryModel(scenario: Scenario, direction: Direction): Model {
+  if (scenario === "autofill") {
+    return blockedAutofill(direction);
+  }
+  const model = new Model("History conflict", "en", "UTC", "en");
+  const merge = { sheet: 0, row: 2, column: 2, width: 2, height: 1 };
+  if (scenario === "merge-resync") {
+    model.setUserArrayFormula(0, 5, 1, 3, 1, "={1,2,3}");
+    model.mergeCells(merge);
+    model.undo();
+    editAsPeer(model, (peer) => {
+      peer.setSelectedCell(5, 1);
+      peer.setSelectedRange(5, 1, 5, 3);
+      const clipboard = peer.copyToClipboard();
+      peer.setSelectedCell(2, 1);
+      peer.pasteFromClipboard(0, clipboard.range, clipboard.data, true);
+    });
+    return model;
+  }
+  model.setUserInput(0, 1, 2, "Source");
+  model.mergeCells({ ...merge, row: 1 });
+  if (scenario === "paste-undo") {
+    addBlockedPasteUndo(model, 2);
+  } else {
+    pasteMergedCells(model, 2);
+    model.setUserInput(0, 10, 1, "Later redo");
+    model.undo();
+    model.undo();
+    editAsPeer(model, (peer) => {
+      peer.setUserArrayFormula(0, 2, 2, 2, 1, "={1,2}");
+    });
+  }
+  return model;
+}
+
+function HistoryConflictHarness({
+  direction,
+  scenario = "autofill",
+  secondReplay = "model",
+}: {
+  direction: Direction;
+  scenario?: Scenario;
+  secondReplay?: "model" | "workbook";
+}) {
+  const [original] = useState(() => createHistoryModel(scenario, direction));
   const [replacement] = useState(
     () => new Model("Replacement", "en", "UTC", "en"),
   );
@@ -67,6 +132,42 @@ function HistoryConflictHarness({ direction }: { direction: Direction }) {
       >
         Add newer edit from host
       </button>
+      {scenario === "paste-undo" && (
+        <button
+          type="button"
+          onClick={() => {
+            addBlockedPasteUndo(model, 3);
+            if (secondReplay === "workbook") {
+              actions.current?.undo();
+              return;
+            }
+            try {
+              model.undo();
+            } catch (error) {
+              if (
+                error instanceof Error &&
+                error.name === "IronCalcMergeHistoryConflict"
+              ) {
+                return;
+              }
+              throw error;
+            }
+            throw new Error("Expected the second paste undo to be blocked");
+          }}
+        >
+          Replay a newer blocked paste from host
+        </button>
+      )}
+      {scenario === "paste-redo" && (
+        <button
+          type="button"
+          onClick={() =>
+            editAsPeer(model, (peer) => peer.rangeClearContents(0, 2, 2, 2, 3))
+          }
+        >
+          Clear the peer blocker
+        </button>
+      )}
       <div className="ic-widget" style={{ height: 480 }}>
         <Workbook
           ref={actions}
@@ -112,6 +213,9 @@ export const BlockedRedo: Story = {
     await waitFor(() =>
       expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
     );
+    await expect(
+      canvasElement.querySelector(".ic-workbook-container"),
+    ).toHaveFocus();
     await userEvent.click(toggle);
     await expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     await expect(getRedo()).toBeEnabled();
@@ -131,6 +235,7 @@ export const BlockedRedo: Story = {
     await expect(dialog).toHaveTextContent(
       "this entry and every later redo entry",
     );
+    await expect(dialog).toHaveTextContent("blocks this autofill");
     await expect(
       within(dialog).getByRole("button", { name: "Cancel" }),
     ).toHaveFocus();
@@ -172,5 +277,97 @@ export const StaleUndo: Story = {
       within(alert).getByRole("button", { name: "Aceptar" }),
     );
     await expect(canvas.getByDisplayValue("Newer edit")).toBeInTheDocument();
+  },
+};
+
+const playSupersededPasteUndo: NonNullable<Story["play"]> = async ({
+  canvas,
+  canvasElement,
+}) => {
+  const screen = within(canvasElement.ownerDocument.body);
+  const replay = canvas.getByRole("button", { name: "Replay from host" });
+  await userEvent.click(replay);
+  const first = await screen.findByRole("dialog");
+  await expect(first).toHaveTextContent("blocks this paste");
+  await fireEvent.click(
+    canvas.getByRole("button", {
+      name: "Replay a newer blocked paste from host",
+    }),
+  );
+  await userEvent.click(
+    within(first).getByRole("button", { name: "Skip undo" }),
+  );
+  const kept = await screen.findByRole("dialog", { name: "History kept" });
+  await userEvent.click(within(kept).getByRole("button", { name: "OK" }));
+
+  // The newer paste still needs its own confirmation.
+  await userEvent.click(replay);
+  const second = await screen.findByRole("dialog");
+  await userEvent.click(
+    within(second).getByRole("button", { name: "Skip undo" }),
+  );
+  await expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  // Undo the second array write, then confirm the first paste is still pending.
+  await userEvent.click(replay);
+  await userEvent.click(replay);
+  await expect(await screen.findByRole("dialog")).toHaveTextContent(
+    "blocks this paste",
+  );
+};
+
+export const PasteUndoSupersededInModel: Story = {
+  args: { direction: "undo", scenario: "paste-undo", secondReplay: "model" },
+  globals: { locale: "en-US" },
+  play: playSupersededPasteUndo,
+};
+
+export const PasteUndoSupersededThroughWorkbook: Story = {
+  args: { direction: "undo", scenario: "paste-undo", secondReplay: "workbook" },
+  globals: { locale: "en-US" },
+  play: playSupersededPasteUndo,
+};
+
+export const PasteRedoAfterPeerClearsBlocker: Story = {
+  args: { direction: "redo", scenario: "paste-redo" },
+  globals: { locale: "en-US" },
+  play: async ({ canvas, canvasElement }) => {
+    const screen = within(canvasElement.ownerDocument.body);
+    const replay = canvas.getByRole("button", { name: "Replay from host" });
+    const redo = canvas.getByRole("button", { name: "Redo" });
+    await userEvent.click(replay);
+    const dialog = await screen.findByRole("dialog");
+    await expect(dialog).toHaveTextContent("blocks this paste");
+    await expect(dialog).toHaveTextContent("every later redo entry");
+    await fireEvent.click(
+      canvas.getByRole("button", { name: "Clear the peer blocker" }),
+    );
+    await userEvent.click(
+      within(dialog).getByRole("button", { name: "Discard pending redos" }),
+    );
+    const kept = await screen.findByRole("dialog", { name: "History kept" });
+    await userEvent.click(within(kept).getByRole("button", { name: "OK" }));
+    await expect(redo).toBeEnabled();
+    await userEvent.click(replay);
+    await expect(redo).toBeEnabled();
+    await userEvent.click(replay);
+    await expect(redo).toBeDisabled();
+  },
+};
+
+export const MergeNeedsRecoveryData: Story = {
+  args: { direction: "redo", scenario: "merge-resync" },
+  globals: { locale: "en-US" },
+  play: async ({ canvas, canvasElement }) => {
+    const screen = within(canvasElement.ownerDocument.body);
+    await userEvent.click(
+      canvas.getByRole("button", { name: "Replay from host" }),
+    );
+    const dialog = await screen.findByRole("dialog");
+    await expect(dialog).toHaveTextContent(
+      "Resync if you need to recover them",
+    );
+    await expect(dialog).toHaveTextContent(
+      "If you can discard the array, clear it and retry.",
+    );
   },
 };
