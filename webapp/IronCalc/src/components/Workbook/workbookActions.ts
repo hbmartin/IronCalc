@@ -12,7 +12,13 @@ import type { MergeCellsOperation } from "../Toolbar/Toolbar";
  */
 export interface WorkbookActions {
   refresh: () => void;
+  /**
+   * Undoes the last edit. When merged cells block the entry, the widget asks
+   * the user whether to skip it, and nothing is thrown. Any other failure is
+   * shown to the user and rethrown, so the host can react (e.g. resync).
+   */
   undo: () => void;
+  /** Redoes the last undone edit; reports failures the same way as `undo`. */
   redo: () => void;
   copy: () => void;
   cut: () => void;

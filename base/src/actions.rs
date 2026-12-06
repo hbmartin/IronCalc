@@ -1944,7 +1944,7 @@ impl<'a> Model<'a> {
         if column_count <= 0 || delta == 0 {
             return Ok(());
         }
-        self.with_structural_display_edit(
+        self.with_atomic_structural_display_edit(
             |p| {
                 crate::display::map_axis(
                     p,
@@ -2064,7 +2064,7 @@ impl<'a> Model<'a> {
         if row_count <= 0 || delta == 0 {
             return Ok(());
         }
-        self.with_structural_display_edit(
+        self.with_atomic_structural_display_edit(
             |p| {
                 crate::display::map_axis(
                     p,

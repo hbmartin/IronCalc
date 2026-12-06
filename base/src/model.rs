@@ -2893,6 +2893,12 @@ impl<'a> Model<'a> {
     }
 
     /// Sets an array formula in an area (CSE formula)
+    ///
+    /// Unlike [`crate::UserModel::set_user_array_formula`], this raw write
+    /// keeps no copy of the cells the array covers. After wrapping the model
+    /// with [`crate::UserModel::from_model`], a peer's merge over such an array
+    /// cannot restore those cells and requires a resync. Use `UserModel` for
+    /// collaborative edits.
     pub fn set_user_array_formula(
         &mut self,
         sheet: u32,

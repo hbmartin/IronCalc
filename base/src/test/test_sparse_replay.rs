@@ -4134,6 +4134,53 @@ fn failed_axis_move_keeps_all_saved_cells_and_state() {
 }
 
 #[test]
+fn only_live_axis_moves_stage_a_copy_while_saved_cells_exist() {
+    let stagings = |model: &UserModel<'_>| model.model.evaluation.display.structural_stagings;
+    let mut model = UserModel::from_model(new_empty_model());
+    model.set_user_input(0, 5, 2, "17").unwrap();
+    model
+        .set_user_array_formula(0, 5, 1, 3, 1, "={1,2,3}")
+        .unwrap();
+    assert!(model.model.workbook.worksheets[0]
+        .sheet_data
+        .has_cse_before_images());
+
+    model.insert_rows(0, 20, 2).unwrap();
+    model.delete_rows(0, 20, 2).unwrap();
+    model.insert_columns(0, 10, 2).unwrap();
+    model.delete_columns(0, 10, 2).unwrap();
+    model.new_sheet().unwrap();
+    model.rename_sheet(1, "Other").unwrap();
+    model.duplicate_sheet(1).unwrap();
+    model.move_sheet(2, 1).unwrap();
+    model.delete_sheet(1).unwrap();
+    assert_eq!(stagings(&model), 0);
+
+    model.move_rows_action(0, 20, 1, 1).unwrap();
+    assert_eq!(stagings(&model), 1);
+    model.move_columns_action(0, 10, 1, 1).unwrap();
+    assert_eq!(stagings(&model), 2);
+
+    // A staged peer queue is already discarded on failure: no second copy.
+    model.flush_send_queue();
+    let mut peer = replay_peer(&model);
+    peer.merge_cells(&area(30, 1, 2, 1)).unwrap();
+    peer.move_rows_action(0, 20, 1, 1).unwrap();
+    model
+        .apply_external_diffs(&peer.flush_send_queue())
+        .unwrap();
+    assert_eq!(model.get_merged_cells(0).unwrap().len(), 1);
+    assert_eq!(stagings(&model), 2);
+
+    // The committed copy is live again, so local moves stay atomic.
+    model.move_rows_action(0, 20, 1, 1).unwrap();
+    assert_eq!(stagings(&model), 3);
+    assert!(model.model.workbook.worksheets[0]
+        .sheet_data
+        .has_cse_before_images());
+}
+
+#[test]
 fn raw_array_write_does_not_capture_displaced_values() {
     let mut raw = new_empty_model();
     raw._set("B2", "17");
@@ -4142,6 +4189,35 @@ fn raw_array_write_does_not_capture_displaced_values() {
     assert!(!raw.workbook.worksheets[0]
         .sheet_data
         .has_cse_before_images());
+}
+
+#[test]
+fn before_images_never_save_derived_spills_so_moves_need_no_anchor_remap() {
+    let mut model = UserModel::from_model(new_empty_model());
+    model.set_user_input(0, 1, 1, "=SEQUENCE(3)").unwrap();
+    model.set_user_input(0, 3, 2, "kept").unwrap();
+    assert!(matches!(
+        model.model.workbook.worksheets[0].cell(2, 1).as_deref(),
+        Some(Cell::SpillCell { a: (1, 1), .. })
+    ));
+    // The array covers the dynamic spill children A2:A3 and the value B3.
+    model
+        .set_user_array_formula(0, 2, 1, 2, 2, "={1,2;3,4}")
+        .unwrap();
+    model.insert_rows(0, 1, 1).unwrap();
+    let image = model.model.workbook.worksheets[0]
+        .sheet_data
+        .cse_before_image(3, 1)
+        .unwrap();
+    // Relocation leaves saved values' contents alone: a saved spill would
+    // keep a stale anchor, so captures must keep skipping them.
+    assert_eq!(image.cells.len(), 1);
+    assert!(matches!(
+        image.cells.get(&(4, 2)),
+        Some(crate::sheet_data::SavedCseCell::Value(
+            Cell::SharedString { .. }
+        ))
+    ));
 }
 
 #[test]
@@ -4181,7 +4257,7 @@ fn retiring_blocked_arrays_restores_vacant_children_and_protects_conflicting_edi
 }
 
 #[test]
-fn blocked_local_merge_replay_can_skip_only_the_current_history_entry() {
+fn blocked_local_merge_replay_can_skip_the_blocked_history_entry() {
     use crate::LocalReplayError;
     let merge = area(2, 2, 2, 1);
     for (undo, resolve) in [(true, false), (false, false), (true, true), (false, true)] {
@@ -4253,8 +4329,12 @@ fn blocked_local_merge_replay_can_skip_only_the_current_history_entry() {
                 .unwrap()
                 .is_empty()
         );
+        // A skipped undo stays applied, so the older "keep" edit still undoes.
+        // The "keep" redo was recorded on top of the skipped merge: it goes too.
+        assert!(receiver.can_undo());
+        assert!(!receiver.can_redo());
         replay(&mut receiver).unwrap();
-        assert_eq!(value(&receiver, 20, 1), if undo { "" } else { "keep" });
+        assert_eq!(value(&receiver, 20, 1), "");
         assert_eq!(receiver.get_cell_content(0, 2, 1).unwrap(), "={1,2,3}");
     }
 }
@@ -4286,6 +4366,37 @@ fn merge_changing_autofill_reports_its_own_atomic_conflict() {
     receiver.apply_external_diffs(&packet).unwrap();
     assert_eq!(value(&receiver, 1, 26), "earlier");
     assert_eq!(value(&receiver, 2, 2), "1");
+}
+
+#[test]
+fn merge_creating_autofill_rejects_a_peer_array_like_other_autofills() {
+    use crate::ExternalReplayError;
+    let mut sender = UserModel::from_model(new_empty_model());
+    sender.set_user_input(0, 1, 2, "1").unwrap();
+    sender.merge_cells(&area(1, 2, 2, 1)).unwrap();
+    sender.flush_send_queue();
+    let mut receiver = replay_peer(&sender);
+    let target = area(2, 2, 2, 1);
+    receiver
+        .set_user_array_formula(0, 2, 2, 2, 1, "={1,2}")
+        .unwrap();
+    sender.set_user_input(0, 1, 26, "earlier").unwrap();
+    // The fill only adds a merge (B2:C2); it removes none.
+    sender.auto_fill_rows(&area(1, 2, 2, 1), 2).unwrap();
+    assert_eq!(sender.get_merged_cells(0).unwrap().len(), 2);
+    let packet = sender.flush_send_queue();
+    let before = receiver.to_bytes();
+    // Atomic, like every autofill: the peer's array is not retired.
+    assert!(matches!(
+        receiver.apply_external_diffs_classified(&packet),
+        Err(ExternalReplayError::RetryableConflict(message)) if message.starts_with("Autofill")
+    ));
+    assert_eq!(receiver.to_bytes(), before);
+    receiver.range_clear_contents(&target).unwrap();
+    receiver.apply_external_diffs(&packet).unwrap();
+    assert_eq!(value(&receiver, 1, 26), "earlier");
+    assert_eq!(value(&receiver, 2, 2), "1");
+    assert_eq!(receiver.get_merged_cells(0).unwrap().len(), 2);
 }
 
 #[test]

@@ -214,6 +214,9 @@
   },
   "historyConflict": {
     "keep": "Mantieni modifica",
+    "message": "Ripristinare questa unione di celle rischierebbe di perdere valori sotto una formula matriciale di dimensione fissa. Risolvi il conflitto o salta questa voce della cronologia.",
+    "noLongerBlockedMessage": "Non è stato saltato nulla perché l’unione delle celle non blocca più questa voce della cronologia. Riprova.",
+    "noLongerBlockedTitle": "La cronologia non è più bloccata",
     "skipRedo": "Salta ripristino",
     "skipUndo": "Salta annullamento",
     "title": "L’unione delle celle blocca la cronologia"

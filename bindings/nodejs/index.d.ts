@@ -779,6 +779,16 @@ export declare class UserModel {
   flushSendQueue(): Uint8Array
   undo(): void
   redo(): void
+  /**
+   * Discards the undo entry that the last `undo` reported as blocked by
+   * merged cells, if it is still blocked. Returns whether it was discarded.
+   */
+  skipBlockedUndo(): boolean
+  /**
+   * Discards the blocked redo entry and the redo entries recorded after it,
+   * if it is still blocked. Returns whether it was discarded.
+   */
+  skipBlockedRedo(): boolean
   canUndo(): boolean
   canRedo(): boolean
   /** Pauses automatic evaluation after each change */

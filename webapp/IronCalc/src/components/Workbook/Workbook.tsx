@@ -96,7 +96,6 @@ const Workbook = (
   const [blockedHistory, setBlockedHistory] = useState<{
     direction: "undo" | "redo";
     model: Model;
-    message: string;
   } | null>(null);
   const [isFormatPickerOpen, setFormatPickerOpen] = useState(false);
   const [isDrawerOpen, setDrawerOpen] = useState(false);
@@ -150,28 +149,33 @@ const Workbook = (
       }
     }
   }, []);
-  const replayHistory = (direction: "undo" | "redo") => {
+  // A history entry blocked by merged cells opens the skip dialog and never
+  // throws. Other failures show an alert, and are rethrown when `rethrow` is
+  // set so a host application calling the imperative handle learns of them.
+  const replayHistory = (direction: "undo" | "redo", rethrow: boolean) => {
     try {
       model[direction]();
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
       if (
         error instanceof Error &&
         error.name === "IronCalcMergeHistoryConflict"
       ) {
-        setBlockedHistory({ direction, model, message });
-      } else {
-        setAlertDialog({
-          title: direction === "undo" ? t("toolbar.undo") : t("toolbar.redo"),
-          message,
-        });
+        setBlockedHistory({ direction, model });
+        return;
+      }
+      setAlertDialog({
+        title: direction === "undo" ? t("toolbar.undo") : t("toolbar.redo"),
+        message: error instanceof Error ? error.message : String(error),
+      });
+      if (rethrow) {
+        throw error;
       }
     } finally {
       setRedrawId((id) => id + 1);
     }
   };
-  const onUndo = () => replayHistory("undo");
-  const onRedo = () => replayHistory("redo");
+  const onUndo = () => replayHistory("undo", false);
+  const onRedo = () => replayHistory("redo", false);
 
   const updateRangeStyle = (stylePath: string, value: string) => {
     const {
@@ -466,8 +470,8 @@ const Workbook = (
     refresh: () => {
       setRedrawId((id) => id + 1);
     },
-    undo: whenEditable(onUndo),
-    redo: whenEditable(onRedo),
+    undo: whenEditable(() => replayHistory("undo", true)),
+    redo: whenEditable(() => replayHistory("redo", true)),
     // Copy and cut go through the browser's clipboard events handled by the
     // root element below, so the workbook needs the focus and a selection
     copy: () => {
@@ -753,8 +757,8 @@ const Workbook = (
       model.setSelectedCell(cell[1], LAST_COLUMN);
       setRedrawId((id) => id + 1);
     },
-    onUndo: actions.undo,
-    onRedo: actions.redo,
+    onUndo: whenEditable(onUndo),
+    onRedo: whenEditable(onRedo),
     onNextSheet: (): void => {
       const nextSheet = model.getSelectedSheet() + 1;
       if (nextSheet >= model.getWorksheetsProperties().length) {
@@ -1405,16 +1409,23 @@ const Workbook = (
         onClose={() => setBlockedHistory(null)}
         onConfirm={() => {
           if (blockedHistory?.model === model) {
-            if (blockedHistory.direction === "undo") {
-              model.skipBlockedUndo();
-            } else {
-              model.skipBlockedRedo();
+            const skipped =
+              blockedHistory.direction === "undo"
+                ? model.skipBlockedUndo()
+                : model.skipBlockedRedo();
+            // A peer edit may have resolved the conflict while the dialog
+            // was open: nothing was skipped, so the user can simply retry.
+            if (!skipped) {
+              setAlertDialog({
+                title: t("historyConflict.noLongerBlockedTitle"),
+                message: t("historyConflict.noLongerBlockedMessage"),
+              });
             }
             setRedrawId((id) => id + 1);
           }
         }}
         title={t("historyConflict.title")}
-        message={blockedHistory?.message ?? ""}
+        message={t("historyConflict.message")}
         confirmLabel={
           blockedHistory?.direction === "redo"
             ? t("historyConflict.skipRedo")

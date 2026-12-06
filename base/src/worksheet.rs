@@ -410,6 +410,9 @@ impl Worksheet {
                     kind: ArrayKind::Cse,
                     ..
                 } => return None,
+                // Dynamic spills are derived and recomputed, so they are never
+                // saved. Relocation relies on this: it keeps saved values as is,
+                // and a saved spill's anchor would go stale when rows move.
                 Cell::SpillCell { a, .. } => {
                     if matches!(
                         self.cell(a.0, a.1).as_deref(),

@@ -228,6 +228,18 @@ test('undo redo', (t) => {
   t.is(model.getFormattedCellValue(0, 1, 1), "42");
 });
 
+test('skipping history needs a blocked entry', (t) => {
+  const model = new UserModel("Workbook1");
+  model.setUserInput(0, 1, 1, "42");
+  t.false(model.skipBlockedUndo());
+  model.undo();
+  t.false(model.skipBlockedRedo());
+  t.true(model.canRedo());
+  const declarations = readFileSync(new URL('../index.d.ts', import.meta.url), 'utf8');
+  t.regex(declarations, /skipBlockedUndo\(\): boolean/);
+  t.regex(declarations, /skipBlockedRedo\(\): boolean/);
+});
+
 test('bytes roundtrip', (t) => {
   const model = new UserModel("Workbook1");
   model.setUserInput(0, 1, 1, "=6*7");
