@@ -27,7 +27,7 @@ use crate::user_model::history::{
 
 use super::array_replay::{
     rename::{has_formula_writes, FormulaRename, ReplayFormulaRename},
-    stage_merge_replay, ArrayReplay, MERGE_RESTORE_CONFLICT, MERGE_RESYNC,
+    stage_merge_replay, ArrayReplay, AUTOFILL_CONFLICT, MERGE_RESTORE_CONFLICT, MERGE_RESYNC,
 };
 use super::border_utils::is_max_border;
 use super::ui::WorkbookView;
@@ -53,10 +53,10 @@ impl std::fmt::Display for ExternalReplayError {
 
 impl std::error::Error for ExternalReplayError {}
 
-/// A local history failure, including a merge that can be skipped explicitly.
+/// A local history failure, including a merge-changing edit that can be skipped explicitly.
 #[derive(Debug, PartialEq, Eq)]
 pub enum LocalReplayError {
-    /// Restoring the merge could lose values from a conflicting array.
+    /// A conflicting edit blocks replay of a merge or a merge-changing autofill.
     MergeRecoveryConflict,
     /// Another error occurred while replaying the history entry.
     Other(String),
@@ -66,7 +66,7 @@ impl std::fmt::Display for LocalReplayError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::MergeRecoveryConflict => f.write_str(
-                "Restoring this merge would risk losing values behind a fixed-size array. Resolve the conflict or skip this history entry.",
+                "A conflicting edit blocks replay. Resolve the conflict or skip this history entry.",
             ),
             Self::Other(message) => f.write_str(message),
         }
@@ -75,8 +75,11 @@ impl std::fmt::Display for LocalReplayError {
 
 impl std::error::Error for LocalReplayError {}
 
-fn is_merge_recovery_error(message: &str) -> bool {
-    matches!(message, MERGE_RESYNC | MERGE_RESTORE_CONFLICT)
+fn is_skippable_history_conflict(message: &str) -> bool {
+    matches!(
+        message,
+        MERGE_RESYNC | MERGE_RESTORE_CONFLICT | AUTOFILL_CONFLICT
+    )
 }
 
 #[derive(Serialize, Deserialize)]
@@ -414,22 +417,22 @@ impl<'a> UserModel<'a> {
         self.redo_classified().map_err(|error| error.to_string())
     }
 
-    /// Undoes the last edit and identifies a merge recovery conflict.
+    /// Undoes the last edit and identifies a skippable merge or autofill conflict.
     pub fn undo_classified(&mut self) -> Result<(), LocalReplayError> {
         self.replay_history_classified(DiffType::Undo)
     }
 
-    /// Redoes the last edit and identifies a merge recovery conflict.
+    /// Redoes the last edit and identifies a skippable merge or autofill conflict.
     pub fn redo_classified(&mut self) -> Result<(), LocalReplayError> {
         self.replay_history_classified(DiffType::Redo)
     }
 
-    /// Discards the same undo entry after a merge recovery conflict, if still blocked.
+    /// Discards the same undo entry after a merge or autofill conflict, if still blocked.
     pub fn skip_blocked_undo(&mut self) -> bool {
         self.skip_blocked_history(DiffType::Undo)
     }
 
-    /// Discards the same redo entry after a merge recovery conflict, if still
+    /// Discards the same redo entry after a merge or autofill conflict, if still
     /// blocked, along with the later redo entries recorded on top of it.
     pub fn skip_blocked_redo(&mut self) -> bool {
         self.skip_blocked_history(DiffType::Redo)
@@ -438,7 +441,7 @@ impl<'a> UserModel<'a> {
     fn replay_history_classified(&mut self, direction: DiffType) -> Result<(), LocalReplayError> {
         self.blocked_history = None;
         match self.replay_history(direction.clone()) {
-            Err(message) if is_merge_recovery_error(&message) => {
+            Err(message) if is_skippable_history_conflict(&message) => {
                 self.blocked_history = Some((direction, self.history.revision));
                 Err(LocalReplayError::MergeRecoveryConflict)
             }
@@ -457,7 +460,7 @@ impl<'a> UserModel<'a> {
         };
         let undo = matches!(direction, DiffType::Undo);
         let mut staged = self.model.stage_replay();
-        if !matches!(ArrayReplay::prepare(&mut staged, &entry.diffs, undo), Err(message) if is_merge_recovery_error(&message))
+        if !matches!(ArrayReplay::prepare(&mut staged, &entry.diffs, undo), Err(message) if is_skippable_history_conflict(&message))
         {
             return false;
         }
@@ -621,7 +624,7 @@ impl<'a> UserModel<'a> {
         diff_list_str: &[u8],
     ) -> Result<(), ExternalReplayError> {
         use super::array_replay::{
-            self, AUTOFILL_CONFLICT, CLIPBOARD_CONFLICT, CSE_CUT_CONFLICT, CSE_RECOVERY_CONFLICT,
+            self, CLIPBOARD_CONFLICT, CSE_CUT_CONFLICT, CSE_RECOVERY_CONFLICT,
         };
         use ExternalReplayError::{ResyncRequired, RetryableConflict};
 

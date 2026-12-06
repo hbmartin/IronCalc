@@ -4339,6 +4339,98 @@ fn blocked_local_merge_replay_can_skip_the_blocked_history_entry() {
     }
 }
 
+fn blocked_autofill_model(undo: bool) -> UserModel<'static> {
+    let mut model = UserModel::from_model(new_empty_model());
+    let source = area(1, 2, 2, 1);
+    model.set_user_input(0, 1, 2, "1").unwrap();
+    model.merge_cells(&source).unwrap();
+    if undo {
+        model
+            .set_user_array_formula(0, 2, 2, 2, 1, "={1,2}")
+            .unwrap();
+    }
+    model.set_user_input(0, 20, 1, "keep").unwrap();
+    model.auto_fill_rows(&source, 2).unwrap();
+    if !undo {
+        model.set_user_input(0, 21, 1, "later").unwrap();
+        model.undo().unwrap();
+        model.undo().unwrap();
+    }
+    let mut peer = replay_peer(&model);
+    if undo {
+        peer.set_user_input(0, 2, 2, "peer edit").unwrap();
+    } else {
+        peer.set_user_array_formula(0, 2, 2, 2, 1, "={1,2}")
+            .unwrap();
+    }
+    model
+        .apply_external_diffs(&peer.flush_send_queue())
+        .unwrap();
+    model
+}
+
+#[test]
+fn blocked_local_autofill_undo_and_redo_can_be_skipped() {
+    use crate::LocalReplayError;
+    for undo in [true, false] {
+        let mut model = blocked_autofill_model(undo);
+        let expected_diffs = blocked_autofill_model(undo).flush_send_queue();
+        let before = model.to_bytes();
+        let undo_count = model.history.undo_stack.len();
+        let redo_count = model.history.redo_stack.len();
+        let (replayed, skipped) = if undo {
+            let replayed = model.undo_classified();
+            assert_eq!(model.to_bytes(), before);
+            assert!(!model.skip_blocked_redo());
+            (replayed, model.skip_blocked_undo())
+        } else {
+            assert_eq!(redo_count, 2);
+            let replayed = model.redo_classified();
+            assert_eq!(model.to_bytes(), before);
+            assert!(!model.skip_blocked_undo());
+            (replayed, model.skip_blocked_redo())
+        };
+        assert_eq!(replayed, Err(LocalReplayError::MergeRecoveryConflict));
+        assert!(skipped);
+        assert_eq!(
+            model.history.undo_stack.len(),
+            undo_count - usize::from(undo)
+        );
+        assert!(!model.can_redo());
+        assert_eq!(model.to_bytes(), before);
+        assert_eq!(model.flush_send_queue(), expected_diffs);
+        model.undo().unwrap();
+        assert_eq!(value(&model, 20, 1), "");
+    }
+}
+
+#[test]
+fn blocked_autofill_redo_keeps_history_when_a_peer_resolves_the_conflict() {
+    use crate::LocalReplayError;
+    let mut model = blocked_autofill_model(false);
+    let expected_diffs = blocked_autofill_model(false).flush_send_queue();
+    assert_eq!(
+        model.redo_classified(),
+        Err(LocalReplayError::MergeRecoveryConflict)
+    );
+
+    let mut peer = replay_peer(&model);
+    peer.range_clear_contents(&area(2, 2, 2, 1)).unwrap();
+    model
+        .apply_external_diffs(&peer.flush_send_queue())
+        .unwrap();
+    let before = model.to_bytes();
+    assert!(!model.skip_blocked_redo());
+    assert_eq!(model.history.redo_stack.len(), 2);
+    assert_eq!(model.to_bytes(), before);
+    assert_eq!(model.flush_send_queue(), expected_diffs);
+
+    model.redo().unwrap();
+    assert_eq!(model.get_merged_cells(0).unwrap().len(), 2);
+    model.redo().unwrap();
+    assert_eq!(value(&model, 21, 1), "later");
+}
+
 #[test]
 fn merge_changing_autofill_reports_its_own_atomic_conflict() {
     use crate::ExternalReplayError;

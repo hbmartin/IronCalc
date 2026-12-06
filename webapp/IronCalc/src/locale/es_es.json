@@ -16,6 +16,7 @@
     "close": "Cerrar",
     "decrease": "Disminuir",
     "increase": "Aumentar",
+    "ok": "Aceptar",
     "pick_icon": "Elegir icono"
   },
   "conditional_formatting": {
@@ -217,13 +218,13 @@
     "manage_named_ranges": "Gestionar rangos con nombre"
   },
   "historyConflict": {
-    "keep": "Conservar el cambio",
-    "message": "Restaurar esta combinación de celdas podría perder valores detrás de una fórmula matricial de tamaño fijo. Resuelve el conflicto u omite esta entrada del historial.",
-    "noLongerBlockedMessage": "No se omitió nada porque la combinación de celdas ya no bloquea esta entrada del historial. Inténtalo de nuevo.",
-    "noLongerBlockedTitle": "El historial ya no está bloqueado",
-    "skipRedo": "Omitir rehacer",
+    "keptMessage": "Revisa la hoja actual antes de elegir otra acción del historial.",
+    "keptTitle": "Se ha conservado el historial",
+    "redoMessage": "Resuelve el conflicto para rehacer este cambio. Al descartar las acciones pendientes, se elimina esta entrada y todas las posteriores de la lista de acciones que se pueden rehacer.",
+    "skipRedo": "Descartar acciones pendientes de rehacer",
     "skipUndo": "Omitir deshacer",
-    "title": "La combinación de celdas bloquea el historial"
+    "title": "Un conflicto bloquea el historial",
+    "undoMessage": "Resuelve el conflicto para deshacer este cambio. Si omites esta acción, el cambio se mantiene."
   },
   "link_dialog": {
     "body_placeholder": "Mensaje (opcional)",

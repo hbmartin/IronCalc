@@ -16,6 +16,7 @@
     "close": "Close",
     "decrease": "Decrease",
     "increase": "Increase",
+    "ok": "OK",
     "pick_icon": "Pick icon"
   },
   "conditional_formatting": {
@@ -217,13 +218,13 @@
     "manage_named_ranges": "Manage Named Ranges"
   },
   "historyConflict": {
-    "keep": "Keep edit",
-    "message": "Restoring this merge would risk losing values behind a fixed-size array. Resolve the conflict or skip this history entry.",
-    "noLongerBlockedMessage": "Nothing was skipped because the merge no longer blocks this history entry. Try again.",
-    "noLongerBlockedTitle": "History is no longer blocked",
-    "skipRedo": "Skip redo",
+    "keptMessage": "Review the current worksheet before choosing another history action.",
+    "keptTitle": "History kept",
+    "redoMessage": "Resolve the conflict to replay this edit. Discarding pending redos removes this entry and every later redo entry.",
+    "skipRedo": "Discard pending redos",
     "skipUndo": "Skip undo",
-    "title": "Merge blocks history replay"
+    "title": "A conflict blocks history replay",
+    "undoMessage": "Resolve the conflict to undo this edit. Skipping undo leaves the edit applied."
   },
   "link_dialog": {
     "body_placeholder": "Body (optional)",

@@ -79,20 +79,21 @@ Undo, redo and evaluation
 .. method:: UserModel.undo()
 .. method:: UserModel.redo()
 
-   Raises :class:`WorkbookError` when the entry cannot be replayed. If merged
-   cells block it because restoring them would lose values behind a
-   fixed-size array, resolve the conflict and retry, or skip the entry.
+   Raises :class:`WorkbookError` when the entry cannot be replayed. If a
+   standalone merge or merge-changing autofill conflicts with the current
+   worksheet, resolve the conflict or skip the entry.
 
 .. method:: UserModel.skip_blocked_undo() -> bool
 
-   Discards the undo entry that the last ``undo`` reported as blocked by
-   merged cells, leaving its change applied. Returns ``False``, discarding
-   nothing, when that entry is no longer blocked; retry ``undo`` then.
+   Discards the undo entry that the last ``undo`` reported as blocked by a
+   merge or autofill conflict, leaving its change applied. Returns ``False``
+   if the history has changed or the entry is no longer blocked.
 
 .. method:: UserModel.skip_blocked_redo() -> bool
 
-   Discards the blocked redo entry, and the redo entries recorded after it,
-   which depend on its change. Returns ``False`` when it is no longer blocked.
+   Discards all pending redo entries after a merge or autofill conflict,
+   including later entries that depend on the blocked edit. Returns ``False``
+   if the history has changed or the entry is no longer blocked.
 
 .. method:: UserModel.can_undo() -> bool
 .. method:: UserModel.can_redo() -> bool

@@ -16,6 +16,7 @@
     "close": "Fermer",
     "decrease": "Diminuer",
     "increase": "Augmenter",
+    "ok": "D’accord",
     "pick_icon": "Choisir une icône"
   },
   "conditional_formatting": {
@@ -217,13 +218,13 @@
     "manage_named_ranges": "Gérer les plages nommées"
   },
   "historyConflict": {
-    "keep": "Conserver la modification",
-    "message": "Rétablir cette fusion de cellules risquerait de perdre des valeurs situées sous une formule matricielle de taille fixe. Résolvez le conflit ou ignorez cette entrée de l’historique.",
-    "noLongerBlockedMessage": "Rien n’a été ignoré, car la fusion de cellules ne bloque plus cette entrée de l’historique. Réessayez.",
-    "noLongerBlockedTitle": "L’historique n’est plus bloqué",
-    "skipRedo": "Ignorer le rétablissement",
+    "keptMessage": "Vérifiez la feuille actuelle avant de choisir une autre action dans l’historique.",
+    "keptTitle": "Historique conservé",
+    "redoMessage": "Résolvez le conflit pour rétablir cette modification. Si vous abandonnez les rétablissements en attente, cette entrée et toutes les suivantes seront supprimées.",
+    "skipRedo": "Abandonner les rétablissements en attente",
     "skipUndo": "Ignorer l’annulation",
-    "title": "La fusion de cellules bloque l’historique"
+    "title": "Un conflit bloque l’historique",
+    "undoMessage": "Résolvez le conflit pour annuler cette modification. Si vous ignorez l’annulation, la modification reste appliquée."
   },
   "link_dialog": {
     "body_placeholder": "Message (facultatif)",

@@ -97,6 +97,15 @@ const Workbook = (
     direction: "undo" | "redo";
     model: Model;
   } | null>(null);
+  const activeBlockedHistory =
+    canEdit && blockedHistory?.model === model ? blockedHistory : null;
+
+  useEffect(() => {
+    setBlockedHistory((pending) =>
+      canEdit && pending?.model === model ? pending : null,
+    );
+  }, [canEdit, model]);
+
   const [isFormatPickerOpen, setFormatPickerOpen] = useState(false);
   const [isDrawerOpen, setDrawerOpen] = useState(false);
   const [drawerWidth, setDrawerWidth] = useState(DEFAULT_DRAWER_WIDTH);
@@ -149,7 +158,7 @@ const Workbook = (
       }
     }
   }, []);
-  // A history entry blocked by merged cells opens the skip dialog and never
+  // A blocked merge or autofill history entry opens the skip dialog and never
   // throws. Other failures show an alert, and are rethrown when `rethrow` is
   // set so a host application calling the imperative handle learns of them.
   const replayHistory = (direction: "undo" | "redo", rethrow: boolean) => {
@@ -1414,35 +1423,41 @@ const Workbook = (
         onClose={() => setAlertDialog(null)}
         title={alertDialog?.title ?? ""}
         message={alertDialog?.message ?? ""}
+        confirmLabel={t("common.ok")}
+        closeLabel={t("common.close")}
       />
       <Confirm
-        open={blockedHistory?.model === model}
+        open={activeBlockedHistory !== null}
         onClose={() => setBlockedHistory(null)}
         onConfirm={() => {
-          if (blockedHistory?.model === model) {
-            const skipped =
-              blockedHistory.direction === "undo"
-                ? model.skipBlockedUndo()
-                : model.skipBlockedRedo();
-            // A peer edit may have resolved the conflict while the dialog
-            // was open: nothing was skipped, so the user can simply retry.
-            if (!skipped) {
-              setAlertDialog({
-                title: t("historyConflict.noLongerBlockedTitle"),
-                message: t("historyConflict.noLongerBlockedMessage"),
-              });
-            }
-            setRedrawId((id) => id + 1);
+          if (!activeBlockedHistory) {
+            return;
           }
+          const skipped =
+            activeBlockedHistory.direction === "undo"
+              ? model.skipBlockedUndo()
+              : model.skipBlockedRedo();
+          if (!skipped) {
+            setAlertDialog({
+              title: t("historyConflict.keptTitle"),
+              message: t("historyConflict.keptMessage"),
+            });
+          }
+          setRedrawId((id) => id + 1);
         }}
         title={t("historyConflict.title")}
-        message={t("historyConflict.message")}
+        message={
+          activeBlockedHistory?.direction === "redo"
+            ? t("historyConflict.redoMessage")
+            : t("historyConflict.undoMessage")
+        }
         confirmLabel={
-          blockedHistory?.direction === "redo"
+          activeBlockedHistory?.direction === "redo"
             ? t("historyConflict.skipRedo")
             : t("historyConflict.skipUndo")
         }
-        cancelLabel={t("historyConflict.keep")}
+        cancelLabel={t("common.cancel")}
+        closeLabel={t("common.close")}
         focusCancel
       />
       <FormatPicker
