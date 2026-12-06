@@ -215,13 +215,18 @@
     "manage_named_ranges": "Gestisci intervalli denominati"
   },
   "historyConflict": {
+    "autofillMessage": "Una modifica in conflitto blocca la compilazione automatica. Risolvi il conflitto prima di riprovare.",
+    "clipboardMessage": "Una modifica in conflitto blocca l’incollamento. Risolvi il conflitto prima di riprovare.",
+    "genericMessage": "Controlla la modifica che causa il conflitto prima di riprovare.",
     "keptMessage": "Controlla il foglio corrente prima di scegliere un’altra azione nella cronologia.",
     "keptTitle": "Cronologia mantenuta",
-    "redoMessage": "Risolvi il conflitto per ripristinare questa modifica. Se scarti i ripristini in sospeso, questa voce e tutte le successive verranno rimosse.",
+    "mergeRestoreMessage": "Una modifica successiva impedisce a questa unione di ripristinare le celle salvate sotto una matrice di dimensioni fisse. Risolvi il conflitto prima di riprovare.",
+    "mergeResyncMessage": "Mancano le celle salvate sotto una matrice di dimensioni fisse. Sincronizza di nuovo la cartella di lavoro se devi recuperarle. Se puoi scartare la matrice, cancellala e riprova.",
+    "redoMessage": "Se scarti i ripristini in sospeso, questa voce e tutte le successive verranno rimosse.",
     "skipRedo": "Scarta i ripristini in sospeso",
     "skipUndo": "Salta annullamento",
     "title": "Un conflitto blocca la cronologia",
-    "undoMessage": "Risolvi il conflitto per annullare questa modifica. Se salti l’annullamento, la modifica rimane applicata."
+    "undoMessage": "Se salti l’annullamento, la modifica rimane applicata."
   },
   "link_dialog": {
     "body_placeholder": "Messaggio (facoltativo)",
