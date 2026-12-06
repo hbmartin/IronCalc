@@ -469,6 +469,7 @@ impl<'a> UserModel<'a> {
                 this.apply_history_entry(entry, &arrays, undo)
             })?;
             self.model = staged.model;
+            self.model.evaluation.display.attach_after_replay();
             self.view = staged.view;
             if let Some(entry) = self.history.move_entry(&direction) {
                 self.send_queue.push(QueueDiffs {
@@ -661,6 +662,7 @@ impl<'a> UserModel<'a> {
             this.apply_external_queue(queue, &mut conflicts)
         })?;
         self.model = staged.model;
+        self.model.evaluation.display.attach_after_replay();
         self.view = staged.view;
         if let Some(renames) = staged.deferred_replay_renames {
             for mut rename in renames {

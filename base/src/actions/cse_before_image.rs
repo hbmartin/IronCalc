@@ -185,6 +185,10 @@ impl CseAxisEdit {
 
 impl Model<'_> {
     /// Detach the sparse images before moving cells in the structural stage.
+    ///
+    /// Inserts and deletes validate before their first change; if one still
+    /// fails part way, dropping these images prevents restoring stale history.
+    /// Moves can fail while rebuilding, so they run on a staged copy instead.
     pub(super) fn take_axis_before_images(&mut self) -> SavedImages {
         self.workbook
             .worksheets
