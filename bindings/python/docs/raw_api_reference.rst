@@ -44,6 +44,9 @@ Setting values
 .. method:: Model.set_user_array_formula(sheet, row, column, width, height, formula: str)
 
    Sets an array (spill) formula covering ``width`` x ``height`` cells.
+   Unlike :meth:`UserModel.set_user_array_formula`, it keeps no copy of the
+   cells the array covers, so a collaborator's later merge over the array
+   cannot restore them and requires a resync. Use the user API to collaborate.
 
 .. method:: Model.clear_cell_contents(sheet: int, row: int, column: int)
 
