@@ -2,11 +2,19 @@ import type { KeyboardEventHandler, ReactNode, RefObject } from "react";
 import { useEffect, useRef, useState } from "react";
 import { createAnchoredPortal } from "../createAnchoredPortal";
 import { registerOpenModal } from "./modalEscape";
+import { useExclusiveModal } from "./useExclusiveModal";
 
 interface ModalDialogProperties {
   modalRef: RefObject<HTMLDivElement | null>;
   titleId: string;
+  /** The element whose text describes the dialog, read with its name. */
+  descriptionId?: string;
   onClose: () => void;
+  /**
+   * Closes the dialog without moving the focus, when a newer dialog opens in
+   * the same widget.
+   */
+  onDismiss: () => void;
   onKeyDown: KeyboardEventHandler<HTMLDivElement>;
   className?: string;
   children: ReactNode;
@@ -15,7 +23,9 @@ interface ModalDialogProperties {
 export function ModalDialog({
   modalRef,
   titleId,
+  descriptionId,
   onClose,
+  onDismiss,
   onKeyDown,
   className,
   children,
@@ -27,6 +37,7 @@ export function ModalDialog({
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   useEffect(() => registerOpenModal({ close: () => onCloseRef.current() }), []);
+  useExclusiveModal(portalAnchor?.closest(".ic-root"), onDismiss);
 
   return (
     <>
@@ -47,6 +58,7 @@ export function ModalDialog({
             role="dialog"
             aria-modal="true"
             aria-labelledby={titleId}
+            aria-describedby={descriptionId}
             tabIndex={-1}
           >
             {children}

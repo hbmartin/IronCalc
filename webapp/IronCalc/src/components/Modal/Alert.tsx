@@ -31,6 +31,7 @@ export function Alert({
   const { t } = useTranslation();
   const modalId = useId();
   const titleId = `${modalId}-title`;
+  const descriptionId = `${modalId}-description`;
   const { modalRef, restoreFocus } = useModalFocus(open);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
   const confirmButtonRef = useRef<HTMLButtonElement>(null);
@@ -54,7 +55,9 @@ export function Alert({
       key={dialogKey}
       modalRef={modalRef}
       titleId={titleId}
+      descriptionId={descriptionId}
       onClose={closeModal}
+      onDismiss={onClose}
       onKeyDown={onKeyDown}
     >
       <div className="ic-modal-dialog-header">
@@ -66,7 +69,7 @@ export function Alert({
           onClick={closeModal}
         />
       </div>
-      <div className="ic-modal-dialog-body">
+      <div id={descriptionId} className="ic-modal-dialog-body">
         {typeof message === "string" ? <p>{message}</p> : message}
       </div>
       <div className="ic-modal-dialog-footer">

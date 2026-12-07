@@ -320,3 +320,11 @@ export function getFocusableElements(root: HTMLElement | null): HTMLElement[] {
       el.tabIndex !== -1,
   );
 }
+
+/**
+ * The message of a thrown value, for showing to the user: an Error's own
+ * message, without the "Error: " prefix that converting it to a string adds.
+ */
+export function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}

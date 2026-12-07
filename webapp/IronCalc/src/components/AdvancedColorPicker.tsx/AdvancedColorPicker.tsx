@@ -6,6 +6,7 @@ import { useTranslation } from "react-i18next";
 import { Button } from "../Button/Button";
 import { createAnchoredPortal } from "../createAnchoredPortal";
 import "./advanced-color-picker.css";
+import { useExclusiveModal } from "../Modal/useExclusiveModal";
 import { getFocusableElements } from "../util";
 import { useKeyDown } from "./useKeyDown";
 
@@ -112,6 +113,12 @@ const AdvancedColorPicker = ({
       window.removeEventListener("scroll", updatePosition, true);
     };
   }, [open, anchorEl]);
+
+  // Like the modal dialogs, the panel is the only modal open in its widget.
+  useExclusiveModal(
+    open ? anchorEl.current?.closest(".ic-root") : null,
+    onCancel,
+  );
 
   const { onKeyDown } = useKeyDown({
     onEscape: onCancel,

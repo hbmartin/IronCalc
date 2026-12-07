@@ -247,6 +247,7 @@ export function LinkDialog({
       modalRef={modalRef}
       titleId={titleId}
       onClose={closeModal}
+      onDismiss={onClose}
       onKeyDown={onKeyDown}
       className="ic-link-dialog"
     >
