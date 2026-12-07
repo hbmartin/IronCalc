@@ -1,9 +1,10 @@
 import { Check, Plus } from "lucide-react";
 import type React from "react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import AdvancedColorPicker from "../AdvancedColorPicker.tsx/AdvancedColorPicker";
 import { createAnchoredPortal } from "../createAnchoredPortal";
+import { useModalState } from "../Modal/useModalState";
 import { getFocusableElements } from "../util";
 import "./color-picker.css";
 import type { Color, IronCalcTheme } from "@ironcalc/wasm";
@@ -62,7 +63,23 @@ const ColorPicker = ({
   theme,
 }: ColorPickerProps) => {
   const [selectedColor, setSelectedColor] = useState<Color>(color);
-  const [isPickerOpen, setPickerOpen] = useState(false);
+  const {
+    entry: advancedPicker,
+    open: openAdvancedPicker,
+    close: closeAdvancedPicker,
+  } = useModalState<true>(onClose);
+  const advancedId = advancedPicker?.id;
+  const isPickerOpen = advancedPicker !== null;
+  const dismissPicker = () => {
+    closeAdvancedPicker(advancedId);
+    onClose();
+  };
+
+  useLayoutEffect(() => {
+    if (!open) {
+      closeAdvancedPicker(advancedId);
+    }
+  }, [open, advancedId, closeAdvancedPicker]);
 
   const { panelRef, position } = useAnchorPosition(
     open && !isPickerOpen,
@@ -82,10 +99,7 @@ const ColorPicker = ({
   }, [color]);
 
   const { onKeyDown } = useKeyDown({
-    onEscape: () => {
-      setPickerOpen(false);
-      onClose();
-    },
+    onEscape: dismissPicker,
     getFocusableElements: () => getFocusableElements(panelRef.current),
   });
 
@@ -130,7 +144,7 @@ const ColorPicker = ({
   const selectColor = (colorValue: Color) => {
     setSelectedColor(colorValue ?? FALLBACK_COLOR);
     onChange(colorValue);
-    setPickerOpen(false);
+    closeAdvancedPicker(advancedId);
   };
 
   const handleColorSelect = (colorValue: Color, displayHex: string) => {
@@ -189,7 +203,8 @@ const ColorPicker = ({
       <AdvancedColorPicker
         color={resolveColorToHex(selectedColor, theme) || FALLBACK_COLOR}
         onAccept={(hex) => handleColorSelect(hex, hex)}
-        onCancel={() => setPickerOpen(false)}
+        onCancel={() => closeAdvancedPicker(advancedId)}
+        onDismiss={dismissPicker}
         anchorEl={anchorEl}
         open={true}
       />
@@ -298,7 +313,7 @@ const ColorPicker = ({
           <button
             type="button"
             className="ic-color-picker__plus-button"
-            onClick={() => setPickerOpen(true)}
+            onClick={() => openAdvancedPicker(true)}
             title={t("color_picker.add")}
             aria-label={t("color_picker.add")}
             data-nav-row={8}

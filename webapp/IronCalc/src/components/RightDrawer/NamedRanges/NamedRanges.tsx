@@ -25,6 +25,7 @@ import { IconButton } from "../../Button/IconButton";
 import { parseRangeInSheet } from "../../Editor/util";
 import { Input } from "../../Input/Input";
 import { Confirm } from "../../Modal";
+import { useModalState } from "../../Modal/useModalState";
 import { Select } from "../../Select/Select";
 import { ToggleButton } from "../../ToggleButton/ToggleButton";
 import { Tooltip } from "../../Tooltip/Tooltip";
@@ -91,8 +92,12 @@ const NamedRanges = ({
   // section) unless the user opts in
   const [includeHidden, setIncludeHidden] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
-  const [deletingFunction, setDeletingFunction] =
-    useState<NamedFunction | null>(null);
+  const {
+    entry: deleteDialog,
+    open: openDeleteDialog,
+    close: closeDeleteDialog,
+  } = useModalState<NamedFunction>();
+  const deletingFunction = deleteDialog?.value;
   const searchRef = useRef<HTMLInputElement>(null);
   const { t } = useTranslation();
 
@@ -214,7 +219,6 @@ const NamedRanges = ({
       deletingFunction.name,
       deletingFunction.scope ?? null,
     );
-    setDeletingFunction(null);
     onUpdate();
   };
 
@@ -678,7 +682,7 @@ const NamedRanges = ({
                     <Tooltip title={t("named_functions.delete")}>
                       <IconButton
                         icon={<Trash2 />}
-                        onClick={() => setDeletingFunction(f)}
+                        onClick={() => openDeleteDialog(f)}
                         aria-label={t("named_functions.delete")}
                       />
                     </Tooltip>
@@ -700,8 +704,9 @@ const NamedRanges = ({
         </Button>
       </div>
       <Confirm
-        open={deletingFunction !== null}
-        onClose={() => setDeletingFunction(null)}
+        dialogKey={deleteDialog?.id}
+        open={deleteDialog !== null}
+        onClose={() => closeDeleteDialog(deleteDialog?.id)}
         onConfirm={handleDeleteFunction}
         title={t("named_functions.delete_title", {
           name: deletingFunction?.name,

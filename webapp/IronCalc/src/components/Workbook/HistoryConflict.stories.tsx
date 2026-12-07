@@ -1,6 +1,13 @@
 import type { Meta, StoryObj } from "@storybook/react";
 import { useRef, useState } from "react";
-import { expect, fireEvent, userEvent, waitFor, within } from "storybook/test";
+import {
+  expect,
+  fireEvent,
+  fn,
+  userEvent,
+  waitFor,
+  within,
+} from "storybook/test";
 import { init, Model } from "../../index";
 import { WorkbookState } from "../workbookState";
 import Workbook from "./Workbook";
@@ -98,12 +105,14 @@ function HistoryConflictHarness({
   secondReplay = "model",
   legacyModel = false,
   failingReplay = false,
+  hostControls = false,
 }: {
   direction: Direction;
   scenario?: Scenario;
   secondReplay?: "model" | "workbook";
   legacyModel?: boolean;
   failingReplay?: boolean;
+  hostControls?: boolean;
 }) {
   const replayFails = useRef(failingReplay);
   const [original] = useState(() => {
@@ -132,6 +141,8 @@ function HistoryConflictHarness({
   const [workbookState] = useState(() => new WorkbookState());
   const [useReplacement, setUseReplacement] = useState(false);
   const [canEdit, setCanEdit] = useState(true);
+  const [mounted, setMounted] = useState(true);
+  const [cellReadback, setCellReadback] = useState("");
   const actions = useRef<WorkbookActions>(null);
   const model = useReplacement ? replacement : original;
   return (
@@ -186,6 +197,64 @@ function HistoryConflictHarness({
       >
         Open number format from host
       </button>
+      {hostControls && (
+        <>
+          <button type="button" onClick={() => actions.current?.redo()}>
+            Redo from host
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              actions.current?.openCustomNumberFormat();
+              actions.current?.[direction]();
+            }}
+          >
+            Open format then replay in one event
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              actions.current?.[direction]();
+              actions.current?.openCustomNumberFormat();
+            }}
+          >
+            Replay then open format in one event
+          </button>
+          <button
+            type="button"
+            onClick={() => actions.current?.openLinkDialog()}
+          >
+            Open link from host
+          </button>
+          <button type="button" onClick={() => actions.current?.paste()}>
+            Paste from host
+          </button>
+          <button type="button" onClick={() => setMounted((value) => !value)}>
+            Toggle workbook mount
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setCellReadback(
+                JSON.stringify(
+                  [original, replacement].map((workbook) => {
+                    const { sheet, row, column } = workbook.getSelectedView();
+                    return {
+                      content: workbook.getCellContent(sheet, row, column),
+                      format: workbook.getCellStyle(sheet, row, column).style
+                        .num_fmt,
+                      link: workbook.getCellLink(sheet, row, column) ?? null,
+                    };
+                  }),
+                ),
+              );
+            }}
+          >
+            Read selected cells
+          </button>
+          <output aria-label="Selected cell values">{cellReadback}</output>
+        </>
+      )}
       <button type="button" onClick={() => setCanEdit((editable) => !editable)}>
         Toggle read-only
       </button>
@@ -241,14 +310,16 @@ function HistoryConflictHarness({
           Clear the peer blocker
         </button>
       )}
-      <div className="ic-widget" style={{ height: 480 }}>
-        <Workbook
-          ref={actions}
-          model={model}
-          workbookState={workbookState}
-          canEdit={canEdit}
-        />
-      </div>
+      {mounted && (
+        <div className="ic-widget" style={{ height: 480 }}>
+          <Workbook
+            ref={actions}
+            model={model}
+            workbookState={workbookState}
+            canEdit={canEdit}
+          />
+        </div>
+      )}
     </>
   );
 }
@@ -561,7 +632,12 @@ export const MergeNeedsRecoveryData: Story = {
 };
 
 export const LegacyModelShowsConflictAlert: Story = {
-  args: { direction: "undo", scenario: "paste-undo", legacyModel: true },
+  args: {
+    direction: "undo",
+    scenario: "paste-undo",
+    legacyModel: true,
+    hostControls: true,
+  },
   globals: { locale: "en-US" },
   play: async ({ canvas, canvasElement }) => {
     const screen = within(canvasElement.ownerDocument.body);
@@ -577,6 +653,10 @@ export const LegacyModelShowsConflictAlert: Story = {
     await expect(
       within(alert).queryByRole("button", { name: "Skip undo" }),
     ).not.toBeInTheDocument();
+    await fireEvent.click(
+      canvas.getByRole("button", { name: "Redo from host" }),
+    );
+    await expect(alert).toBeInTheDocument();
     await userEvent.click(within(alert).getByRole("button", { name: "OK" }));
     await expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     await expect(canvas.getByRole("button", { name: "Undo" })).toBeEnabled();
@@ -921,8 +1001,7 @@ export const OpeningDialogClosesOtherWidgetDialogs: Story = {
       name: "A conflict blocks history replay",
     });
 
-    // The number format picker keeps its own state, yet opening it closes the
-    // conflict prompt: the widget shows one modal dialog at a time.
+    // Opening the number format picker closes the conflict prompt.
     await fireEvent.click(openNumberFormat);
     await waitFor(() => expect(prompt).not.toBeInTheDocument());
     const numberFormat = await screen.findByRole("dialog", {
@@ -949,5 +1028,368 @@ export const OpeningDialogClosesOtherWidgetDialogs: Story = {
         canvasElement.querySelector(".ic-workbook-container"),
       ).toHaveFocus(),
     );
+  },
+};
+
+export const BatchedRequestsKeepTheLatestDialog: Story = {
+  args: { direction: "undo", scenario: "paste-undo", hostControls: true },
+  globals: { locale: "en-US" },
+  play: async ({ canvas, canvasElement }) => {
+    const screen = within(canvasElement.ownerDocument.body);
+    const requests = [
+      {
+        button: "Open format then replay in one event",
+        dialog: "A conflict blocks history replay",
+        dismissWithRedo: true,
+      },
+      {
+        button: "Replay then open format in one event",
+        dialog: "Custom number format",
+      },
+    ];
+    for (const request of requests) {
+      await userEvent.click(
+        await canvas.findByRole("button", { name: request.button }),
+      );
+      const dialog = await screen.findByRole("dialog", {
+        name: request.dialog,
+      });
+      await expect(screen.getAllByRole("dialog")).toEqual([dialog]);
+      await waitFor(() =>
+        expect(dialog.contains(canvasElement.ownerDocument.activeElement)).toBe(
+          true,
+        ),
+      );
+      if (request.dismissWithRedo) {
+        await fireEvent.click(
+          canvas.getByRole("button", { name: "Redo from host" }),
+        );
+      } else {
+        await userEvent.keyboard("{Escape}");
+      }
+      await expect(dialog).not.toBeInTheDocument();
+    }
+  },
+};
+
+export const WorkbooksSharingAPortalKeepSeparateDialogs: Story = {
+  args: { direction: "undo", scenario: "paste-undo" },
+  globals: { locale: "en-US" },
+  render: (args) => (
+    <div
+      style={{
+        display: "grid",
+        gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
+      }}
+    >
+      <section aria-label="Peer A">
+        <HistoryConflictHarness {...args} />
+      </section>
+      <section aria-label="Peer B">
+        <HistoryConflictHarness {...args} />
+      </section>
+    </div>
+  ),
+  play: async ({ canvas, canvasElement }) => {
+    const screen = within(canvasElement.ownerDocument.body);
+    const peerA = within(await canvas.findByRole("region", { name: "Peer A" }));
+    const peerB = within(canvas.getByRole("region", { name: "Peer B" }));
+    await userEvent.click(
+      peerA.getByRole("button", { name: "Replay from host" }),
+    );
+    const conflict = await screen.findByRole("dialog", {
+      name: "A conflict blocks history replay",
+    });
+
+    await fireEvent.click(
+      peerB.getByRole("button", { name: "Open number format from host" }),
+    );
+    const format = await screen.findByRole("dialog", {
+      name: "Custom number format",
+    });
+    await expect(conflict).toBeInTheDocument();
+    await userEvent.keyboard("{Escape}");
+    await expect(format).not.toBeInTheDocument();
+    await expect(conflict).toBeInTheDocument();
+
+    await userEvent.click(
+      within(conflict).getByRole("button", { name: "Cancel" }),
+    );
+    await expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  },
+};
+
+export const ReplacingTheAdvancedColorPickerClosesItsSwatches: Story = {
+  args: { direction: "undo", scenario: "paste-undo" },
+  globals: { locale: "en-US" },
+  play: async ({ canvas, canvasElement }) => {
+    const screen = within(canvasElement.ownerDocument.body);
+    await userEvent.click(
+      await canvas.findByRole("button", { name: "Font color" }),
+    );
+    await userEvent.click(
+      await screen.findByRole("button", { name: "Add new color" }),
+    );
+    const advanced = await screen.findByRole("dialog", {
+      name: /^Color Picker$/,
+    });
+    await userEvent.click(
+      within(advanced).getByRole("button", { name: "Cancel" }),
+    );
+    const swatches = await screen.findByRole("dialog", {
+      name: "Add new color",
+    });
+    await expect(
+      within(swatches).getByRole("button", { name: "Default" }),
+    ).toHaveFocus();
+    await userEvent.click(
+      within(swatches).getByRole("button", { name: "Add new color" }),
+    );
+    const reopened = await screen.findByRole("dialog", {
+      name: /^Color Picker$/,
+    });
+    await waitFor(() =>
+      expect(
+        within(reopened).getByRole("textbox", { name: "Hex" }),
+      ).toHaveFocus(),
+    );
+
+    await fireEvent.click(
+      canvas.getByRole("button", { name: "Replay from host" }),
+    );
+    const conflict = await screen.findByRole("dialog", {
+      name: "A conflict blocks history replay",
+    });
+    await expect(screen.getAllByRole("dialog")).toEqual([conflict]);
+    await expect(
+      within(conflict).getByRole("button", { name: "Cancel" }),
+    ).toHaveFocus();
+    await userEvent.keyboard("{Escape}");
+    await expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect(
+        canvasElement.querySelector(".ic-workbook-container"),
+      ).toHaveFocus(),
+    );
+  },
+};
+
+export const EditDialogsCloseWithTheirWorkbookContext: Story = {
+  args: { direction: "undo", hostControls: true },
+  globals: { locale: "en-US" },
+  play: async ({ canvas, canvasElement }) => {
+    const screen = within(canvasElement.ownerDocument.body);
+    const openFormat = await canvas.findByRole("button", {
+      name: "Open number format from host",
+    });
+    const openLink = canvas.getByRole("button", {
+      name: "Open link from host",
+    });
+    const toggleReadOnly = canvas.getByRole("button", {
+      name: "Toggle read-only",
+    });
+    const switchWorkbook = canvas.getByRole("button", {
+      name: "Switch workbook",
+    });
+    const readCells = canvas.getByRole("button", {
+      name: "Read selected cells",
+    });
+    const readback = canvas.getByLabelText("Selected cell values");
+
+    await userEvent.click(readCells);
+    const before = readback.textContent;
+    for (const change of [switchWorkbook, toggleReadOnly]) {
+      await userEvent.click(openFormat);
+      const format = await screen.findByRole("dialog", {
+        name: "Custom number format",
+      });
+      const formatInput = within(format).getByRole("textbox");
+      await userEvent.clear(formatInput);
+      await userEvent.type(formatInput, "0.00000");
+
+      await fireEvent.click(change);
+      await expect(format).not.toBeInTheDocument();
+      await fireEvent.click(change);
+      await expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+      await userEvent.click(openLink);
+      const link = await screen.findByRole("dialog", { name: "Add link" });
+      await userEvent.type(
+        within(link).getByPlaceholderText("URL"),
+        "https://example.com/",
+      );
+      await fireEvent.click(change);
+      await expect(link).not.toBeInTheDocument();
+      await fireEvent.click(change);
+      await expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    }
+    await userEvent.click(readCells);
+    await expect(readback.textContent).toEqual(before);
+
+    await userEvent.click(openFormat);
+    const format = await screen.findByRole("dialog", {
+      name: "Custom number format",
+    });
+    const formatInput = within(format).getByRole("textbox");
+    await userEvent.clear(formatInput);
+    await userEvent.type(formatInput, "0.00000");
+    await userEvent.click(within(format).getByRole("button", { name: "Save" }));
+    await userEvent.click(readCells);
+    await expect(readback).toHaveTextContent('"format":"0.00000"');
+
+    await userEvent.click(openLink);
+    const link = await screen.findByRole("dialog", { name: "Add link" });
+    await userEvent.type(
+      within(link).getByPlaceholderText("URL"),
+      "https://example.com/",
+    );
+    await userEvent.click(within(link).getByRole("button", { name: "Save" }));
+    await userEvent.click(readCells);
+    await expect(readback).toHaveTextContent('"target":"https://example.com/"');
+
+    await userEvent.click(openLink);
+    const editLink = await screen.findByRole("dialog", { name: "Edit link" });
+    await userEvent.click(
+      within(editLink).getByRole("button", { name: "Delete" }),
+    );
+    await userEvent.click(readCells);
+    await expect(readback).not.toHaveTextContent(
+      '"target":"https://example.com/"',
+    );
+  },
+};
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise;
+    reject = rejectPromise;
+  });
+  return { promise, resolve, reject };
+}
+
+function afterClipboardCompletion() {
+  return new Promise<void>((resolve) =>
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+  );
+}
+
+export const PendingPasteStaysWithItsEditableContext: Story = {
+  args: { direction: "undo", hostControls: true },
+  globals: { locale: "en-US" },
+  play: async ({ canvas, canvasElement }) => {
+    const screen = within(canvasElement.ownerDocument.body);
+    const paste = await canvas.findByRole("button", {
+      name: "Paste from host",
+    });
+    const switchWorkbook = canvas.getByRole("button", {
+      name: "Switch workbook",
+    });
+    const toggleReadOnly = canvas.getByRole("button", {
+      name: "Toggle read-only",
+    });
+    const toggleMount = canvas.getByRole("button", {
+      name: "Toggle workbook mount",
+    });
+    const readCells = canvas.getByRole("button", {
+      name: "Read selected cells",
+    });
+    const readback = canvas.getByLabelText("Selected cell values");
+    let clipboardRead = deferred<ClipboardItem[]>();
+    let textRead = deferred<string>();
+    const read = fn(() => clipboardRead.promise);
+    const readText = fn(() => textRead.promise);
+    const clipboardProperty = Object.getOwnPropertyDescriptor(
+      navigator,
+      "clipboard",
+    );
+
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { read, readText },
+    });
+    try {
+      await userEvent.click(readCells);
+      const before = readback.textContent;
+      await userEvent.click(paste);
+      clipboardRead.reject(new Error("Rich clipboard unavailable"));
+      await waitFor(() => expect(readText).toHaveBeenCalledTimes(1));
+
+      await userEvent.click(switchWorkbook);
+      await userEvent.click(
+        canvas.getByRole("button", { name: "Show an insert error from host" }),
+      );
+      const insertError = await screen.findByRole("dialog", {
+        name: "Failed to insert columns",
+      });
+      textRead.reject(new Error("Clipboard permission refused"));
+      await afterClipboardCompletion();
+      await expect(insertError).toBeInTheDocument();
+      await userEvent.keyboard("{Escape}");
+
+      // Coming back to the same model cannot revive the original request.
+      clipboardRead = deferred<ClipboardItem[]>();
+      await userEvent.click(paste);
+      await userEvent.click(switchWorkbook);
+      await userEvent.click(switchWorkbook);
+      clipboardRead.resolve([
+        {
+          presentationStyle: "unspecified",
+          types: ["text/plain"],
+          getType: async () => new Blob(["Stale rich clipboard text"]),
+        },
+      ]);
+      await afterClipboardCompletion();
+
+      clipboardRead = deferred<ClipboardItem[]>();
+      textRead = deferred<string>();
+      await userEvent.click(paste);
+      clipboardRead.reject(new Error("Rich clipboard unavailable"));
+      await waitFor(() => expect(readText).toHaveBeenCalledTimes(2));
+      await userEvent.click(toggleReadOnly);
+      await userEvent.click(toggleReadOnly);
+      textRead.resolve("Stale plain clipboard text");
+      await afterClipboardCompletion();
+
+      clipboardRead = deferred<ClipboardItem[]>();
+      await userEvent.click(paste);
+      await userEvent.click(toggleMount);
+      clipboardRead.reject(
+        new Error("Clipboard permission refused after unmount"),
+      );
+      await afterClipboardCompletion();
+      await expect(readText).toHaveBeenCalledTimes(2);
+      await userEvent.click(toggleMount);
+      await userEvent.click(readCells);
+      await expect(readback.textContent).toEqual(before);
+      await expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+      clipboardRead = deferred<ClipboardItem[]>();
+      textRead = deferred<string>();
+      await userEvent.click(paste);
+      clipboardRead.reject(new Error("Rich clipboard unavailable"));
+      await waitFor(() => expect(readText).toHaveBeenCalledTimes(3));
+      textRead.resolve("Current clipboard text");
+      await afterClipboardCompletion();
+      await userEvent.click(readCells);
+      await expect(readback).toHaveTextContent("Current clipboard text");
+
+      clipboardRead = deferred<ClipboardItem[]>();
+      textRead = deferred<string>();
+      await userEvent.click(paste);
+      clipboardRead.reject(new Error("Rich clipboard unavailable"));
+      await waitFor(() => expect(readText).toHaveBeenCalledTimes(4));
+      textRead.reject(new Error("Clipboard permission refused"));
+      await expect(
+        await screen.findByRole("dialog", { name: "Cannot paste" }),
+      ).toBeInTheDocument();
+    } finally {
+      if (clipboardProperty) {
+        Object.defineProperty(navigator, "clipboard", clipboardProperty);
+      } else {
+        Reflect.deleteProperty(navigator, "clipboard");
+      }
+    }
   },
 };

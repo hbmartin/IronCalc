@@ -10,9 +10,12 @@ import { type Color, getThemeList } from "@ironcalc/wasm";
 import {
   type ForwardedRef,
   forwardRef,
+  type RefObject,
   useCallback,
+  useContext,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useRef,
   useState,
 } from "react";
@@ -50,6 +53,8 @@ import "./workbook.css";
 import FormatPicker from "../FormatMenu/FormatPicker";
 import { LinkDialog } from "../LinkDialog/LinkDialog";
 import { Alert, Confirm } from "../Modal";
+import { createModalScope, ModalScopeContext } from "../Modal/modalScope";
+import { useModalState } from "../Modal/useModalState";
 import {
   applyFollowingSettings,
   saveAndRedrawRegionalSettings,
@@ -65,15 +70,9 @@ function colorToParam(color: Color): string {
   return `[${color[0]}, ${color[1]}]`;
 }
 
-// The widget shows one modal dialog at a time (see `useExclusiveModal`), and
-// the workbook keeps its own in one state: a newer one replaces it. `id` keys
-// the dialog, so each one mounts fresh and closes only itself. `model` is the
-// workbook the dialog is about.
 type WorkbookDialog =
   | {
       kind: "alert";
-      id: number;
-      model: Model;
       title: string;
       message: string;
       // About a history replay, so a later successful replay closes it
@@ -82,20 +81,17 @@ type WorkbookDialog =
   | {
       // A blocked merge, paste or autofill entry that the model can skip
       kind: "blocked-history";
-      id: number;
-      model: Model;
       direction: "undo" | "redo";
       error: Error;
-    };
+    }
+  | { kind: "number-format" }
+  | { kind: "link"; sheet: number; row: number; column: number };
 
-// Every workbook dialog reports an edit, so it closes once its workbook is no
-// longer shown or no longer editable.
-function isStaleDialog(
-  dialog: WorkbookDialog,
-  model: Model,
-  canEdit: boolean,
-): boolean {
-  return !canEdit || dialog.model !== model;
+function isHistoryDialog(dialog: WorkbookDialog | undefined): boolean {
+  return (
+    dialog?.kind === "blocked-history" ||
+    (dialog?.kind === "alert" && dialog.history)
+  );
 }
 
 // Whether a successful undo or redo call closes the dialog. Any call
@@ -104,7 +100,10 @@ function isStaleDialog(
 // replays, in either direction, since that changes which entry comes next; a
 // call with nothing to replay leaves it open.
 function closesAfterReplay(dialog: WorkbookDialog, replayed: boolean): boolean {
-  return dialog.kind === "blocked-history" || (dialog.history && replayed);
+  return (
+    dialog.kind === "blocked-history" ||
+    (dialog.kind === "alert" && dialog.history && replayed)
+  );
 }
 
 interface WorkbookProperties {
@@ -117,12 +116,12 @@ interface WorkbookProperties {
 // The ref exposes the `WorkbookActions` so the host application can drive
 // the workbook (see `IronCalcHandle.workbook`).
 const Workbook = (
-  props: WorkbookProperties,
+  props: WorkbookProperties & { rootRef: RefObject<HTMLDivElement | null> },
   ref: ForwardedRef<WorkbookActions>,
 ) => {
-  const { model, workbookState, canEdit = true } = props;
+  const { model, workbookState, canEdit = true, rootRef } = props;
   const { t } = useTranslation();
-  const rootRef = useRef<HTMLDivElement | null>(null);
+  const modalScope = useContext(ModalScopeContext);
   const worksheetRef = useRef<{
     getCanvas: () => WorksheetCanvas | null;
   }>(null);
@@ -132,53 +131,67 @@ const Workbook = (
   // This is needed because `model` or `workbookState` can change without React being aware of it
   const setRedrawId = useState(0)[1];
 
-  const [dialog, setDialog] = useState<WorkbookDialog | null>(null);
-  const dialogCount = useRef(0);
-  const nextDialogId = useCallback(() => {
-    dialogCount.current += 1;
-    return dialogCount.current;
-  }, []);
+  const {
+    entry: dialog,
+    open: openDialog,
+    close: closeDialog,
+    getCurrent: getCurrentDialog,
+  } = useModalState<WorkbookDialog & { model: Model }>();
+  // A new token when the edit context changes invalidates work started before a
+  // model change or a read-only interval, even if the same model returns.
+  const editContext = useRef<{ model: Model; canEdit: boolean } | null>(null);
+  useLayoutEffect(() => {
+    const previous = editContext.current;
+    editContext.current = { model, canEdit };
+    if (previous) {
+      modalScope?.dismissActive();
+    }
+  }, [canEdit, model, modalScope]);
+  useLayoutEffect(
+    () => () => {
+      editContext.current = null;
+    },
+    [],
+  );
+
+  const openWorkbookDialog = useCallback(
+    (value: WorkbookDialog) => {
+      if (editContext.current?.canEdit && editContext.current.model === model) {
+        // An alert and its recovery prompt are steps in the same history action.
+        const keepPreviousFocus =
+          isHistoryDialog(value) && isHistoryDialog(getCurrentDialog()?.value);
+        openDialog({ ...value, model }, keepPreviousFocus);
+      }
+    },
+    [getCurrentDialog, model, openDialog],
+  );
   const showAlert = useCallback(
     (title: string, message: string, { history = false } = {}) => {
-      setDialog({
-        kind: "alert",
-        id: nextDialogId(),
-        model,
-        title,
-        message,
-        history,
-      });
+      openWorkbookDialog({ kind: "alert", title, message, history });
     },
-    [model, nextDialogId],
+    [openWorkbookDialog],
   );
-  // A newer dialog may have replaced this one already: leave that open.
-  const closeDialog = (id: number) => {
-    setDialog((open) => (open?.id === id ? null : open));
-  };
-  const activeDialog =
-    dialog && !isStaleDialog(dialog, model, canEdit) ? dialog : null;
-  const activeAlert = activeDialog?.kind === "alert" ? activeDialog : null;
+  const activeDialog = canEdit && dialog?.value.model === model ? dialog : null;
+  const dialogId = activeDialog?.id;
+  const closeActiveDialog = () => closeDialog(dialogId);
+  const canSubmitDialog = () =>
+    dialogId !== undefined &&
+    editContext.current?.canEdit &&
+    editContext.current.model === model &&
+    getCurrentDialog()?.id === dialogId;
+  const activeAlert =
+    activeDialog?.value.kind === "alert" ? activeDialog.value : null;
   const activeBlockedHistory =
-    activeDialog?.kind === "blocked-history" ? activeDialog : null;
+    activeDialog?.value.kind === "blocked-history" ? activeDialog.value : null;
+  const activeFormat = activeDialog?.value.kind === "number-format";
+  const linkDialogCell =
+    activeDialog?.value.kind === "link" ? activeDialog.value : null;
   // An older external WASM build cannot skip the exact failed replay.
   const canSkipBlockedHistory = typeof model.skipBlockedHistory === "function";
 
-  useEffect(() => {
-    setDialog((open) =>
-      open && isStaleDialog(open, model, canEdit) ? null : open,
-    );
-  }, [canEdit, model]);
-
-  const [isFormatPickerOpen, setFormatPickerOpen] = useState(false);
   const [isDrawerOpen, setDrawerOpen] = useState(false);
   const [drawerWidth, setDrawerWidth] = useState(DEFAULT_DRAWER_WIDTH);
   const [drawerType, setDrawerType] = useState<DrawerType>("namedRanges");
-  // The cell the link dialog operates on (null when the dialog is closed)
-  const [linkDialogCell, setLinkDialogCell] = useState<{
-    sheet: number;
-    row: number;
-    column: number;
-  } | null>(null);
 
   const openDrawer = useCallback((type: DrawerType) => {
     setDrawerType(type);
@@ -220,7 +233,7 @@ const Workbook = (
         selection.addRange(range);
       }
     }
-  }, []);
+  }, [rootRef]);
   const historyConflictMessage = (error: Error) => {
     const kind = "conflictKind" in error ? error.conflictKind : undefined;
     switch (kind) {
@@ -246,19 +259,21 @@ const Workbook = (
     const replayed = direction === "undo" ? model.canUndo() : model.canRedo();
     try {
       model[direction]();
-      setDialog((open) =>
-        open && closesAfterReplay(open, replayed) ? null : open,
-      );
+      const current = getCurrentDialog();
+      if (
+        current?.value.model === model &&
+        closesAfterReplay(current.value, replayed)
+      ) {
+        closeDialog(current.id);
+      }
     } catch (error) {
       if (
         error instanceof Error &&
         error.name === "IronCalcMergeHistoryConflict"
       ) {
         if (canSkipBlockedHistory) {
-          setDialog({
+          openWorkbookDialog({
             kind: "blocked-history",
-            id: nextDialogId(),
-            model,
             direction,
             error,
           });
@@ -395,15 +410,85 @@ const Workbook = (
 
   // A rejected paste (e.g. it would partially cover a merged cell) gets a
   // dialog; the merged-cell case is localized, the rest show the raw error.
-  const showPasteError = (error: unknown) => {
-    const message = errorMessage(error);
-    showAlert(
-      t("error_dialog.error_paste"),
-      message.includes("merged cell")
-        ? t("error_dialog.error_paste_merged")
-        : message,
-    );
-  };
+  const showPasteError = useCallback(
+    (error: unknown) => {
+      const message = errorMessage(error);
+      showAlert(
+        t("error_dialog.error_paste"),
+        message.includes("merged cell")
+          ? t("error_dialog.error_paste_merged")
+          : message,
+      );
+    },
+    [showAlert, t],
+  );
+
+  const pasteClipboardData = useCallback(
+    (clipboardData: DataTransfer | null): boolean => {
+      workbookState.clearCutRange();
+      if (!clipboardData?.items) {
+        return false;
+      }
+
+      for (const mimeType of [
+        "application/json",
+        "text/plain",
+        "text/csv",
+        "text/html",
+      ]) {
+        const value = clipboardData.getData(mimeType);
+        if (!value) {
+          continue;
+        }
+
+        try {
+          if (mimeType === "application/json") {
+            const source = JSON.parse(value);
+            const data = new Map<number, Map<number, ClipboardCell>>();
+            for (const row of Object.keys(source.sheetData)) {
+              const rowMap = new Map<number, ClipboardCell>();
+              for (const column of Object.keys(source.sheetData[row])) {
+                rowMap.set(Number(column), source.sheetData[row][column]);
+              }
+              data.set(Number(row), rowMap);
+            }
+            model.pasteFromClipboard(
+              source.sheet,
+              source.area,
+              data,
+              source.type === "cut",
+            );
+            setRedrawId((id) => id + 1);
+          } else if (mimeType === "text/plain") {
+            const {
+              sheet,
+              range: [rowStart, columnStart, rowEnd, columnEnd],
+            } = model.getSelectedView();
+            model.pasteCsvText(
+              {
+                sheet,
+                row: Math.min(rowStart, rowEnd),
+                column: Math.min(columnStart, columnEnd),
+                width: Math.abs(columnEnd - columnStart) + 1,
+                height: Math.abs(rowEnd - rowStart) + 1,
+              },
+              value,
+            );
+            setRedrawId((id) => id + 1);
+          }
+        } catch (error) {
+          showPasteError(error);
+        }
+        return true;
+      }
+      return false;
+    },
+    [model, showPasteError, workbookState],
+  );
+  const pasteClipboardDataRef = useRef(pasteClipboardData);
+  useLayoutEffect(() => {
+    pasteClipboardDataRef.current = pasteClipboardData;
+  }, [pasteClipboardData]);
 
   // Full-row and full-column selections can be neither merged nor unmerged.
   const getMergeCellsState = () => {
@@ -449,49 +534,52 @@ const Workbook = (
   };
 
   const handlePaste = useCallback(async (): Promise<void> => {
+    const context = editContext.current;
+    if (!context?.canEdit || context.model !== model) {
+      return;
+    }
     focusWorkbook();
+    let data: DataTransfer;
     try {
       const items = await navigator.clipboard.read();
-      const dt = new DataTransfer();
+      if (editContext.current !== context) {
+        return;
+      }
+      data = new DataTransfer();
       for (const item of items) {
         for (const type of item.types) {
-          dt.setData(type, await (await item.getType(type)).text());
+          data.setData(type, await (await item.getType(type)).text());
         }
       }
-      if (!dt.getData("application/json") && lastClipboardJson.current) {
-        dt.setData("application/json", lastClipboardJson.current);
-      }
-      rootRef.current?.dispatchEvent(
-        new ClipboardEvent("paste", {
-          clipboardData: dt,
-          bubbles: true,
-          cancelable: true,
-        }),
-      );
     } catch {
+      if (editContext.current !== context) {
+        return;
+      }
       // fall back to text-only if clipboard.read() is unavailable
       try {
         const text = await navigator.clipboard.readText();
-        const dt = new DataTransfer();
-        dt.setData("text/plain", text);
-        if (lastClipboardJson.current) {
-          dt.setData("application/json", lastClipboardJson.current);
-        }
-        rootRef.current?.dispatchEvent(
-          new ClipboardEvent("paste", {
-            clipboardData: dt,
-            bubbles: true,
-            cancelable: true,
-          }),
-        );
+        data = new DataTransfer();
+        data.setData("text/plain", text);
       } catch {
-        showAlert(
-          t("error_dialog.error_paste"),
-          t("error_dialog.error_clipboard_paste"),
-        );
+        if (editContext.current === context) {
+          showAlert(
+            t("error_dialog.error_paste"),
+            t("error_dialog.error_clipboard_paste"),
+          );
+        }
+        return;
       }
     }
-  }, [focusWorkbook, showAlert, t]);
+    if (editContext.current !== context) {
+      return;
+    }
+    if (!data.getData("application/json") && lastClipboardJson.current) {
+      data.setData("application/json", lastClipboardJson.current);
+    }
+    // Firefox drops the payload of a synthetic ClipboardEvent. Use the
+    // same data handler as the native paste event.
+    pasteClipboardDataRef.current(data);
+  }, [focusWorkbook, model, showAlert, t]);
 
   const onCopyStyles = () => {
     const {
@@ -663,7 +751,9 @@ const Workbook = (
     mergeCells: whenEditable(onMergeCells),
     getMergeCellsState,
     openCustomNumberFormat: whenEditable(() => {
-      setFormatPickerOpen(true);
+      if (getCurrentDialog()?.value.kind !== "number-format") {
+        openWorkbookDialog({ kind: "number-format" });
+      }
     }),
     openLinkDialog: whenEditable(() => {
       const { sheet, row, column } = model.getSelectedView();
@@ -971,11 +1061,20 @@ const Workbook = (
   const currentTheme = model.getTheme();
 
   const openLinkDialog = (sheet: number, row: number, column: number): void => {
-    setLinkDialogCell({ sheet, row, column });
+    const current = getCurrentDialog()?.value;
+    if (
+      current?.kind === "link" &&
+      current.sheet === sheet &&
+      current.row === row &&
+      current.column === column
+    ) {
+      return;
+    }
+    openWorkbookDialog({ kind: "link", sheet, row, column });
   };
 
   const onSaveLink = (link: Link, label: string): void => {
-    if (!linkDialogCell) {
+    if (!linkDialogCell || !canSubmitDialog()) {
       return;
     }
     const { sheet, row, column } = linkDialogCell;
@@ -994,7 +1093,7 @@ const Workbook = (
   };
 
   const onDeleteLink = (): void => {
-    if (!linkDialogCell) {
+    if (!linkDialogCell || !canSubmitDialog()) {
       return;
     }
     const { sheet, row, column } = linkDialogCell;
@@ -1018,87 +1117,10 @@ const Workbook = (
         }
       }}
       onPaste={(event: React.ClipboardEvent) => {
-        if (!canEdit) {
+        if (!canEdit || pasteClipboardData(event.clipboardData)) {
           event.preventDefault();
           event.stopPropagation();
-          return;
         }
-        workbookState.clearCutRange();
-        const { items } = event.clipboardData;
-        if (!items) {
-          return;
-        }
-        const mimeTypes = [
-          "application/json",
-          "text/plain",
-          "text/csv",
-          "text/html",
-        ];
-        let mimeType = null;
-        let value = null;
-        for (let index = 0; index < mimeTypes.length; index += 1) {
-          mimeType = mimeTypes[index];
-          value = event.clipboardData.getData(mimeType);
-          if (value) {
-            break;
-          }
-        }
-        if (!mimeType || !value) {
-          // No clipboard data to paste
-          return;
-        }
-        if (mimeType === "application/json") {
-          // We are copying from within the application
-          const source = JSON.parse(value);
-          // const clipboardId = sessionStorage.getItem(
-          //   CLIPBOARD_ID_SESSION_STORAGE_KEY
-          // );
-          const data: Map<number, Map<number, ClipboardCell>> = new Map();
-          const sheetData = source.sheetData;
-          for (const row of Object.keys(sheetData)) {
-            const dataRow = sheetData[row];
-            const rowMap = new Map();
-            for (const column of Object.keys(dataRow)) {
-              rowMap.set(Number.parseInt(column, 10), dataRow[column]);
-            }
-            data.set(Number.parseInt(row, 10), rowMap);
-          }
-          try {
-            model.pasteFromClipboard(
-              source.sheet,
-              source.area,
-              data,
-              source.type === "cut",
-            );
-            setRedrawId((id) => id + 1);
-          } catch (e) {
-            showPasteError(e);
-          }
-        } else if (mimeType === "text/plain") {
-          const {
-            sheet,
-            range: [rowStart, columnStart, rowEnd, columnEnd],
-          } = model.getSelectedView();
-          const row = Math.min(rowStart, rowEnd);
-          const column = Math.min(columnStart, columnEnd);
-          const range = {
-            sheet,
-            row,
-            column,
-            width: Math.abs(columnEnd - columnStart) + 1,
-            height: Math.abs(rowEnd - rowStart) + 1,
-          };
-          try {
-            model.pasteCsvText(range, value);
-            setRedrawId((id) => id + 1);
-          } catch (e) {
-            showPasteError(e);
-          }
-        } else {
-          // NOT IMPLEMENTED
-        }
-        event.preventDefault();
-        event.stopPropagation();
       }}
       onCopy={(event: React.ClipboardEvent) => {
         const data = model.copyToClipboard();
@@ -1503,28 +1525,20 @@ const Workbook = (
         }}
       />
       <Alert
-        dialogKey={activeAlert?.id}
+        dialogKey={activeAlert ? dialogId : undefined}
         open={activeAlert !== null}
-        onClose={() => {
-          if (activeAlert) {
-            closeDialog(activeAlert.id);
-          }
-        }}
+        onClose={closeActiveDialog}
         title={activeAlert?.title ?? ""}
         message={activeAlert?.message ?? ""}
         confirmLabel={t("common.ok")}
         closeLabel={t("common.close")}
       />
       <Confirm
-        dialogKey={activeBlockedHistory?.id}
+        dialogKey={activeBlockedHistory ? dialogId : undefined}
         open={activeBlockedHistory !== null}
-        onClose={() => {
-          if (activeBlockedHistory) {
-            closeDialog(activeBlockedHistory.id);
-          }
-        }}
+        onClose={closeActiveDialog}
         onConfirm={() => {
-          if (!activeBlockedHistory) {
+          if (!activeBlockedHistory || !canSubmitDialog()) {
             return;
           }
           const skipped = model.skipBlockedHistory(activeBlockedHistory.error);
@@ -1562,15 +1576,20 @@ const Workbook = (
         focusCancel
       />
       <FormatPicker
-        open={isFormatPickerOpen}
-        onClose={() => setFormatPickerOpen(false)}
+        open={activeFormat}
+        onClose={closeActiveDialog}
         numFmt={style.num_fmt}
-        onChange={onNumberFormatPicked}
+        onChange={(numberFormat) => {
+          if (canSubmitDialog()) {
+            onNumberFormatPicked(numberFormat);
+          }
+        }}
       />
       {linkDialogCell && (
         <LinkDialog
+          key={dialogId}
           open
-          onClose={() => setLinkDialogCell(null)}
+          onClose={closeActiveDialog}
           sheetNames={worksheets.map((sheet) => sheet.name)}
           selectedSheetName={
             worksheets[linkDialogCell.sheet]?.name ?? worksheets[0]?.name ?? ""
@@ -1595,4 +1614,19 @@ const Workbook = (
   );
 };
 
-export default forwardRef(Workbook);
+const WorkbookWithRef = forwardRef(Workbook);
+
+export default forwardRef<WorkbookActions, WorkbookProperties>(
+  function ScopedWorkbook(props, ref) {
+    const rootRef = useRef<HTMLDivElement | null>(null);
+    const [modalScope] = useState(() =>
+      createModalScope(() => rootRef.current),
+    );
+
+    return (
+      <ModalScopeContext.Provider value={modalScope}>
+        <WorkbookWithRef {...props} ref={ref} rootRef={rootRef} />
+      </ModalScopeContext.Provider>
+    );
+  },
+);

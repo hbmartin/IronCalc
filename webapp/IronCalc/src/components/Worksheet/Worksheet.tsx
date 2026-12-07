@@ -29,6 +29,12 @@ import LinkTooltip from "./LinkTooltip";
 import usePointer from "./usePointer";
 import "./worksheet.css";
 import { Alert, Prompt } from "../Modal";
+import { useModalState } from "../Modal/useModalState";
+
+type WorksheetDialog = {
+  kind: "row-column-error" | "autofill-error" | "column-width" | "row-height";
+  value: string;
+};
 
 function useWindowSize() {
   const [size, setSize] = useState([0, 0]);
@@ -82,15 +88,15 @@ const Worksheet = forwardRef(
       top: number;
       left: number;
     } | null>(null);
-    const [rowColErrorTitle, setRowColErrorTitle] = useState<string | null>(
-      null,
-    );
-    const [columnWidthDialogOpen, setColumnWidthDialogOpen] = useState(false);
-    const [columnWidthDefault, setColumnWidthDefault] = useState("");
-    // The raw engine error of a rejected autofill (localized when rendered)
-    const [autofillError, setAutofillError] = useState<string | null>(null);
-    const [rowHeightDialogOpen, setRowHeightDialogOpen] = useState(false);
-    const [rowHeightDefault, setRowHeightDefault] = useState("");
+    const {
+      entry,
+      open: openDialog,
+      close: closeDialog,
+    } = useModalState<WorksheetDialog>();
+    const dialog = entry?.value;
+    const closeActiveDialog = () => closeDialog(entry?.id);
+    const showRowColumnError = (title: string) =>
+      openDialog({ kind: "row-column-error", value: title });
 
     const ignoreScrollEventRef = useRef(false);
     // The animation frame that will repaint the canvas after a scroll, if one
@@ -371,7 +377,7 @@ const Worksheet = forwardRef(
             message.includes("merged cell") ||
             message.includes("array formula")
           ) {
-            setAutofillError(message);
+            openDialog({ kind: "autofill-error", value: message });
           }
         },
         linkTooltipCell,
@@ -891,7 +897,7 @@ const Worksheet = forwardRef(
             try {
               model.deleteColumns(view.sheet, view.column, 1);
             } catch {
-              setRowColErrorTitle(t("error_dialog.error_deleting_columns"));
+              showRowColumnError(t("error_dialog.error_deleting_columns"));
             }
             setCellContextMenuOpen(false);
             refresh();
@@ -901,7 +907,7 @@ const Worksheet = forwardRef(
             try {
               model.deleteRows(view.sheet, view.row, 1);
             } catch {
-              setRowColErrorTitle(t("error_dialog.error_deleting_rows"));
+              showRowColumnError(t("error_dialog.error_deleting_rows"));
             }
             setCellContextMenuOpen(false);
             refresh();
@@ -935,7 +941,7 @@ const Worksheet = forwardRef(
                 -1,
               );
             } catch {
-              setRowColErrorTitle(t("error_dialog.error_moving_columns"));
+              showRowColumnError(t("error_dialog.error_moving_columns"));
             }
             setColHeaderContextMenuOpen(false);
           }}
@@ -951,15 +957,14 @@ const Worksheet = forwardRef(
                 1,
               );
             } catch {
-              setRowColErrorTitle(t("error_dialog.error_moving_columns"));
+              showRowColumnError(t("error_dialog.error_moving_columns"));
             }
             setColHeaderContextMenuOpen(false);
           }}
           onSetColumnWidth={(): void => {
             const view = model.getSelectedView();
             const width = model.getColumnWidth(view.sheet, view.range[1]);
-            setColumnWidthDefault(`${width}`);
-            setColumnWidthDialogOpen(true);
+            openDialog({ kind: "column-width", value: `${width}` });
             setColHeaderContextMenuOpen(false);
           }}
           onFreezeColumns={(): void => {
@@ -983,7 +988,7 @@ const Worksheet = forwardRef(
                 columnEnd - columnStart + 1,
               );
             } catch {
-              setRowColErrorTitle(t("error_dialog.error_deleting_columns"));
+              showRowColumnError(t("error_dialog.error_deleting_columns"));
             }
             setColHeaderContextMenuOpen(false);
           }}
@@ -1050,7 +1055,7 @@ const Worksheet = forwardRef(
             try {
               model.moveRows(view.sheet, rowStart, rowEnd - rowStart + 1, -1);
             } catch {
-              setRowColErrorTitle(t("error_dialog.error_moving_rows"));
+              showRowColumnError(t("error_dialog.error_moving_rows"));
             }
             setRowHeaderContextMenuOpen(false);
           }}
@@ -1061,15 +1066,14 @@ const Worksheet = forwardRef(
             try {
               model.moveRows(view.sheet, rowStart, rowEnd - rowStart + 1, 1);
             } catch {
-              setRowColErrorTitle(t("error_dialog.error_moving_rows"));
+              showRowColumnError(t("error_dialog.error_moving_rows"));
             }
             setRowHeaderContextMenuOpen(false);
           }}
           onSetRowHeight={(): void => {
             const view = model.getSelectedView();
             const height = model.getRowHeight(view.sheet, view.range[0]);
-            setRowHeightDefault(`${height}`);
-            setRowHeightDialogOpen(true);
+            openDialog({ kind: "row-height", value: `${height}` });
             setRowHeaderContextMenuOpen(false);
           }}
           onFreezeRows={(): void => {
@@ -1089,7 +1093,7 @@ const Worksheet = forwardRef(
             try {
               model.deleteRows(view.sheet, rowStart, rowEnd - rowStart + 1);
             } catch {
-              setRowColErrorTitle(t("error_dialog.error_deleting_rows"));
+              showRowColumnError(t("error_dialog.error_deleting_rows"));
             }
             setRowHeaderContextMenuOpen(false);
           }}
@@ -1120,28 +1124,30 @@ const Worksheet = forwardRef(
           frozenRowsCount={model.getFrozenRowsCount(model.getSelectedSheet())}
         />
         <Alert
-          open={rowColErrorTitle !== null}
-          onClose={() => setRowColErrorTitle(null)}
-          title={rowColErrorTitle ?? ""}
-          message={rowColErrorTitle ?? ""}
+          dialogKey={entry?.id}
+          open={dialog?.kind === "row-column-error"}
+          onClose={closeActiveDialog}
+          title={dialog?.value ?? ""}
+          message={dialog?.value}
         />
         <Alert
-          open={autofillError !== null}
-          onClose={() => setAutofillError(null)}
+          dialogKey={entry?.id}
+          open={dialog?.kind === "autofill-error"}
+          onClose={closeActiveDialog}
           title={t("error_dialog.error_autofill")}
           message={
-            autofillError?.includes("merged cell")
+            dialog?.value.includes("merged cell")
               ? t("error_dialog.error_autofill_merged")
               : t("error_dialog.error_autofill_array")
           }
         />
         <Prompt
-          open={columnWidthDialogOpen}
-          onClose={() => setColumnWidthDialogOpen(false)}
+          open={dialog?.kind === "column-width"}
+          onClose={closeActiveDialog}
           title={t("context_menu.column_header.set_column_width")}
           confirmLabel={t("common.apply")}
           cancelLabel={t("common.cancel")}
-          defaultValue={columnWidthDefault}
+          defaultValue={dialog?.kind === "column-width" ? dialog.value : ""}
           inputProps={{
             type: "number",
             min: 0,
@@ -1161,12 +1167,12 @@ const Worksheet = forwardRef(
           }}
         />
         <Prompt
-          open={rowHeightDialogOpen}
-          onClose={() => setRowHeightDialogOpen(false)}
+          open={dialog?.kind === "row-height"}
+          onClose={closeActiveDialog}
           title={t("context_menu.row_header.set_row_height")}
           confirmLabel={t("common.apply")}
           cancelLabel={t("common.cancel")}
-          defaultValue={rowHeightDefault}
+          defaultValue={dialog?.kind === "row-height" ? dialog.value : ""}
           inputProps={{
             type: "number",
             min: 0,
