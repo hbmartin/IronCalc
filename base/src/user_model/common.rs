@@ -455,12 +455,14 @@ impl<'a> UserModel<'a> {
     }
 
     /// Discards the same undo entry after a merge, paste or autofill conflict, if still blocked.
+    /// It acts on the latest blocked attempt, so a newer blocked undo replaces the entry it skips.
     pub fn skip_blocked_undo(&mut self) -> bool {
         self.skip_blocked_history(DiffType::Undo)
     }
 
     /// Discards the same redo entry after a merge, paste or autofill conflict, if still
     /// blocked, along with the later redo entries recorded on top of it.
+    /// It acts on the latest blocked attempt, so a newer blocked redo replaces the entry it skips.
     pub fn skip_blocked_redo(&mut self) -> bool {
         self.skip_blocked_history(DiffType::Redo)
     }

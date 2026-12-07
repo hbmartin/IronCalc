@@ -272,11 +272,26 @@ impl Model {
         self.discard_blocked_history(*direction)
     }
 
+    /// Skips the entry blocked by this model's latest undo or redo attempt, if
+    /// that attempt was a blocked undo, the history has not changed since and
+    /// the entry is still blocked. It cannot tell which failure the user agreed
+    /// to skip: after a newer blocked undo, it skips the newer entry.
+    ///
+    /// @deprecated Use `skipBlockedHistory(error)` with the error the user
+    /// confirmed, which refuses the skip once a newer attempt replaced it.
     #[wasm_bindgen(js_name = "skipBlockedUndo")]
     pub fn skip_blocked_undo(&mut self) -> bool {
         self.discard_blocked_history(HistoryDirection::Undo)
     }
 
+    /// Skips the entry blocked by this model's latest undo or redo attempt, and
+    /// the later pending redos, if that attempt was a blocked redo, the history
+    /// has not changed since and the entry is still blocked. It cannot tell
+    /// which failure the user agreed to skip: after a newer blocked redo, it
+    /// skips the newer entry.
+    ///
+    /// @deprecated Use `skipBlockedHistory(error)` with the error the user
+    /// confirmed, which refuses the skip once a newer attempt replaced it.
     #[wasm_bindgen(js_name = "skipBlockedRedo")]
     pub fn skip_blocked_redo(&mut self) -> bool {
         self.discard_blocked_history(HistoryDirection::Redo)
