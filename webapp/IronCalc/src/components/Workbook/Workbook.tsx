@@ -64,6 +64,39 @@ function colorToParam(color: Color): string {
   return `[${color[0]}, ${color[1]}]`;
 }
 
+// The workbook shows one dialog at a time: a newer one replaces it. `id` keys
+// the dialog, so each one mounts fresh and closes only itself. `historyModel`
+// marks a dialog about a history replay on that model.
+type WorkbookDialog =
+  | {
+      kind: "alert";
+      id: number;
+      title: string;
+      message: string;
+      historyModel?: Model;
+    }
+  | {
+      // A blocked merge, paste or autofill entry that the model can skip
+      kind: "blocked-history";
+      id: number;
+      direction: "undo" | "redo";
+      historyModel: Model;
+      error: Error;
+    };
+
+// A dialog about a history replay closes once its workbook is no longer shown
+// or no longer editable, like the replay it reports.
+function isStaleHistoryDialog(
+  dialog: WorkbookDialog,
+  model: Model,
+  canEdit: boolean,
+): boolean {
+  return (
+    dialog.historyModel !== undefined &&
+    (!canEdit || dialog.historyModel !== model)
+  );
+}
+
 interface WorkbookProperties {
   model: Model;
   workbookState: WorkbookState;
@@ -89,24 +122,39 @@ const Workbook = (
   // This is needed because `model` or `workbookState` can change without React being aware of it
   const setRedrawId = useState(0)[1];
 
-  const [alertDialog, setAlertDialog] = useState<{
-    title: string;
-    message: string;
-  } | null>(null);
-  const [blockedHistory, setBlockedHistory] = useState<{
-    // Keys the skip dialog, so each prompt mounts a fresh one
-    id: number;
-    direction: "undo" | "redo";
-    model: Model;
-    error: Error;
-  } | null>(null);
-  const blockedHistoryCount = useRef(0);
+  const [dialog, setDialog] = useState<WorkbookDialog | null>(null);
+  const dialogCount = useRef(0);
+  const nextDialogId = useCallback(() => {
+    dialogCount.current += 1;
+    return dialogCount.current;
+  }, []);
+  const showAlert = useCallback(
+    (title: string, message: string, historyModel?: Model) => {
+      setDialog({
+        kind: "alert",
+        id: nextDialogId(),
+        title,
+        message,
+        historyModel,
+      });
+    },
+    [nextDialogId],
+  );
+  // A newer dialog may have replaced this one already: leave that open.
+  const closeDialog = (id: number) => {
+    setDialog((open) => (open?.id === id ? null : open));
+  };
+  const activeDialog =
+    dialog && !isStaleHistoryDialog(dialog, model, canEdit) ? dialog : null;
+  const activeAlert = activeDialog?.kind === "alert" ? activeDialog : null;
   const activeBlockedHistory =
-    canEdit && blockedHistory?.model === model ? blockedHistory : null;
+    activeDialog?.kind === "blocked-history" ? activeDialog : null;
+  // An older external WASM build cannot skip the exact failed replay.
+  const canSkipBlockedHistory = typeof model.skipBlockedHistory === "function";
 
   useEffect(() => {
-    setBlockedHistory((pending) =>
-      canEdit && pending?.model === model ? pending : null,
+    setDialog((open) =>
+      open && isStaleHistoryDialog(open, model, canEdit) ? null : open,
     );
   }, [canEdit, model]);
 
@@ -181,41 +229,39 @@ const Workbook = (
   // never throws (a wasm build that cannot skip that exact entry shows an alert
   // instead). Other failures show an alert and are rethrown when `rethrow` is
   // set so a host application calling the imperative handle learns of them.
+  // Each of these dialogs replaces whatever dialog is open, and a later
+  // successful replay closes it.
   const replayHistory = (direction: "undo" | "redo", rethrow: boolean) => {
     try {
       model[direction]();
-      setBlockedHistory(null);
+      setDialog((open) => (open?.historyModel ? null : open));
     } catch (error) {
       if (
         error instanceof Error &&
         error.name === "IronCalcMergeHistoryConflict"
       ) {
-        // `@ironcalc/wasm` is external, so a host can pair this widget with an
-        // older build that has no `skipBlockedHistory`. Explain the conflict
-        // instead of offering a skip that would throw.
-        if (typeof model.skipBlockedHistory !== "function") {
-          setBlockedHistory(null);
-          setAlertDialog({
-            title: t("historyConflict.title"),
-            message: historyConflictMessage(error),
+        if (canSkipBlockedHistory) {
+          setDialog({
+            kind: "blocked-history",
+            id: nextDialogId(),
+            direction,
+            historyModel: model,
+            error,
           });
-          return;
+        } else {
+          showAlert(
+            t("historyConflict.title"),
+            historyConflictMessage(error),
+            model,
+          );
         }
-        // Each blocked replay replaces any open prompt with its own error.
-        blockedHistoryCount.current += 1;
-        setBlockedHistory({
-          id: blockedHistoryCount.current,
-          direction,
-          model,
-          error,
-        });
         return;
       }
-      setBlockedHistory(null);
-      setAlertDialog({
-        title: direction === "undo" ? t("toolbar.undo") : t("toolbar.redo"),
-        message: error instanceof Error ? error.message : String(error),
-      });
+      showAlert(
+        direction === "undo" ? t("toolbar.undo") : t("toolbar.redo"),
+        error instanceof Error ? error.message : String(error),
+        model,
+      );
       if (rethrow) {
         throw error;
       }
@@ -325,10 +371,10 @@ const Workbook = (
       }
     } catch (e) {
       if (`${e}`.includes("more than one cell has content")) {
-        setAlertDialog({
-          title: t("error_dialog.error_merging_cells"),
-          message: t("error_dialog.error_merging_cells_content"),
-        });
+        showAlert(
+          t("error_dialog.error_merging_cells"),
+          t("error_dialog.error_merging_cells_content"),
+        );
       }
       // other failures (e.g. merging over an array formula) stay silent
     }
@@ -339,12 +385,12 @@ const Workbook = (
   // dialog; the merged-cell case is localized, the rest show the raw error.
   const showPasteError = (error: unknown) => {
     const message = `${error}`;
-    setAlertDialog({
-      title: t("error_dialog.error_paste"),
-      message: message.includes("merged cell")
+    showAlert(
+      t("error_dialog.error_paste"),
+      message.includes("merged cell")
         ? t("error_dialog.error_paste_merged")
         : message,
-    });
+    );
   };
 
   // Full-row and full-column selections can be neither merged nor unmerged.
@@ -427,13 +473,13 @@ const Workbook = (
           }),
         );
       } catch {
-        setAlertDialog({
-          title: t("error_dialog.error_deleting_cells"),
-          message: t("error_dialog.error_clipboard_paste"),
-        });
+        showAlert(
+          t("error_dialog.error_deleting_cells"),
+          t("error_dialog.error_clipboard_paste"),
+        );
       }
     }
-  }, [focusWorkbook, t]);
+  }, [focusWorkbook, showAlert, t]);
 
   const onCopyStyles = () => {
     const {
@@ -508,7 +554,7 @@ const Workbook = (
       insert();
     } catch {
       const title = t(`error_dialog.error_inserting_${what}`);
-      setAlertDialog({ title, message: title });
+      showAlert(title, title);
     }
     setRedrawId((id) => id + 1);
   };
@@ -702,10 +748,7 @@ const Workbook = (
           column + width,
         );
       } catch (e) {
-        setAlertDialog({
-          title: t("error_dialog.error_deleting_cells"),
-          message: `${e}`,
-        });
+        showAlert(t("error_dialog.error_deleting_cells"), `${e}`);
       }
       setRedrawId((id) => id + 1);
     },
@@ -1448,27 +1491,39 @@ const Workbook = (
         }}
       />
       <Alert
-        open={alertDialog !== null}
-        onClose={() => setAlertDialog(null)}
-        title={alertDialog?.title ?? ""}
-        message={alertDialog?.message ?? ""}
+        dialogKey={activeAlert?.id}
+        open={activeAlert !== null}
+        onClose={() => {
+          if (activeAlert) {
+            closeDialog(activeAlert.id);
+          }
+        }}
+        title={activeAlert?.title ?? ""}
+        message={activeAlert?.message ?? ""}
         confirmLabel={t("common.ok")}
         closeLabel={t("common.close")}
       />
       <Confirm
         dialogKey={activeBlockedHistory?.id}
         open={activeBlockedHistory !== null}
-        onClose={() => setBlockedHistory(null)}
+        onClose={() => {
+          if (activeBlockedHistory) {
+            closeDialog(activeBlockedHistory.id);
+          }
+        }}
         onConfirm={() => {
           if (!activeBlockedHistory) {
             return;
           }
           const skipped = model.skipBlockedHistory(activeBlockedHistory.error);
           if (!skipped) {
-            setAlertDialog({
-              title: t("historyConflict.keptTitle"),
-              message: t("historyConflict.keptMessage"),
-            });
+            // This alert replaces the prompt, so the prompt's own close that
+            // follows leaves it open.
+            showAlert(
+              t("historyConflict.keptTitle"),
+              t("historyConflict.keptMessage"),
+              model,
+            );
           }
           setRedrawId((id) => id + 1);
         }}

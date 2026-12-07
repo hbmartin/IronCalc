@@ -90,22 +90,39 @@ function createHistoryModel(scenario: Scenario, direction: Direction): Model {
   return model;
 }
 
+const REPLAY_FAILURE = "Replay failed in the host";
+
 function HistoryConflictHarness({
   direction,
   scenario = "autofill",
   secondReplay = "model",
   legacyModel = false,
+  failingReplay = false,
 }: {
   direction: Direction;
   scenario?: Scenario;
   secondReplay?: "model" | "workbook";
   legacyModel?: boolean;
+  failingReplay?: boolean;
 }) {
+  const replayFails = useRef(failingReplay);
   const [original] = useState(() => {
     const model = createHistoryModel(scenario, direction);
     if (legacyModel) {
       // Wasm builds before `skipBlockedHistory` cannot skip one exact entry.
       Object.defineProperty(model, "skipBlockedHistory", { value: undefined });
+    }
+    if (failingReplay) {
+      // The replay fails with an ordinary error until the host fixes it.
+      const replay = model[direction].bind(model);
+      Object.defineProperty(model, direction, {
+        value: () => {
+          if (replayFails.current) {
+            throw new Error(REPLAY_FAILURE);
+          }
+          replay();
+        },
+      });
     }
     return model;
   });
@@ -119,8 +136,49 @@ function HistoryConflictHarness({
   const model = useReplacement ? replacement : original;
   return (
     <>
-      <button type="button" onClick={() => actions.current?.[direction]()}>
+      <button
+        type="button"
+        onClick={() => {
+          try {
+            actions.current?.[direction]();
+          } catch (error) {
+            // The workbook shows this failure in its own alert.
+            if (!(error instanceof Error && error.message === REPLAY_FAILURE)) {
+              throw error;
+            }
+          }
+        }}
+      >
         Replay from host
+      </button>
+      {failingReplay && (
+        <button
+          type="button"
+          onClick={() => {
+            replayFails.current = !replayFails.current;
+          }}
+        >
+          Toggle replay failure
+        </button>
+      )}
+      <button
+        type="button"
+        onClick={() => {
+          // A failed insert opens an ordinary alert, one not about history.
+          Object.defineProperty(model, "insertColumns", {
+            configurable: true,
+            value: () => {
+              throw new Error("Insert refused by the host");
+            },
+          });
+          try {
+            actions.current?.insertColumnsLeft();
+          } finally {
+            Reflect.deleteProperty(model, "insertColumns");
+          }
+        }}
+      >
+        Show an insert error from host
       </button>
       <button type="button" onClick={() => setCanEdit((editable) => !editable)}>
         Toggle read-only
@@ -512,5 +570,290 @@ export const LegacyModelShowsConflictAlert: Story = {
     await userEvent.click(within(alert).getByRole("button", { name: "OK" }));
     await expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     await expect(canvas.getByRole("button", { name: "Undo" })).toBeEnabled();
+  },
+};
+
+export const LegacyAlertClosesAfterSuccessfulReplay: Story = {
+  args: { direction: "redo", scenario: "paste-redo", legacyModel: true },
+  globals: { locale: "en-US" },
+  play: async ({ canvas, canvasElement }) => {
+    const screen = within(canvasElement.ownerDocument.body);
+    const replay = await canvas.findByRole("button", {
+      name: "Replay from host",
+    });
+    const redo = canvas.getByRole("button", { name: "Redo" });
+
+    replay.focus();
+    await userEvent.keyboard("{Enter}");
+    const alert = await screen.findByRole("dialog", {
+      name: "A conflict blocks history replay",
+    });
+    await expect(
+      within(alert).getByRole("button", { name: "OK" }),
+    ).toHaveFocus();
+    await expect(
+      within(alert).queryByRole("button", { name: "Discard pending redos" }),
+    ).not.toBeInTheDocument();
+
+    await fireEvent.click(
+      canvas.getByRole("button", { name: "Clear the peer blocker" }),
+    );
+    await fireEvent.click(replay);
+    await waitFor(() => expect(alert).not.toBeInTheDocument());
+    await expect(replay).toHaveFocus();
+    await expect(redo).toBeEnabled();
+
+    await userEvent.keyboard("{Enter}");
+    await expect(redo).toBeDisabled();
+    await expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  },
+};
+
+export const LegacyAlertClosesWhenWorkbookContextChanges: Story = {
+  args: { direction: "redo", legacyModel: true },
+  globals: { locale: "en-US" },
+  play: async ({ canvas, canvasElement }) => {
+    const screen = within(canvasElement.ownerDocument.body);
+    const replay = await canvas.findByRole("button", {
+      name: "Replay from host",
+    });
+    const readOnly = canvas.getByRole("button", { name: "Toggle read-only" });
+    const switchWorkbook = canvas.getByRole("button", {
+      name: "Switch workbook",
+    });
+
+    for (const change of [readOnly, switchWorkbook]) {
+      replay.focus();
+      await userEvent.keyboard("{Enter}");
+      const alert = await screen.findByRole("dialog", {
+        name: "A conflict blocks history replay",
+      });
+      await expect(
+        within(alert).getByRole("button", { name: "OK" }),
+      ).toHaveFocus();
+      await fireEvent.click(change);
+      await waitFor(() => expect(alert).not.toBeInTheDocument());
+      await expect(replay).toHaveFocus();
+
+      await fireEvent.click(change);
+      await expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      await expect(canvas.getByRole("button", { name: "Redo" })).toBeEnabled();
+    }
+
+    await userEvent.keyboard("{Enter}");
+    await expect(
+      await screen.findByRole("dialog", {
+        name: "A conflict blocks history replay",
+      }),
+    ).toBeInTheDocument();
+  },
+};
+
+export const ReplayErrorClosesAfterSuccessfulReplay: Story = {
+  args: { direction: "redo", scenario: "paste-redo", failingReplay: true },
+  globals: { locale: "en-US" },
+  play: async ({ canvas, canvasElement }) => {
+    const screen = within(canvasElement.ownerDocument.body);
+    const replay = await canvas.findByRole("button", {
+      name: "Replay from host",
+    });
+    const redo = canvas.getByRole("button", { name: "Redo" });
+    await userEvent.click(
+      canvas.getByRole("button", { name: "Clear the peer blocker" }),
+    );
+
+    replay.focus();
+    await userEvent.keyboard("{Enter}");
+    const alert = await screen.findByRole("dialog", { name: "Redo" });
+    await expect(alert).toHaveTextContent(REPLAY_FAILURE);
+    await expect(
+      within(alert).getByRole("button", { name: "OK" }),
+    ).toHaveFocus();
+
+    // Once the host fixes the failure, a retry succeeds and closes the alert.
+    await fireEvent.click(
+      canvas.getByRole("button", { name: "Toggle replay failure" }),
+    );
+    await fireEvent.click(replay);
+    await waitFor(() => expect(alert).not.toBeInTheDocument());
+    await expect(replay).toHaveFocus();
+    await expect(redo).toBeEnabled();
+  },
+};
+
+export const ReplayErrorClosesWhenWorkbookContextChanges: Story = {
+  args: { direction: "redo", failingReplay: true },
+  globals: { locale: "en-US" },
+  play: async ({ canvas, canvasElement }) => {
+    const screen = within(canvasElement.ownerDocument.body);
+    const replay = await canvas.findByRole("button", {
+      name: "Replay from host",
+    });
+    const readOnly = canvas.getByRole("button", { name: "Toggle read-only" });
+    const switchWorkbook = canvas.getByRole("button", {
+      name: "Switch workbook",
+    });
+
+    for (const change of [readOnly, switchWorkbook]) {
+      replay.focus();
+      await userEvent.keyboard("{Enter}");
+      const alert = await screen.findByRole("dialog", { name: "Redo" });
+      await expect(
+        within(alert).getByRole("button", { name: "OK" }),
+      ).toHaveFocus();
+      await fireEvent.click(change);
+      await waitFor(() => expect(alert).not.toBeInTheDocument());
+      await expect(replay).toHaveFocus();
+
+      await fireEvent.click(change);
+      await expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    }
+  },
+};
+
+export const HistoryKeptClosesAfterSuccessfulReplay: Story = {
+  args: { direction: "redo", scenario: "paste-redo" },
+  globals: { locale: "en-US" },
+  play: async ({ canvas, canvasElement }) => {
+    const screen = within(canvasElement.ownerDocument.body);
+    const replay = await canvas.findByRole("button", {
+      name: "Replay from host",
+    });
+    const redo = canvas.getByRole("button", { name: "Redo" });
+
+    replay.focus();
+    await userEvent.keyboard("{Enter}");
+    const prompt = await screen.findByRole("dialog", {
+      name: "A conflict blocks history replay",
+    });
+    await fireEvent.click(
+      canvas.getByRole("button", { name: "Clear the peer blocker" }),
+    );
+    await userEvent.click(
+      within(prompt).getByRole("button", { name: "Discard pending redos" }),
+    );
+    const kept = await screen.findByRole("dialog", { name: "History kept" });
+
+    // The blocker is gone, so a retry from the host succeeds and closes the
+    // alert about the refused skip.
+    await fireEvent.click(replay);
+    await waitFor(() => expect(kept).not.toBeInTheDocument());
+    await expect(replay).toHaveFocus();
+    await expect(redo).toBeEnabled();
+  },
+};
+
+export const ConflictReplacesOpenAlert: Story = {
+  args: { direction: "redo", failingReplay: true },
+  globals: { locale: "en-US" },
+  play: async ({ canvas, canvasElement }) => {
+    const screen = within(canvasElement.ownerDocument.body);
+    const replay = await canvas.findByRole("button", {
+      name: "Replay from host",
+    });
+
+    replay.focus();
+    await userEvent.keyboard("{Enter}");
+    const alert = await screen.findByRole("dialog", { name: "Redo" });
+
+    // The retry reaches the conflict, whose prompt replaces the alert.
+    await fireEvent.click(
+      canvas.getByRole("button", { name: "Toggle replay failure" }),
+    );
+    await fireEvent.click(replay);
+    await waitFor(() => expect(alert).not.toBeInTheDocument());
+    const prompt = await screen.findByRole("dialog", {
+      name: "A conflict blocks history replay",
+    });
+    await expect(screen.getAllByRole("dialog")).toHaveLength(1);
+    await expect(
+      within(prompt).getByRole("button", { name: "Cancel" }),
+    ).toHaveFocus();
+
+    await userEvent.keyboard("{Escape}");
+    await expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    await expect(replay).toHaveFocus();
+  },
+};
+
+export const LegacyAlertRemountsForNewerConflict: Story = {
+  args: {
+    direction: "undo",
+    scenario: "paste-undo",
+    secondReplay: "workbook",
+    legacyModel: true,
+  },
+  globals: { locale: "en-US" },
+  play: async ({ canvas, canvasElement }) => {
+    const screen = within(canvasElement.ownerDocument.body);
+    const replay = await canvas.findByRole("button", {
+      name: "Replay from host",
+    });
+
+    replay.focus();
+    await userEvent.keyboard("{Enter}");
+    const first = await screen.findByRole("dialog", {
+      name: "A conflict blocks history replay",
+    });
+    await expect(
+      within(first).getByRole("button", { name: "OK" }),
+    ).toHaveFocus();
+
+    // A newer conflict mounts its own alert, which takes the focus again.
+    await fireEvent.click(
+      canvas.getByRole("button", {
+        name: "Replay a newer blocked paste from host",
+      }),
+    );
+    await waitFor(() => expect(first).not.toBeInTheDocument());
+    const second = await screen.findByRole("dialog", {
+      name: "A conflict blocks history replay",
+    });
+    await expect(second).toHaveTextContent("blocks this paste");
+    await expect(
+      within(second).getByRole("button", { name: "OK" }),
+    ).toHaveFocus();
+
+    await userEvent.click(within(second).getByRole("button", { name: "OK" }));
+    await expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    await expect(replay).toHaveFocus();
+  },
+};
+
+export const NewestDialogWins: Story = {
+  args: { direction: "undo", scenario: "paste-undo", legacyModel: true },
+  globals: { locale: "en-US" },
+  play: async ({ canvas, canvasElement }) => {
+    const screen = within(canvasElement.ownerDocument.body);
+    const replay = await canvas.findByRole("button", {
+      name: "Replay from host",
+    });
+
+    await userEvent.click(replay);
+    const conflict = await screen.findByRole("dialog", {
+      name: "A conflict blocks history replay",
+    });
+
+    // An ordinary alert opened later replaces the conflict alert.
+    await fireEvent.click(
+      canvas.getByRole("button", { name: "Show an insert error from host" }),
+    );
+    await waitFor(() => expect(conflict).not.toBeInTheDocument());
+    const insertError = await screen.findByRole("dialog", {
+      name: "Failed to insert columns",
+    });
+    await expect(screen.getAllByRole("dialog")).toHaveLength(1);
+    await userEvent.click(
+      within(insertError).getByRole("button", { name: "OK" }),
+    );
+    await expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    // The conflict was only dismissed: a retry from the host shows it again.
+    await userEvent.click(replay);
+    await expect(
+      await screen.findByRole("dialog", {
+        name: "A conflict blocks history replay",
+      }),
+    ).toHaveTextContent("blocks this paste");
   },
 };
