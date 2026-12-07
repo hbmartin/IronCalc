@@ -10,6 +10,8 @@ import { useModalKeyDown } from "./useModalKeyDown";
 
 export interface AlertProperties {
   open: boolean;
+  /** Remounts the dialog while preserving its original focus target. */
+  dialogKey?: number;
   onClose: () => void;
   title: string;
   message: ReactNode;
@@ -19,6 +21,7 @@ export interface AlertProperties {
 
 export function Alert({
   open,
+  dialogKey,
   onClose,
   title,
   message,
@@ -48,6 +51,7 @@ export function Alert({
 
   return (
     <ModalDialog
+      key={dialogKey}
       modalRef={modalRef}
       titleId={titleId}
       onClose={closeModal}
