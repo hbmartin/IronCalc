@@ -103,6 +103,11 @@ const Workbook = (
   const blockedHistoryCount = useRef(0);
   const activeBlockedHistory =
     canEdit && blockedHistory?.model === model ? blockedHistory : null;
+  // An older external WASM build cannot skip the exact failed replay.
+  const canSkipBlockedHistory = typeof model.skipBlockedHistory === "function";
+  const legacyBlockedHistory = canSkipBlockedHistory
+    ? null
+    : activeBlockedHistory;
 
   useEffect(() => {
     setBlockedHistory((pending) =>
@@ -177,6 +182,12 @@ const Workbook = (
         return t("historyConflict.genericMessage");
     }
   };
+  const visibleAlert =
+    alertDialog ??
+    (legacyBlockedHistory && {
+      title: t("historyConflict.title"),
+      message: historyConflictMessage(legacyBlockedHistory.error),
+    });
   // A blocked merge, paste or autofill history entry opens the skip dialog and
   // never throws (a wasm build that cannot skip that exact entry shows an alert
   // instead). Other failures show an alert and are rethrown when `rethrow` is
@@ -190,16 +201,9 @@ const Workbook = (
         error instanceof Error &&
         error.name === "IronCalcMergeHistoryConflict"
       ) {
-        // `@ironcalc/wasm` is external, so a host can pair this widget with an
-        // older build that has no `skipBlockedHistory`. Explain the conflict
-        // instead of offering a skip that would throw.
-        if (typeof model.skipBlockedHistory !== "function") {
-          setBlockedHistory(null);
-          setAlertDialog({
-            title: t("historyConflict.title"),
-            message: historyConflictMessage(error),
-          });
-          return;
+        if (!canSkipBlockedHistory) {
+          // The legacy conflict replaces the current alert in the same dialog.
+          setAlertDialog(null);
         }
         // Each blocked replay replaces any open prompt with its own error.
         blockedHistoryCount.current += 1;
@@ -1448,19 +1452,24 @@ const Workbook = (
         }}
       />
       <Alert
-        open={alertDialog !== null}
-        onClose={() => setAlertDialog(null)}
-        title={alertDialog?.title ?? ""}
-        message={alertDialog?.message ?? ""}
+        open={visibleAlert !== null}
+        onClose={() => {
+          setAlertDialog(null);
+          if (legacyBlockedHistory) {
+            setBlockedHistory(null);
+          }
+        }}
+        title={visibleAlert?.title ?? ""}
+        message={visibleAlert?.message ?? ""}
         confirmLabel={t("common.ok")}
         closeLabel={t("common.close")}
       />
       <Confirm
         dialogKey={activeBlockedHistory?.id}
-        open={activeBlockedHistory !== null}
+        open={canSkipBlockedHistory && activeBlockedHistory !== null}
         onClose={() => setBlockedHistory(null)}
         onConfirm={() => {
-          if (!activeBlockedHistory) {
+          if (!canSkipBlockedHistory || !activeBlockedHistory) {
             return;
           }
           const skipped = model.skipBlockedHistory(activeBlockedHistory.error);

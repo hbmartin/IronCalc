@@ -514,3 +514,79 @@ export const LegacyModelShowsConflictAlert: Story = {
     await expect(canvas.getByRole("button", { name: "Undo" })).toBeEnabled();
   },
 };
+
+export const LegacyAlertClosesAfterSuccessfulReplay: Story = {
+  args: { direction: "redo", scenario: "paste-redo", legacyModel: true },
+  globals: { locale: "en-US" },
+  play: async ({ canvas, canvasElement }) => {
+    const screen = within(canvasElement.ownerDocument.body);
+    const replay = await canvas.findByRole("button", {
+      name: "Replay from host",
+    });
+    const redo = canvas.getByRole("button", { name: "Redo" });
+
+    replay.focus();
+    await userEvent.keyboard("{Enter}");
+    const alert = await screen.findByRole("dialog", {
+      name: "A conflict blocks history replay",
+    });
+    await expect(
+      within(alert).getByRole("button", { name: "OK" }),
+    ).toHaveFocus();
+    await expect(
+      within(alert).queryByRole("button", { name: "Discard pending redos" }),
+    ).not.toBeInTheDocument();
+
+    await fireEvent.click(
+      canvas.getByRole("button", { name: "Clear the peer blocker" }),
+    );
+    await fireEvent.click(replay);
+    await waitFor(() => expect(alert).not.toBeInTheDocument());
+    await expect(replay).toHaveFocus();
+    await expect(redo).toBeEnabled();
+
+    await userEvent.keyboard("{Enter}");
+    await expect(redo).toBeDisabled();
+    await expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  },
+};
+
+export const LegacyAlertClosesWhenWorkbookContextChanges: Story = {
+  args: { direction: "redo", legacyModel: true },
+  globals: { locale: "en-US" },
+  play: async ({ canvas, canvasElement }) => {
+    const screen = within(canvasElement.ownerDocument.body);
+    const replay = await canvas.findByRole("button", {
+      name: "Replay from host",
+    });
+    const readOnly = canvas.getByRole("button", { name: "Toggle read-only" });
+    const switchWorkbook = canvas.getByRole("button", {
+      name: "Switch workbook",
+    });
+
+    for (const change of [readOnly, switchWorkbook]) {
+      replay.focus();
+      await userEvent.keyboard("{Enter}");
+      const alert = await screen.findByRole("dialog", {
+        name: "A conflict blocks history replay",
+      });
+      await expect(
+        within(alert).getByRole("button", { name: "OK" }),
+      ).toHaveFocus();
+      await fireEvent.click(change);
+      await waitFor(() => expect(alert).not.toBeInTheDocument());
+      await expect(replay).toHaveFocus();
+
+      await fireEvent.click(change);
+      await expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      await expect(canvas.getByRole("button", { name: "Redo" })).toBeEnabled();
+    }
+
+    await userEvent.keyboard("{Enter}");
+    await expect(
+      await screen.findByRole("dialog", {
+        name: "A conflict blocks history replay",
+      }),
+    ).toBeInTheDocument();
+  },
+};
