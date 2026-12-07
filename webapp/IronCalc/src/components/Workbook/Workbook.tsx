@@ -30,6 +30,7 @@ import RightDrawer, {
 import SheetTabBar from "../SheetTabBar";
 import Toolbar, { type MergeCellsOperation } from "../Toolbar/Toolbar";
 import {
+  errorMessage,
   getCellAddress,
   getEditorSize,
   getFullRangeToString,
@@ -64,37 +65,46 @@ function colorToParam(color: Color): string {
   return `[${color[0]}, ${color[1]}]`;
 }
 
-// The workbook shows one dialog at a time: a newer one replaces it. `id` keys
-// the dialog, so each one mounts fresh and closes only itself. `historyModel`
-// marks a dialog about a history replay on that model.
+// The widget shows one modal dialog at a time (see `useExclusiveModal`), and
+// the workbook keeps its own in one state: a newer one replaces it. `id` keys
+// the dialog, so each one mounts fresh and closes only itself. `model` is the
+// workbook the dialog is about.
 type WorkbookDialog =
   | {
       kind: "alert";
       id: number;
+      model: Model;
       title: string;
       message: string;
-      historyModel?: Model;
+      // About a history replay, so a later successful replay closes it
+      history: boolean;
     }
   | {
       // A blocked merge, paste or autofill entry that the model can skip
       kind: "blocked-history";
       id: number;
+      model: Model;
       direction: "undo" | "redo";
-      historyModel: Model;
       error: Error;
     };
 
-// A dialog about a history replay closes once its workbook is no longer shown
-// or no longer editable, like the replay it reports.
-function isStaleHistoryDialog(
+// Every workbook dialog reports an edit, so it closes once its workbook is no
+// longer shown or no longer editable.
+function isStaleDialog(
   dialog: WorkbookDialog,
   model: Model,
   canEdit: boolean,
 ): boolean {
-  return (
-    dialog.historyModel !== undefined &&
-    (!canEdit || dialog.historyModel !== model)
-  );
+  return !canEdit || dialog.model !== model;
+}
+
+// Whether a successful undo or redo call closes the dialog. Any call
+// supersedes the error that the skip prompt holds, so the model would refuse
+// that skip: the prompt closes. An alert about history closes once an entry
+// replays, in either direction, since that changes which entry comes next; a
+// call with nothing to replay leaves it open.
+function closesAfterReplay(dialog: WorkbookDialog, replayed: boolean): boolean {
+  return dialog.kind === "blocked-history" || (dialog.history && replayed);
 }
 
 interface WorkbookProperties {
@@ -129,23 +139,24 @@ const Workbook = (
     return dialogCount.current;
   }, []);
   const showAlert = useCallback(
-    (title: string, message: string, historyModel?: Model) => {
+    (title: string, message: string, { history = false } = {}) => {
       setDialog({
         kind: "alert",
         id: nextDialogId(),
+        model,
         title,
         message,
-        historyModel,
+        history,
       });
     },
-    [nextDialogId],
+    [model, nextDialogId],
   );
   // A newer dialog may have replaced this one already: leave that open.
   const closeDialog = (id: number) => {
     setDialog((open) => (open?.id === id ? null : open));
   };
   const activeDialog =
-    dialog && !isStaleHistoryDialog(dialog, model, canEdit) ? dialog : null;
+    dialog && !isStaleDialog(dialog, model, canEdit) ? dialog : null;
   const activeAlert = activeDialog?.kind === "alert" ? activeDialog : null;
   const activeBlockedHistory =
     activeDialog?.kind === "blocked-history" ? activeDialog : null;
@@ -154,7 +165,7 @@ const Workbook = (
 
   useEffect(() => {
     setDialog((open) =>
-      open && isStaleHistoryDialog(open, model, canEdit) ? null : open,
+      open && isStaleDialog(open, model, canEdit) ? null : open,
     );
   }, [canEdit, model]);
 
@@ -230,11 +241,14 @@ const Workbook = (
   // instead). Other failures show an alert and are rethrown when `rethrow` is
   // set so a host application calling the imperative handle learns of them.
   // Each of these dialogs replaces whatever dialog is open, and a later
-  // successful replay closes it.
+  // successful call may close it (see `closesAfterReplay`).
   const replayHistory = (direction: "undo" | "redo", rethrow: boolean) => {
+    const replayed = direction === "undo" ? model.canUndo() : model.canRedo();
     try {
       model[direction]();
-      setDialog((open) => (open?.historyModel ? null : open));
+      setDialog((open) =>
+        open && closesAfterReplay(open, replayed) ? null : open,
+      );
     } catch (error) {
       if (
         error instanceof Error &&
@@ -244,23 +258,21 @@ const Workbook = (
           setDialog({
             kind: "blocked-history",
             id: nextDialogId(),
+            model,
             direction,
-            historyModel: model,
             error,
           });
         } else {
-          showAlert(
-            t("historyConflict.title"),
-            historyConflictMessage(error),
-            model,
-          );
+          showAlert(t("historyConflict.title"), historyConflictMessage(error), {
+            history: true,
+          });
         }
         return;
       }
       showAlert(
         direction === "undo" ? t("toolbar.undo") : t("toolbar.redo"),
-        error instanceof Error ? error.message : String(error),
-        model,
+        errorMessage(error),
+        { history: true },
       );
       if (rethrow) {
         throw error;
@@ -384,7 +396,7 @@ const Workbook = (
   // A rejected paste (e.g. it would partially cover a merged cell) gets a
   // dialog; the merged-cell case is localized, the rest show the raw error.
   const showPasteError = (error: unknown) => {
-    const message = `${error}`;
+    const message = errorMessage(error);
     showAlert(
       t("error_dialog.error_paste"),
       message.includes("merged cell")
@@ -474,7 +486,7 @@ const Workbook = (
         );
       } catch {
         showAlert(
-          t("error_dialog.error_deleting_cells"),
+          t("error_dialog.error_paste"),
           t("error_dialog.error_clipboard_paste"),
         );
       }
@@ -748,7 +760,7 @@ const Workbook = (
           column + width,
         );
       } catch (e) {
-        showAlert(t("error_dialog.error_deleting_cells"), `${e}`);
+        showAlert(t("error_dialog.error_deleting_cells"), errorMessage(e));
       }
       setRedrawId((id) => id + 1);
     },
@@ -1425,7 +1437,7 @@ const Workbook = (
             setRedrawId((id) => id + 1);
             return { nameError: "" };
           } catch (e) {
-            return { nameError: e instanceof Error ? e.message : String(e) };
+            return { nameError: errorMessage(e) };
           }
         }}
         onUpdateNamedStyle={(originalName, payload): SaveError => {
@@ -1439,7 +1451,7 @@ const Workbook = (
             setRedrawId((id) => id + 1);
             return { nameError: "" };
           } catch (e) {
-            return { nameError: e instanceof Error ? e.message : String(e) };
+            return { nameError: errorMessage(e) };
           }
         }}
         onDeleteNamedStyle={(name) => {
@@ -1522,7 +1534,7 @@ const Workbook = (
             showAlert(
               t("historyConflict.keptTitle"),
               t("historyConflict.keptMessage"),
-              model,
+              { history: true },
             );
           }
           setRedrawId((id) => id + 1);

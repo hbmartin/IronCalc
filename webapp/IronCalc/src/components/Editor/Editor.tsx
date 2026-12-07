@@ -52,6 +52,7 @@ import {
   getCompletion,
 } from "../FormulaHelper/formulaCompletion";
 import { Alert } from "../Modal";
+import { errorMessage } from "../util";
 import { useMenuPosition } from "../utils/useMenuPosition";
 import type { WorkbookState } from "../workbookState";
 import useKeyDown from "./useKeyDown";
@@ -396,7 +397,7 @@ const Editor = (options: EditorOptions) => {
               }
               workbookState.clearEditingCell();
               onEditEnd();
-              setFormulaError(String(error));
+              setFormulaError(errorMessage(error));
             }
           }}
           disabled={!canEdit}
