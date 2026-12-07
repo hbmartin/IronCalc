@@ -94,21 +94,12 @@ function HistoryConflictHarness({
   direction,
   scenario = "autofill",
   secondReplay = "model",
-  legacyModel = false,
 }: {
   direction: Direction;
   scenario?: Scenario;
   secondReplay?: "model" | "workbook";
-  legacyModel?: boolean;
 }) {
-  const [original] = useState(() => {
-    const model = createHistoryModel(scenario, direction);
-    if (legacyModel) {
-      // Wasm builds before `skipBlockedHistory` can only skip by direction.
-      Object.defineProperty(model, "skipBlockedHistory", { value: undefined });
-    }
-    return model;
-  });
+  const [original] = useState(() => createHistoryModel(scenario, direction));
   const [replacement] = useState(
     () => new Model("Replacement", "en", "UTC", "en"),
   );
@@ -208,7 +199,9 @@ export const BlockedRedo: Story = {
   globals: { locale: "en-US" },
   play: async ({ canvas, canvasElement }) => {
     const screen = within(canvasElement.ownerDocument.body);
-    const replay = canvas.getByRole("button", { name: "Replay from host" });
+    const replay = await canvas.findByRole("button", {
+      name: "Replay from host",
+    });
     const toggle = canvas.getByRole("button", { name: "Toggle read-only" });
     const switchWorkbook = canvas.getByRole("button", {
       name: "Switch workbook",
@@ -262,7 +255,7 @@ export const StaleUndo: Story = {
   play: async ({ canvas, canvasElement }) => {
     const screen = within(canvasElement.ownerDocument.body);
     await userEvent.click(
-      canvas.getByRole("button", { name: "Replay from host" }),
+      await canvas.findByRole("button", { name: "Replay from host" }),
     );
     const dialog = await screen.findByRole("dialog", {
       name: "Un conflicto bloquea el historial",
@@ -314,7 +307,9 @@ export const PasteUndoSupersededInModel: Story = {
   globals: { locale: "en-US" },
   play: async ({ canvas, canvasElement }) => {
     const screen = within(canvasElement.ownerDocument.body);
-    const replay = canvas.getByRole("button", { name: "Replay from host" });
+    const replay = await canvas.findByRole("button", {
+      name: "Replay from host",
+    });
     await userEvent.click(replay);
     const first = await screen.findByRole("dialog");
     await expect(first).toHaveTextContent("blocks this paste");
@@ -346,7 +341,9 @@ export const PasteUndoSupersededThroughWorkbook: Story = {
   globals: { locale: "en-US" },
   play: async ({ canvas, canvasElement }) => {
     const screen = within(canvasElement.ownerDocument.body);
-    const replay = canvas.getByRole("button", { name: "Replay from host" });
+    const replay = await canvas.findByRole("button", {
+      name: "Replay from host",
+    });
     await userEvent.click(replay);
     const first = await screen.findByRole("dialog");
     await expect(first).toHaveTextContent("blocks this paste");
@@ -368,7 +365,9 @@ export const RepeatedReplayReplacesPrompt: Story = {
   globals: { locale: "en-US" },
   play: async ({ canvas, canvasElement }) => {
     const screen = within(canvasElement.ownerDocument.body);
-    const replay = canvas.getByRole("button", { name: "Replay from host" });
+    const replay = await canvas.findByRole("button", {
+      name: "Replay from host",
+    });
     await userEvent.click(replay);
     const first = await screen.findByRole("dialog");
     // Retrying the same blocked entry asks again, and that prompt can skip it.
@@ -385,21 +384,31 @@ export const RepeatedReplayReplacesPrompt: Story = {
   },
 };
 
-export const LegacyModelSkipsByDirection: Story = {
-  args: { direction: "redo", legacyModel: true },
+export const CancelAfterReplacementsRestoresFocus: Story = {
+  args: { direction: "undo", scenario: "paste-undo" },
   globals: { locale: "en-US" },
   play: async ({ canvas, canvasElement }) => {
     const screen = within(canvasElement.ownerDocument.body);
-    const getRedo = () => canvas.getByRole("button", { name: "Redo" });
-    await userEvent.click(
-      canvas.getByRole("button", { name: "Replay from host" }),
-    );
-    const dialog = await screen.findByRole("dialog");
-    await userEvent.click(
-      within(dialog).getByRole("button", { name: "Discard pending redos" }),
-    );
-    await waitFor(() => expect(getRedo()).toBeDisabled());
+    const replay = await canvas.findByRole("button", {
+      name: "Replay from host",
+    });
+    replay.focus();
+    await userEvent.keyboard("{Enter}");
+    let dialog = await screen.findByRole("dialog");
+
+    for (let retry = 0; retry < 2; retry += 1) {
+      const previous = dialog;
+      await fireEvent.click(replay);
+      await waitFor(() => expect(previous).not.toBeInTheDocument());
+      dialog = await screen.findByRole("dialog");
+      await expect(
+        within(dialog).getByRole("button", { name: "Cancel" }),
+      ).toHaveFocus();
+    }
+
+    await userEvent.keyboard("{Escape}");
     await expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    await expect(replay).toHaveFocus();
   },
 };
 
@@ -408,7 +417,9 @@ export const PasteRedoAfterPeerClearsBlocker: Story = {
   globals: { locale: "en-US" },
   play: async ({ canvas, canvasElement }) => {
     const screen = within(canvasElement.ownerDocument.body);
-    const replay = canvas.getByRole("button", { name: "Replay from host" });
+    const replay = await canvas.findByRole("button", {
+      name: "Replay from host",
+    });
     const redo = canvas.getByRole("button", { name: "Redo" });
     await userEvent.click(replay);
     const dialog = await screen.findByRole("dialog");
@@ -436,7 +447,7 @@ export const MergeNeedsRecoveryData: Story = {
   play: async ({ canvas, canvasElement }) => {
     const screen = within(canvasElement.ownerDocument.body);
     await userEvent.click(
-      canvas.getByRole("button", { name: "Replay from host" }),
+      await canvas.findByRole("button", { name: "Replay from host" }),
     );
     const dialog = await screen.findByRole("dialog");
     await expect(dialog).toHaveTextContent(
