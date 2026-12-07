@@ -73,6 +73,7 @@ export function Prompt({
       modalRef={modalRef}
       titleId={titleId}
       onClose={closeModal}
+      onDismiss={onClose}
       onKeyDown={onKeyDown}
       className={className}
     >

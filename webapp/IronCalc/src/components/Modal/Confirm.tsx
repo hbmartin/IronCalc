@@ -37,6 +37,7 @@ export function Confirm({
 }: ConfirmProperties) {
   const modalId = useId();
   const titleId = `${modalId}-title`;
+  const descriptionId = `${modalId}-description`;
   const { modalRef, restoreFocus } = useModalFocus(open);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
   const cancelButtonRef = useRef<HTMLButtonElement>(null);
@@ -67,7 +68,9 @@ export function Confirm({
       key={dialogKey}
       modalRef={modalRef}
       titleId={titleId}
+      descriptionId={descriptionId}
       onClose={closeModal}
+      onDismiss={onClose}
       onKeyDown={onKeyDown}
     >
       <div className="ic-modal-dialog-header">
@@ -79,7 +82,7 @@ export function Confirm({
           onClick={closeModal}
         />
       </div>
-      <div className="ic-modal-dialog-body">
+      <div id={descriptionId} className="ic-modal-dialog-body">
         {typeof message === "string" ? <p>{message}</p> : message}
       </div>
       <div className="ic-modal-dialog-footer">

@@ -180,6 +180,12 @@ function HistoryConflictHarness({
       >
         Show an insert error from host
       </button>
+      <button
+        type="button"
+        onClick={() => actions.current?.openCustomNumberFormat()}
+      >
+        Open number format from host
+      </button>
       <button type="button" onClick={() => setCanEdit((editable) => !editable)}>
         Toggle read-only
       </button>
@@ -547,6 +553,10 @@ export const MergeNeedsRecoveryData: Story = {
     await expect(dialog).toHaveTextContent(
       "If you can discard the array, clear it and retry.",
     );
+    // Its message is the dialog's description, read with its name.
+    await expect(dialog).toHaveAccessibleDescription(
+      /Resync if you need to recover them/,
+    );
   },
 };
 
@@ -798,6 +808,7 @@ export const LegacyAlertRemountsForNewerConflict: Story = {
     await expect(
       within(first).getByRole("button", { name: "OK" }),
     ).toHaveFocus();
+    await expect(first).toHaveAccessibleDescription(/blocks this paste/);
 
     // A newer conflict mounts its own alert, which takes the focus again.
     await fireEvent.click(
@@ -810,6 +821,7 @@ export const LegacyAlertRemountsForNewerConflict: Story = {
       name: "A conflict blocks history replay",
     });
     await expect(second).toHaveTextContent("blocks this paste");
+    await expect(second).toHaveAccessibleDescription(/blocks this paste/);
     await expect(
       within(second).getByRole("button", { name: "OK" }),
     ).toHaveFocus();
@@ -855,5 +867,87 @@ export const NewestDialogWins: Story = {
         name: "A conflict blocks history replay",
       }),
     ).toHaveTextContent("blocks this paste");
+  },
+};
+
+export const EditErrorClosesWhenWorkbookContextChanges: Story = {
+  args: { direction: "undo" },
+  globals: { locale: "en-US" },
+  play: async ({ canvas, canvasElement }) => {
+    const screen = within(canvasElement.ownerDocument.body);
+    const insertError = await canvas.findByRole("button", {
+      name: "Show an insert error from host",
+    });
+    const readOnly = canvas.getByRole("button", { name: "Toggle read-only" });
+    const switchWorkbook = canvas.getByRole("button", {
+      name: "Switch workbook",
+    });
+
+    // An error about an edit closes with the workbook it is about, like the
+    // dialogs about a history replay.
+    for (const change of [readOnly, switchWorkbook]) {
+      insertError.focus();
+      await userEvent.keyboard("{Enter}");
+      const alert = await screen.findByRole("dialog", {
+        name: "Failed to insert columns",
+      });
+      await expect(
+        within(alert).getByRole("button", { name: "OK" }),
+      ).toHaveFocus();
+      await fireEvent.click(change);
+      await waitFor(() => expect(alert).not.toBeInTheDocument());
+      await expect(insertError).toHaveFocus();
+
+      await fireEvent.click(change);
+      await expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    }
+  },
+};
+
+export const OpeningDialogClosesOtherWidgetDialogs: Story = {
+  args: { direction: "undo", scenario: "paste-undo" },
+  globals: { locale: "en-US" },
+  play: async ({ canvas, canvasElement }) => {
+    const screen = within(canvasElement.ownerDocument.body);
+    const replay = await canvas.findByRole("button", {
+      name: "Replay from host",
+    });
+    const openNumberFormat = canvas.getByRole("button", {
+      name: "Open number format from host",
+    });
+
+    await userEvent.click(replay);
+    const prompt = await screen.findByRole("dialog", {
+      name: "A conflict blocks history replay",
+    });
+
+    // The number format picker keeps its own state, yet opening it closes the
+    // conflict prompt: the widget shows one modal dialog at a time.
+    await fireEvent.click(openNumberFormat);
+    await waitFor(() => expect(prompt).not.toBeInTheDocument());
+    const numberFormat = await screen.findByRole("dialog", {
+      name: "Custom number format",
+    });
+    await expect(screen.getAllByRole("dialog")).toHaveLength(1);
+
+    // A blocked replay from the host closes the picker in turn.
+    await fireEvent.click(replay);
+    await waitFor(() => expect(numberFormat).not.toBeInTheDocument());
+    const retried = await screen.findByRole("dialog", {
+      name: "A conflict blocks history replay",
+    });
+    await expect(screen.getAllByRole("dialog")).toHaveLength(1);
+    await expect(
+      within(retried).getByRole("button", { name: "Cancel" }),
+    ).toHaveFocus();
+
+    // The picker that had the focus is gone, so it goes back to the workbook.
+    await userEvent.keyboard("{Escape}");
+    await expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect(
+        canvasElement.querySelector(".ic-workbook-container"),
+      ).toHaveFocus(),
+    );
   },
 };
