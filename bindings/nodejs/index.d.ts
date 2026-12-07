@@ -782,11 +782,15 @@ export declare class UserModel {
   /**
    * Discards the undo entry that the last `undo` reported as blocked by a
    * merge, paste or autofill conflict, if it is still blocked. Returns whether it was discarded.
+   * It acts on the latest blocked attempt: call it after the user confirms that
+   * entry and before any further `undo` or `redo`.
    */
   skipBlockedUndo(): boolean
   /**
    * Discards the blocked redo entry and the redo entries recorded after it,
    * if it is still blocked. Returns whether it was discarded.
+   * It acts on the latest blocked attempt: call it after the user confirms that
+   * entry and before any further `undo` or `redo`.
    */
   skipBlockedRedo(): boolean
   canUndo(): boolean

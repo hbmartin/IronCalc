@@ -94,12 +94,21 @@ function HistoryConflictHarness({
   direction,
   scenario = "autofill",
   secondReplay = "model",
+  legacyModel = false,
 }: {
   direction: Direction;
   scenario?: Scenario;
   secondReplay?: "model" | "workbook";
+  legacyModel?: boolean;
 }) {
-  const [original] = useState(() => createHistoryModel(scenario, direction));
+  const [original] = useState(() => {
+    const model = createHistoryModel(scenario, direction);
+    if (legacyModel) {
+      // Wasm builds before `skipBlockedHistory` can only skip by direction.
+      Object.defineProperty(model, "skipBlockedHistory", { value: undefined });
+    }
+    return model;
+  });
   const [replacement] = useState(
     () => new Model("Replacement", "en", "UTC", "en"),
   );
@@ -280,31 +289,16 @@ export const StaleUndo: Story = {
   },
 };
 
-const playSupersededPasteUndo: NonNullable<Story["play"]> = async ({
-  canvas,
-  canvasElement,
-}) => {
-  const screen = within(canvasElement.ownerDocument.body);
-  const replay = canvas.getByRole("button", { name: "Replay from host" });
-  await userEvent.click(replay);
-  const first = await screen.findByRole("dialog");
-  await expect(first).toHaveTextContent("blocks this paste");
-  await fireEvent.click(
-    canvas.getByRole("button", {
-      name: "Replay a newer blocked paste from host",
-    }),
-  );
+// Skips the newer paste from its prompt, then checks that the first paste is
+// still pending behind the newer array write.
+async function skipNewerPaste(
+  body: HTMLElement,
+  replay: HTMLElement,
+  prompt: HTMLElement,
+) {
+  const screen = within(body);
   await userEvent.click(
-    within(first).getByRole("button", { name: "Skip undo" }),
-  );
-  const kept = await screen.findByRole("dialog", { name: "History kept" });
-  await userEvent.click(within(kept).getByRole("button", { name: "OK" }));
-
-  // The newer paste still needs its own confirmation.
-  await userEvent.click(replay);
-  const second = await screen.findByRole("dialog");
-  await userEvent.click(
-    within(second).getByRole("button", { name: "Skip undo" }),
+    within(prompt).getByRole("button", { name: "Skip undo" }),
   );
   await expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   // Undo the second array write, then confirm the first paste is still pending.
@@ -313,18 +307,100 @@ const playSupersededPasteUndo: NonNullable<Story["play"]> = async ({
   await expect(await screen.findByRole("dialog")).toHaveTextContent(
     "blocks this paste",
   );
-};
+}
 
 export const PasteUndoSupersededInModel: Story = {
   args: { direction: "undo", scenario: "paste-undo", secondReplay: "model" },
   globals: { locale: "en-US" },
-  play: playSupersededPasteUndo,
+  play: async ({ canvas, canvasElement }) => {
+    const screen = within(canvasElement.ownerDocument.body);
+    const replay = canvas.getByRole("button", { name: "Replay from host" });
+    await userEvent.click(replay);
+    const first = await screen.findByRole("dialog");
+    await expect(first).toHaveTextContent("blocks this paste");
+    // The widget cannot see a replay made on the model, so its prompt goes
+    // stale and the skip is refused.
+    await fireEvent.click(
+      canvas.getByRole("button", {
+        name: "Replay a newer blocked paste from host",
+      }),
+    );
+    await userEvent.click(
+      within(first).getByRole("button", { name: "Skip undo" }),
+    );
+    const kept = await screen.findByRole("dialog", { name: "History kept" });
+    await userEvent.click(within(kept).getByRole("button", { name: "OK" }));
+
+    // The newer paste still needs its own confirmation.
+    await userEvent.click(replay);
+    await skipNewerPaste(
+      canvasElement.ownerDocument.body,
+      replay,
+      await screen.findByRole("dialog"),
+    );
+  },
 };
 
 export const PasteUndoSupersededThroughWorkbook: Story = {
   args: { direction: "undo", scenario: "paste-undo", secondReplay: "workbook" },
   globals: { locale: "en-US" },
-  play: playSupersededPasteUndo,
+  play: async ({ canvas, canvasElement }) => {
+    const screen = within(canvasElement.ownerDocument.body);
+    const replay = canvas.getByRole("button", { name: "Replay from host" });
+    await userEvent.click(replay);
+    const first = await screen.findByRole("dialog");
+    await expect(first).toHaveTextContent("blocks this paste");
+    // A blocked replay through the widget replaces the open prompt.
+    await fireEvent.click(
+      canvas.getByRole("button", {
+        name: "Replay a newer blocked paste from host",
+      }),
+    );
+    await waitFor(() => expect(first).not.toBeInTheDocument());
+    const second = await screen.findByRole("dialog");
+    await expect(second).toHaveTextContent("blocks this paste");
+    await skipNewerPaste(canvasElement.ownerDocument.body, replay, second);
+  },
+};
+
+export const RepeatedReplayReplacesPrompt: Story = {
+  args: { direction: "undo", scenario: "paste-undo" },
+  globals: { locale: "en-US" },
+  play: async ({ canvas, canvasElement }) => {
+    const screen = within(canvasElement.ownerDocument.body);
+    const replay = canvas.getByRole("button", { name: "Replay from host" });
+    await userEvent.click(replay);
+    const first = await screen.findByRole("dialog");
+    // Retrying the same blocked entry asks again, and that prompt can skip it.
+    await fireEvent.click(replay);
+    await waitFor(() => expect(first).not.toBeInTheDocument());
+    const second = await screen.findByRole("dialog");
+    await expect(
+      within(second).getByRole("button", { name: "Cancel" }),
+    ).toHaveFocus();
+    await userEvent.click(
+      within(second).getByRole("button", { name: "Skip undo" }),
+    );
+    await expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  },
+};
+
+export const LegacyModelSkipsByDirection: Story = {
+  args: { direction: "redo", legacyModel: true },
+  globals: { locale: "en-US" },
+  play: async ({ canvas, canvasElement }) => {
+    const screen = within(canvasElement.ownerDocument.body);
+    const getRedo = () => canvas.getByRole("button", { name: "Redo" });
+    await userEvent.click(
+      canvas.getByRole("button", { name: "Replay from host" }),
+    );
+    const dialog = await screen.findByRole("dialog");
+    await userEvent.click(
+      within(dialog).getByRole("button", { name: "Discard pending redos" }),
+    );
+    await waitFor(() => expect(getRedo()).toBeDisabled());
+    await expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  },
 };
 
 export const PasteRedoAfterPeerClearsBlocker: Story = {
