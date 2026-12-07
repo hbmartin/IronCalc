@@ -1,5 +1,6 @@
-import { useEffect, useRef } from "react";
+import { useCallback, useContext, useEffect, useRef } from "react";
 import { focusTargetAfterClose } from "./modalEscape";
+import { ModalScopeContext } from "./modalScope";
 
 /**
  * Moves focus into the modal when it's open, and restores it to the previously
@@ -9,6 +10,7 @@ import { focusTargetAfterClose } from "./modalEscape";
  * parent stopped rendering it open.
  */
 export function useModalFocus(open: boolean) {
+  const scope = useContext(ModalScopeContext);
   const modalRef = useRef<HTMLDivElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const wasOpenRef = useRef(false);
@@ -22,34 +24,46 @@ export function useModalFocus(open: boolean) {
   }
   wasOpenRef.current = open;
 
+  const restoreFocus = useCallback(() => {
+    if (scope?.hasActive()) {
+      return;
+    }
+    // The modal is already detached when a parent closes it without
+    // `restoreFocus`: the workbook of the scope is the fallback then.
+    const target =
+      focusTargetAfterClose(previousFocusRef.current, modalRef.current) ??
+      scope?.getWorkbook();
+    target?.focus({ preventScroll: true });
+  }, [scope]);
+
   useEffect(() => {
     if (!open) {
       return;
     }
 
-    requestAnimationFrame(() => {
+    // A workbook dialog gets the focus target of its open request. A dialog
+    // with no request keeps what had the focus when it opened.
+    previousFocusRef.current =
+      scope?.getFocusTarget() ?? previousFocusRef.current;
+
+    const frame = requestAnimationFrame(() => {
       if (!modalRef.current?.contains(document.activeElement)) {
         modalRef.current?.focus();
       }
     });
 
     return () => {
+      cancelAnimationFrame(frame);
       // A parent can close the modal without `restoreFocus`, for instance when
       // the host replays history while the skip prompt is open. The focused
       // button goes away with the modal and the focus falls to <body>: put it
       // back. Focus that is somewhere else already stays there.
       const active = document.activeElement;
       if (!active || active === document.body) {
-        previousFocusRef.current?.focus();
+        restoreFocus();
       }
     };
-  }, [open]);
-
-  function restoreFocus(): void {
-    focusTargetAfterClose(previousFocusRef.current, modalRef.current)?.focus({
-      preventScroll: true,
-    });
-  }
+  }, [open, restoreFocus, scope]);
 
   return { modalRef, restoreFocus };
 }

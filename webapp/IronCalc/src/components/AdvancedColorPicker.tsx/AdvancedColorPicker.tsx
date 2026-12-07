@@ -14,6 +14,7 @@ type AdvancedColorPickerProps = {
   color: string;
   onAccept: (color: string) => void;
   onCancel: () => void;
+  onDismiss: () => void;
   anchorEl: RefObject<HTMLElement | null>;
   open: boolean;
 };
@@ -29,6 +30,7 @@ const AdvancedColorPicker = ({
   color,
   onAccept,
   onCancel,
+  onDismiss,
   anchorEl,
   open,
 }: AdvancedColorPickerProps) => {
@@ -114,10 +116,9 @@ const AdvancedColorPicker = ({
     };
   }, [open, anchorEl]);
 
-  // Like the modal dialogs, the panel is the only modal open in its widget.
   useExclusiveModal(
     open ? anchorEl.current?.closest(".ic-root") : null,
-    onCancel,
+    onDismiss,
   );
 
   const { onKeyDown } = useKeyDown({
