@@ -177,28 +177,9 @@ const Workbook = (
         return t("historyConflict.genericMessage");
     }
   };
-  const canSkipBlockedHistory = (direction: "undo" | "redo") =>
-    typeof model.skipBlockedHistory === "function" ||
-    typeof model[
-      direction === "undo" ? "skipBlockedUndo" : "skipBlockedRedo"
-    ] === "function";
-  const skipBlockedEntry = (blocked: {
-    direction: "undo" | "redo";
-    error: Error;
-  }) => {
-    if (typeof model.skipBlockedHistory === "function") {
-      return model.skipBlockedHistory(blocked.error);
-    }
-    // Older wasm builds cannot tie the skip to an error: they skip the entry
-    // of the model's latest blocked attempt in that direction.
-    return blocked.direction === "undo"
-      ? model.skipBlockedUndo()
-      : model.skipBlockedRedo();
-  };
   // A blocked merge, paste or autofill history entry opens the skip dialog and
-  // never throws (a wasm build that cannot skip entries shows an alert
-  // instead). Other failures show an alert, and are rethrown when `rethrow` is
-  // set so a host application calling the imperative handle learns of them.
+  // never throws. Other failures show an alert and are rethrown when `rethrow`
+  // is set so a host application calling the imperative handle learns of them.
   const replayHistory = (direction: "undo" | "redo", rethrow: boolean) => {
     try {
       model[direction]();
@@ -208,23 +189,14 @@ const Workbook = (
         error instanceof Error &&
         error.name === "IronCalcMergeHistoryConflict"
       ) {
-        if (canSkipBlockedHistory(direction)) {
-          // Each blocked replay gets its own prompt and replaces any open one:
-          // the model only skips the entry of its latest failed replay.
-          blockedHistoryCount.current += 1;
-          setBlockedHistory({
-            id: blockedHistoryCount.current,
-            direction,
-            model,
-            error,
-          });
-        } else {
-          setBlockedHistory(null);
-          setAlertDialog({
-            title: t("historyConflict.title"),
-            message: historyConflictMessage(error),
-          });
-        }
+        // Each blocked replay replaces any open prompt with its own error.
+        blockedHistoryCount.current += 1;
+        setBlockedHistory({
+          id: blockedHistoryCount.current,
+          direction,
+          model,
+          error,
+        });
         return;
       }
       setBlockedHistory(null);
@@ -1483,16 +1455,14 @@ const Workbook = (
         closeLabel={t("common.close")}
       />
       <Confirm
-        // A newer prompt remounts the dialog, so a click aimed at the one it
-        // replaces cannot confirm it, and the focus goes back to Cancel
-        key={activeBlockedHistory?.id}
+        dialogKey={activeBlockedHistory?.id}
         open={activeBlockedHistory !== null}
         onClose={() => setBlockedHistory(null)}
         onConfirm={() => {
           if (!activeBlockedHistory) {
             return;
           }
-          const skipped = skipBlockedEntry(activeBlockedHistory);
+          const skipped = model.skipBlockedHistory(activeBlockedHistory.error);
           if (!skipped) {
             setAlertDialog({
               title: t("historyConflict.keptTitle"),

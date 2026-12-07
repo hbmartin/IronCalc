@@ -10,6 +10,8 @@ import { useModalKeyDown } from "./useModalKeyDown";
 
 export interface ConfirmProperties {
   open: boolean;
+  /** Remounts the dialog while preserving its original focus target. */
+  dialogKey?: number;
   onClose: () => void;
   onConfirm: () => void;
   title: string;
@@ -23,6 +25,7 @@ export interface ConfirmProperties {
 
 export function Confirm({
   open,
+  dialogKey,
   onClose,
   onConfirm,
   title,
@@ -62,6 +65,7 @@ export function Confirm({
 
   return (
     <ModalDialog
+      key={dialogKey}
       modalRef={modalRef}
       titleId={titleId}
       onClose={closeModal}
