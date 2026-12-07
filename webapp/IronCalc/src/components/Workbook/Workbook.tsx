@@ -178,8 +178,9 @@ const Workbook = (
     }
   };
   // A blocked merge, paste or autofill history entry opens the skip dialog and
-  // never throws. Other failures show an alert and are rethrown when `rethrow`
-  // is set so a host application calling the imperative handle learns of them.
+  // never throws (a wasm build that cannot skip that exact entry shows an alert
+  // instead). Other failures show an alert and are rethrown when `rethrow` is
+  // set so a host application calling the imperative handle learns of them.
   const replayHistory = (direction: "undo" | "redo", rethrow: boolean) => {
     try {
       model[direction]();
@@ -189,6 +190,17 @@ const Workbook = (
         error instanceof Error &&
         error.name === "IronCalcMergeHistoryConflict"
       ) {
+        // `@ironcalc/wasm` is external, so a host can pair this widget with an
+        // older build that has no `skipBlockedHistory`. Explain the conflict
+        // instead of offering a skip that would throw.
+        if (typeof model.skipBlockedHistory !== "function") {
+          setBlockedHistory(null);
+          setAlertDialog({
+            title: t("historyConflict.title"),
+            message: historyConflictMessage(error),
+          });
+          return;
+        }
         // Each blocked replay replaces any open prompt with its own error.
         blockedHistoryCount.current += 1;
         setBlockedHistory({
