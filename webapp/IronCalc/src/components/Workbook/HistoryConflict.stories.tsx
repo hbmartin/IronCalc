@@ -94,12 +94,21 @@ function HistoryConflictHarness({
   direction,
   scenario = "autofill",
   secondReplay = "model",
+  legacyModel = false,
 }: {
   direction: Direction;
   scenario?: Scenario;
   secondReplay?: "model" | "workbook";
+  legacyModel?: boolean;
 }) {
-  const [original] = useState(() => createHistoryModel(scenario, direction));
+  const [original] = useState(() => {
+    const model = createHistoryModel(scenario, direction);
+    if (legacyModel) {
+      // Wasm builds before `skipBlockedHistory` cannot skip one exact entry.
+      Object.defineProperty(model, "skipBlockedHistory", { value: undefined });
+    }
+    return model;
+  });
   const [replacement] = useState(
     () => new Model("Replacement", "en", "UTC", "en"),
   );
@@ -215,9 +224,8 @@ export const BlockedRedo: Story = {
     await waitFor(() =>
       expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
     );
-    await expect(
-      canvasElement.querySelector(".ic-workbook-container"),
-    ).toHaveFocus();
+    // Closing the prompt from the host returns the focus to its opener.
+    await expect(replay).toHaveFocus();
     await userEvent.click(toggle);
     await expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     await expect(getRedo()).toBeEnabled();
@@ -441,6 +449,31 @@ export const PasteRedoAfterPeerClearsBlocker: Story = {
   },
 };
 
+export const ReplayClosingPromptRestoresFocus: Story = {
+  args: { direction: "redo", scenario: "paste-redo" },
+  globals: { locale: "en-US" },
+  play: async ({ canvas, canvasElement }) => {
+    const screen = within(canvasElement.ownerDocument.body);
+    const replay = await canvas.findByRole("button", {
+      name: "Replay from host",
+    });
+    replay.focus();
+    await userEvent.keyboard("{Enter}");
+    const dialog = await screen.findByRole("dialog");
+    await expect(
+      within(dialog).getByRole("button", { name: "Cancel" }),
+    ).toHaveFocus();
+    // Once the peer clears the blocker, a retry from the host succeeds and
+    // closes the prompt without going through its buttons.
+    await fireEvent.click(
+      canvas.getByRole("button", { name: "Clear the peer blocker" }),
+    );
+    await fireEvent.click(replay);
+    await waitFor(() => expect(dialog).not.toBeInTheDocument());
+    await expect(replay).toHaveFocus();
+  },
+};
+
 export const MergeNeedsRecoveryData: Story = {
   args: { direction: "redo", scenario: "merge-resync" },
   globals: { locale: "en-US" },
@@ -456,5 +489,28 @@ export const MergeNeedsRecoveryData: Story = {
     await expect(dialog).toHaveTextContent(
       "If you can discard the array, clear it and retry.",
     );
+  },
+};
+
+export const LegacyModelShowsConflictAlert: Story = {
+  args: { direction: "undo", scenario: "paste-undo", legacyModel: true },
+  globals: { locale: "en-US" },
+  play: async ({ canvas, canvasElement }) => {
+    const screen = within(canvasElement.ownerDocument.body);
+    await userEvent.click(
+      await canvas.findByRole("button", { name: "Replay from host" }),
+    );
+    // A build without `skipBlockedHistory` explains the conflict but cannot
+    // offer to skip the entry.
+    const alert = await screen.findByRole("dialog", {
+      name: "A conflict blocks history replay",
+    });
+    await expect(alert).toHaveTextContent("blocks this paste");
+    await expect(
+      within(alert).queryByRole("button", { name: "Skip undo" }),
+    ).not.toBeInTheDocument();
+    await userEvent.click(within(alert).getByRole("button", { name: "OK" }));
+    await expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    await expect(canvas.getByRole("button", { name: "Undo" })).toBeEnabled();
   },
 };
