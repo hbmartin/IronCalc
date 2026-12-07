@@ -1,4 +1,5 @@
-import { useEffect, useRef } from "react";
+import { useCallback, useContext, useEffect, useRef } from "react";
+import { ModalScopeContext } from "./modalScope";
 
 /**
  * Moves focus into the modal when it's open, and restores it to the previously
@@ -8,37 +9,48 @@ import { useEffect, useRef } from "react";
  * parent stopped rendering it open.
  */
 export function useModalFocus(open: boolean) {
+  const scope = useContext(ModalScopeContext);
   const modalRef = useRef<HTMLDivElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
+  const restoreFocus = useCallback(() => {
+    if (scope?.hasActive()) {
+      return;
+    }
+    const previous = previousFocusRef.current;
+    if (previous?.isConnected && previous !== document.body) {
+      previous.focus();
+    } else {
+      scope?.getWorkbook()?.focus({ preventScroll: true });
+    }
+  }, [scope]);
 
   useEffect(() => {
     if (!open) {
       return;
     }
 
-    previousFocusRef.current = document.activeElement as HTMLElement | null;
+    previousFocusRef.current = scope
+      ? scope.getFocusTarget()
+      : (document.activeElement as HTMLElement | null);
 
-    requestAnimationFrame(() => {
+    const frame = requestAnimationFrame(() => {
       if (!modalRef.current?.contains(document.activeElement)) {
         modalRef.current?.focus();
       }
     });
 
     return () => {
+      cancelAnimationFrame(frame);
       // A parent can close the modal without `restoreFocus`, for instance when
       // the host replays history while the skip prompt is open. The focused
       // button goes away with the modal and the focus falls to <body>: put it
       // back. Focus that is somewhere else already stays there.
       const active = document.activeElement;
       if (!active || active === document.body) {
-        previousFocusRef.current?.focus();
+        restoreFocus();
       }
     };
-  }, [open]);
-
-  function restoreFocus(): void {
-    previousFocusRef.current?.focus();
-  }
+  }, [open, restoreFocus, scope]);
 
   return { modalRef, restoreFocus };
 }

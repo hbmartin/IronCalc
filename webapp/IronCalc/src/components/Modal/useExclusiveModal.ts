@@ -1,11 +1,13 @@
-import { useLayoutEffect, useRef } from "react";
+import { useContext, useLayoutEffect, useRef } from "react";
+import { ModalScopeContext } from "./modalScope";
 
-// The open modal dialogs of each widget, keyed by its `.ic-root`
+// Standalone dialogs still coordinate within their portal root. Workbooks
+// claim their own dialogs at the time of the open request.
 const openModals = new WeakMap<Element, Set<() => void>>();
 
 /**
- * Keeps one modal dialog open per widget: a dialog that opens in `root`
- * dismisses the others open there, so two `aria-modal` dialogs never overlap.
+ * Keeps standalone dialogs exclusive within their portal root. Workbook
+ * dialogs use their instance's modal scope to coordinate open requests.
  * Pass `null` while the dialog is closed.
  *
  * `onDismiss` must close the dialog without moving the focus: the newer
@@ -16,13 +18,14 @@ export function useExclusiveModal(
   root: Element | null | undefined,
   onDismiss: () => void,
 ) {
+  const scope = useContext(ModalScopeContext);
   const dismissRef = useRef(onDismiss);
   useLayoutEffect(() => {
     dismissRef.current = onDismiss;
   });
 
   useLayoutEffect(() => {
-    if (!root) {
+    if (scope || !root) {
       return;
     }
     let modals = openModals.get(root);
@@ -38,5 +41,5 @@ export function useExclusiveModal(
     return () => {
       modals.delete(dismiss);
     };
-  }, [root]);
+  }, [root, scope]);
 }

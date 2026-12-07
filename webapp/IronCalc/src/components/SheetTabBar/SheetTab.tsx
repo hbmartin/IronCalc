@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import ColorPicker from "../ColorPicker/ColorPicker";
 import { isInReferenceMode } from "../Editor/util";
 import { Menu } from "../Menu/Menu";
+import { useModalState } from "../Modal/useModalState";
 import type { WorkbookState } from "../workbookState";
 import SheetDeleteModal from "./SheetDeleteModal";
 import { SheetTabMenu } from "./SheetTabMenu";
@@ -44,7 +45,11 @@ function SheetTab(props: SheetTabProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [menuAnchorPosition, setMenuAnchorPosition] = useState({ x: 0, y: 0 });
   const [colorPickerOpen, setColorPickerOpen] = useState(false);
-  const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
+  const {
+    entry: deleteDialog,
+    open: openDeleteDialog,
+    close: closeDeleteDialog,
+  } = useModalState<true>();
 
   const [isEditing, setIsEditing] = useState(false);
   const [editingName, setEditingName] = useState(name);
@@ -242,7 +247,7 @@ function SheetTab(props: SheetTabProps) {
           onOpenColorPicker={() => setColorPickerOpen(true)}
           onDuplicateSheet={props.onDuplicateSheet}
           onHideSheet={props.onHideSheet}
-          onDeleteSheet={() => setDeleteDialogOpen(true)}
+          onDeleteSheet={() => openDeleteDialog(true)}
           onMoveLeft={() => {
             const selectedIndex = model.getSelectedSheet();
             if (selectedIndex > 0) {
@@ -279,12 +284,9 @@ function SheetTab(props: SheetTabProps) {
       />
 
       <SheetDeleteModal
-        open={deleteDialogOpen}
-        onClose={() => setDeleteDialogOpen(false)}
-        onDelete={() => {
-          props.onDeleted();
-          setDeleteDialogOpen(false);
-        }}
+        open={deleteDialog !== null}
+        onClose={() => closeDeleteDialog(deleteDialog?.id)}
+        onDelete={props.onDeleted}
         sheetName={name}
       />
     </>

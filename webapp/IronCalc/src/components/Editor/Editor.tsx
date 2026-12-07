@@ -52,6 +52,7 @@ import {
   getCompletion,
 } from "../FormulaHelper/formulaCompletion";
 import { Alert } from "../Modal";
+import { useModalState } from "../Modal/useModalState";
 import { errorMessage } from "../util";
 import { useMenuPosition } from "../utils/useMenuPosition";
 import type { WorkbookState } from "../workbookState";
@@ -99,7 +100,11 @@ const Editor = (options: EditorOptions) => {
   const { t } = useTranslation();
   const [text, setText] = useState(originalText);
   const [cursor, setCursor] = useState(originalText.length);
-  const [formulaError, setFormulaError] = useState<string | null>(null);
+  const {
+    entry: formulaError,
+    open: showFormulaError,
+    close: closeFormulaError,
+  } = useModalState<string>();
   // Formula helper popup state: the highlighted row in list mode and whether
   // the user dismissed it with Escape. The popup itself is rendered via a
   // portal, to escape `overflow: hidden`.
@@ -340,10 +345,11 @@ const Editor = (options: EditorOptions) => {
   return (
     <>
       <Alert
+        dialogKey={formulaError?.id}
         open={formulaError !== null}
-        onClose={() => setFormulaError(null)}
+        onClose={() => closeFormulaError(formulaError?.id)}
         title={t("error_dialog.error_editing_formula")}
-        message={formulaError ?? undefined}
+        message={formulaError?.value}
       />
       <div
         className={`ic-editor-container${showEditor ? "" : " ic-editor-container--hidden"}${canEdit ? "" : " ic-editor-container--readonly"}`}
@@ -397,7 +403,7 @@ const Editor = (options: EditorOptions) => {
               }
               workbookState.clearEditingCell();
               onEditEnd();
-              setFormulaError(errorMessage(error));
+              showFormulaError(errorMessage(error));
             }
           }}
           disabled={!canEdit}
