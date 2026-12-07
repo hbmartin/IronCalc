@@ -86,13 +86,17 @@ Undo, redo and evaluation
 
    Discards the undo entry that the last ``undo`` reported as blocked by a
    merge, paste or autofill conflict, leaving its change applied. Returns ``False``
-   if the history has changed or the entry is no longer blocked.
+   if the history has changed or the entry is no longer blocked. It acts on
+   the latest blocked attempt: call it after the user confirms that entry and
+   before any further ``undo`` or ``redo``.
 
 .. method:: UserModel.skip_blocked_redo() -> bool
 
    Discards all pending redo entries after a merge, paste or autofill conflict,
    including later entries that depend on the blocked edit. Returns ``False``
-   if the history has changed or the entry is no longer blocked.
+   if the history has changed or the entry is no longer blocked. It acts on
+   the latest blocked attempt: call it after the user confirms that entry and
+   before any further ``undo`` or ``redo``.
 
 .. method:: UserModel.can_undo() -> bool
 .. method:: UserModel.can_redo() -> bool

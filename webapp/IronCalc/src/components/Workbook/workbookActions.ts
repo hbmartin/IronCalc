@@ -14,8 +14,9 @@ export interface WorkbookActions {
   refresh: () => void;
   /**
    * Undoes the last edit. When a merge, paste or autofill conflict blocks the
-   * entry, the widget shows recovery options. Other failures are shown to
-   * the user and rethrown, so the host can react (e.g. resync).
+   * entry, the widget shows recovery options, replacing any it was showing
+   * for an earlier blocked undo or redo. Other failures are shown to the user
+   * and rethrown, so the host can react (e.g. resync).
    */
   undo: () => void;
   /** Redoes the last undone edit; reports failures the same way as `undo`. */
