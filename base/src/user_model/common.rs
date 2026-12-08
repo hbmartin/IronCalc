@@ -1005,6 +1005,17 @@ impl<'a> UserModel<'a> {
 
     fn delete_sheet_in_display_edit(&mut self, sheet: u32) -> Result<(), String> {
         let worksheet = self.model.workbook.worksheet(sheet)?;
+        // A workbook needs a visible tab to select. The only sheet is refused
+        // by `Model::delete_sheet`, and a peer's replay of a delete is not
+        // refused here (see `delete_sheet_and_update_view`).
+        let worksheets = &self.model.workbook.worksheets;
+        let others_visible = worksheets
+            .iter()
+            .enumerate()
+            .any(|(index, ws)| index as u32 != sheet && ws.state == SheetState::Visible);
+        if worksheets.len() > 1 && !others_visible {
+            return Err("Cannot delete the last visible sheet".to_string());
+        }
         let old_data = Box::new(worksheet.clone());
         let named_functions = self
             .model
@@ -1048,6 +1059,24 @@ impl<'a> UserModel<'a> {
                     .unwrap_or_else(|| sheet.min(worksheets.len() as u32 - 1))
             }
         };
+        Ok(())
+    }
+
+    /// Updates the view after a replay inserted a sheet at `index`. A local
+    /// undo or redo selects the sheet. A peer's replay leaves this user on the
+    /// sheet they had selected, which moves one place right when the insert
+    /// is at or before it.
+    pub(super) fn update_view_after_sheet_insert(
+        &mut self,
+        index: u32,
+        external: bool,
+    ) -> Result<(), String> {
+        if !external {
+            return self.set_selected_sheet(index);
+        }
+        if self.view.sheet >= index {
+            self.view.sheet += 1;
+        }
         Ok(())
     }
 

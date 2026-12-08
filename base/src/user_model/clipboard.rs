@@ -161,6 +161,35 @@ impl<'a> UserModel<'a> {
         Ok(())
     }
 
+    /// Whether the cells that `clipboard` was copied from on `sheet` still hold
+    /// what was copied: the same content, style and link, as
+    /// [`UserModel::copy_to_clipboard`] reads them. A cell that was part of a
+    /// spilled array only needs to still be one, since its value is
+    /// recalculated and is not pasted. A cut moves its source only while this
+    /// holds.
+    pub fn clipboard_source_matches(
+        &self,
+        sheet: u32,
+        clipboard: &ClipboardData,
+    ) -> Result<bool, String> {
+        for (&row, cells) in clipboard {
+            for (&column, cell) in cells {
+                let is_spill = matches!(
+                    self.model.get_cell_structure(sheet, row, column)?,
+                    CellStructure::SpillArray { .. } | CellStructure::SpillDynamic { .. }
+                );
+                if is_spill != cell.is_spill
+                    || (!is_spill && self.get_cell_content(sheet, row, column)? != cell.text)
+                    || self.model.get_style_for_cell(sheet, row, column)? != cell.style
+                    || self.model.get_cell_link(sheet, row, column)? != cell.link
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
     /// Returns a copy of the selected area
     pub fn copy_to_clipboard(&self) -> Result<Clipboard, String> {
         let selected_area = self.get_selected_view();

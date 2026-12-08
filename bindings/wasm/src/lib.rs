@@ -1309,6 +1309,22 @@ impl Model {
             .map_err(|e| to_js_error(e.to_string()))
     }
 
+    /// Whether the cells that `clipboard` was copied from on `sheet` still hold
+    /// the copied content, style and link. A cut moves its source only while
+    /// this holds.
+    #[wasm_bindgen(js_name = "clipboardSourceMatches")]
+    pub fn clipboard_source_matches(
+        &self,
+        sheet: u32,
+        #[wasm_bindgen(unchecked_param_type = "ClipboardData")] clipboard: JsValue,
+    ) -> Result<bool, JsError> {
+        let clipboard: ClipboardData =
+            serde_wasm_bindgen::from_value(clipboard).map_err(|e| to_js_error(e.to_string()))?;
+        self.model
+            .clipboard_source_matches(sheet, &clipboard)
+            .map_err(to_js_error)
+    }
+
     #[wasm_bindgen(js_name = "pasteCsvText")]
     pub fn paste_csv_string(
         &mut self,

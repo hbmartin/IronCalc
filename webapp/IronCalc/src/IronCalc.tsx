@@ -5,6 +5,7 @@ import {
   useImperativeHandle,
   useLayoutEffect,
   useRef,
+  useState,
 } from "react";
 import { I18nextProvider } from "react-i18next";
 import Workbook from "./components/Workbook/Workbook.tsx";
@@ -36,6 +37,17 @@ const IronCalc = forwardRef<IronCalcHandle, IronCalcProperties>(
   ({ themeVariables, model, rootContainer, canEdit = true }, ref) => {
     const root = rootContainer ?? document.body;
     const workbookRef = useRef<WorkbookActions>(null);
+    // One state per model. It holds the cut range, the zoom and the cell being
+    // edited, so it must outlive a render; a new model starts with a fresh one.
+    const [view, setView] = useState(() => ({
+      model,
+      workbookState: new WorkbookState(),
+    }));
+    let { workbookState } = view;
+    if (view.model !== model) {
+      workbookState = new WorkbookState();
+      setView({ model, workbookState });
+    }
     useEffect(() => {
       if (root.classList.contains("ic-root")) {
         console.warn("rootContainer already in use:", root);
@@ -71,7 +83,7 @@ const IronCalc = forwardRef<IronCalcHandle, IronCalcProperties>(
           <Workbook
             ref={workbookRef}
             model={model}
-            workbookState={new WorkbookState()}
+            workbookState={workbookState}
             canEdit={canEdit}
           />
         </I18nextProvider>

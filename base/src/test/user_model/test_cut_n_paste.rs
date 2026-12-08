@@ -863,3 +863,74 @@ fn reenter_array_formula_over_its_own_range() {
     assert_eq!(model.get_cell_content(0, 1, 1).unwrap(), "={1,2,3}");
     assert_eq!(model.get_formatted_cell_value(0, 1, 3).unwrap(), "3");
 }
+
+#[test]
+fn clipboard_source_matches_tracks_content_style_and_link() {
+    let mut model = new_empty_user_model();
+    model.set_user_input(0, 1, 1, "=1+1").unwrap();
+    model.set_user_input(0, 2, 1, "text").unwrap();
+    model.set_selected_range(1, 1, 2, 1).unwrap();
+    let clipboard = model.copy_to_clipboard().unwrap();
+    assert_eq!(model.clipboard_source_matches(0, &clipboard.data), Ok(true));
+
+    // A change outside the copied cells does not matter.
+    model.set_user_input(0, 5, 5, "elsewhere").unwrap();
+    assert_eq!(model.clipboard_source_matches(0, &clipboard.data), Ok(true));
+
+    model.set_user_input(0, 1, 1, "=1+2").unwrap();
+    assert_eq!(
+        model.clipboard_source_matches(0, &clipboard.data),
+        Ok(false)
+    );
+    model.undo().unwrap();
+    assert_eq!(model.clipboard_source_matches(0, &clipboard.data), Ok(true));
+
+    let a2 = Area {
+        sheet: 0,
+        row: 2,
+        column: 1,
+        width: 1,
+        height: 1,
+    };
+    model
+        .update_range_style(&a2, "fill.color", "#FF0000")
+        .unwrap();
+    assert_eq!(
+        model.clipboard_source_matches(0, &clipboard.data),
+        Ok(false)
+    );
+    model.undo().unwrap();
+    assert_eq!(model.clipboard_source_matches(0, &clipboard.data), Ok(true));
+
+    let link = crate::types::Link::External {
+        target: "https://example.com".into(),
+        tooltip: None,
+    };
+    model.set_cell_link(0, 2, 1, link, Some("text")).unwrap();
+    assert_eq!(
+        model.clipboard_source_matches(0, &clipboard.data),
+        Ok(false)
+    );
+}
+
+#[test]
+fn clipboard_source_matches_ignores_recalculated_spill_values() {
+    let mut model = new_empty_user_model();
+    model.set_user_input(0, 1, 3, "1").unwrap();
+    model.set_user_input(0, 1, 1, "=SEQUENCE(3)*C1").unwrap();
+    model.set_selected_range(1, 1, 3, 1).unwrap();
+    let clipboard = model.copy_to_clipboard().unwrap();
+    assert_eq!(model.clipboard_source_matches(0, &clipboard.data), Ok(true));
+
+    // The spilled values change, the formula and the spill do not.
+    model.set_user_input(0, 1, 3, "2").unwrap();
+    assert_eq!(model.get_formatted_cell_value(0, 3, 1).unwrap(), "6");
+    assert_eq!(model.clipboard_source_matches(0, &clipboard.data), Ok(true));
+
+    // Typing over a spilled cell blocks the spill: A2 is no longer part of it.
+    model.set_user_input(0, 2, 1, "typed").unwrap();
+    assert_eq!(
+        model.clipboard_source_matches(0, &clipboard.data),
+        Ok(false)
+    );
+}
