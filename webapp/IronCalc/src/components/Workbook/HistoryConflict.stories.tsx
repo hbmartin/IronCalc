@@ -9,6 +9,7 @@ import {
   within,
 } from "storybook/test";
 import { init, Model } from "../../index";
+import { writeWorkbookClipboard } from "../clipboard";
 import { Confirm } from "../Modal";
 import { WorkbookState } from "../workbookState";
 import Workbook from "./Workbook";
@@ -1879,6 +1880,53 @@ export const RejectedCutCanBeRetried: Story = {
     await expect(model.getCellContent(0, 1, 1)).toBe("");
     await expect(model.getCellContent(0, 2, 2)).toBe("=1+1");
     await expect(model.getCellContent(0, 2, 3)).toBe("Second source cell");
+  },
+};
+
+// What another IronCalc instance writes: its copy pastes with formulas, its
+// cut pastes as values and never moves (or clears) anything.
+export const AnotherInstanceCopyKeepsFormulas: Story = {
+  args: { direction: "undo" },
+  globals: { locale: "en-US" },
+  play: async ({ mount, canvasElement }) => {
+    const source = new Model("Other workbook", "en", "UTC", "en");
+    source.setUserInput(0, 1, 1, "=1+1");
+    const model = new Model("Clipboard target", "en", "UTC", "en");
+    const actions = createRef<WorkbookActions>();
+    await mount(renderTestWorkbook(model, actions));
+    const container = await waitFor(() => workbookContainer(canvasElement));
+
+    const copy = new DataTransfer();
+    writeWorkbookClipboard(copy, source, false);
+    model.setSelectedCell(2, 1);
+    dispatchClipboard(container, "paste", copy);
+    await expect(model.getCellContent(0, 2, 1)).toBe("=1+1");
+
+    const cut = new DataTransfer();
+    writeWorkbookClipboard(cut, source, true);
+    model.setSelectedCell(3, 1);
+    dispatchClipboard(container, "paste", cut);
+    await expect(model.getCellContent(0, 3, 1)).toBe("2");
+    await expect(source.getCellContent(0, 1, 1)).toBe("=1+1");
+  },
+};
+
+export const SheetTabClickKeepsKeyboardOnGrid: Story = {
+  args: { direction: "undo" },
+  globals: { locale: "en-US" },
+  play: async ({ mount, canvas }) => {
+    const model = new Model("Sheet tab focus", "en", "UTC", "en");
+    const actions = createRef<WorkbookActions>();
+    model.newSheet();
+    model.setSelectedSheet(0);
+    await mount(renderTestWorkbook(model, actions));
+    await userEvent.click(await canvas.findByRole("tab", { name: /^Sheet2/ }));
+    await userEvent.keyboard("{ArrowDown}");
+    await expect(model.getSelectedView()).toMatchObject({
+      sheet: 1,
+      row: 2,
+      column: 1,
+    });
   },
 };
 

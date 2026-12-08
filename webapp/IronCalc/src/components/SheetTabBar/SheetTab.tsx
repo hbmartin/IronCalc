@@ -50,7 +50,7 @@ function SheetTab(props: SheetTabProps) {
     entry: deleteDialog,
     open: openDeleteDialog,
     close: closeDeleteDialog,
-  } = useModalState<{ instanceId: string; name: string; model: Model }>();
+  } = useModalState<{ instanceId: string; model: Model }>();
   const canDelete = props.canHide && props.instanceId !== undefined;
 
   useLayoutEffect(() => {
@@ -258,7 +258,7 @@ function SheetTab(props: SheetTabProps) {
           onHideSheet={props.onHideSheet}
           onDeleteSheet={() => {
             if (canDelete && props.instanceId !== undefined) {
-              openDeleteDialog({ instanceId: props.instanceId, name, model });
+              openDeleteDialog({ instanceId: props.instanceId, model });
             }
           }}
           onMoveLeft={() => {
@@ -304,7 +304,9 @@ function SheetTab(props: SheetTabProps) {
             props.onDeleted(deleteDialog.value.instanceId);
           }
         }}
-        sheetName={deleteDialog?.value.name ?? name}
+        // The tab is keyed by the sheet's instance, so its current name is
+        // the name of the sheet the dialog deletes, even after a rename.
+        sheetName={name}
       />
     </>
   );

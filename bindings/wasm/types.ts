@@ -580,6 +580,8 @@ type ClipboardData = Map<number, Map <number, ClipboardCell>>;
 
 export interface ClipboardCell {
   text: string;
+  /** Whether the cell was part of a spilled array, whose value is not pasted */
+  is_spill: boolean;
   style: CellStyle;
   /** The link attached to the cell, when present */
   link?: Link | null;
