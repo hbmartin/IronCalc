@@ -512,7 +512,8 @@ impl<'a> UserModel<'a> {
 
     /// The local clipboard data for a portable copy, or `None` if the copy is
     /// malformed: invalid bounds or merges, non-finite numbers, repeated cells,
-    /// or cells that do not cover its range.
+    /// content in cells covered by a merge, or cells that do not cover its
+    /// range. Links on covered cells are dropped.
     fn portable_clipboard_data(
         &self,
         range: ClipboardTuple,
@@ -558,7 +559,7 @@ impl<'a> UserModel<'a> {
         }
 
         let mut clipboard = ClipboardData::new();
-        for cell in cells {
+        for mut cell in cells {
             if !matches!(cell.value, PortableValue::Empty) || cell.link.is_some() {
                 if let Some(merge_index) = &merge_index {
                     let area = Area {
@@ -572,7 +573,14 @@ impl<'a> UserModel<'a> {
                         let merge = &merges[index];
                         (cell.row, cell.column) != (merge.row, merge.column)
                     }) {
-                        return None;
+                        // A covered cell never holds content. It can hold a
+                        // link: the xlsx importer puts a ranged hyperlink on
+                        // every cell of its range, and links can be set on
+                        // covered cells. The merge clears it when pasted.
+                        if !matches!(cell.value, PortableValue::Empty) {
+                            return None;
+                        }
+                        cell.link = None;
                     }
                 }
             }

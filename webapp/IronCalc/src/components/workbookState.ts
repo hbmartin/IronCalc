@@ -69,6 +69,8 @@ type EditorMode = "accept" | "edit";
 
 // The cell that we are editing
 export interface EditingCell {
+  // The sheet's index. Sheets can move while a cell is edited (another user
+  // can move or delete them): `syncEditingCell` finds it again by instance id.
   sheet: number;
   sheetInstanceId: string | undefined;
   row: number;
@@ -194,6 +196,54 @@ export class WorkbookState {
     const sheetInstanceId =
       model.getWorksheetsProperties()[cell.sheet]?.instance_id;
     this.cell = { ...cell, sheetInstanceId };
+  }
+
+  /**
+   * Points the edited cell at its sheet's current index and returns it. If
+   * the sheet no longer exists the edit is dropped and this returns null.
+   * Without an instance id (an older WASM build) the index is kept while it
+   * still names a sheet.
+   */
+  syncEditingCell(model: Model): EditingCell | null {
+    const cell = this.cell;
+    if (!cell) {
+      return null;
+    }
+    const sheets = model.getWorksheetsProperties();
+    const sheet =
+      cell.sheetInstanceId === undefined
+        ? cell.sheet < sheets.length
+          ? cell.sheet
+          : -1
+        : sheets.findIndex(
+            (properties) => properties.instance_id === cell.sheetInstanceId,
+          );
+    if (sheet === -1) {
+      this.cell = null;
+      return null;
+    }
+    cell.sheet = sheet;
+    return cell;
+  }
+
+  /**
+   * Drops the edit in progress, as Escape does: the view returns to the
+   * edited cell's sheet, which the user may have left to pick a reference,
+   * if it is still there and visible. A hidden sheet is never left selected.
+   */
+  cancelEditingCell(model: Model) {
+    const cell = this.syncEditingCell(model);
+    this.cell = null;
+    const sheets = model.getWorksheetsProperties();
+    const selectedSheet = model.getSelectedSheet();
+    let restoreSheet =
+      cell && sheets[cell.sheet]?.state === "visible" ? cell.sheet : -1;
+    if (restoreSheet === -1 && sheets[selectedSheet]?.state !== "visible") {
+      restoreSheet = sheets.findIndex((sheet) => sheet.state === "visible");
+    }
+    if (restoreSheet !== -1 && restoreSheet !== selectedSheet) {
+      model.setSelectedSheet(restoreSheet);
+    }
   }
 
   setEditingCell(cell: EditingCell) {

@@ -218,12 +218,13 @@ const Editor = (options: EditorOptions) => {
 
     // This happens if the blur hasn't been taken care before by
     // onclick or onpointerdown events
-    // If we are editing a cell finish that
-    if (cell) {
+    // If we are editing a cell finish that, unless its sheet was deleted
+    const synced = workbookState.syncEditingCell(model);
+    if (synced) {
       model.setUserInput(
-        cell.sheet,
-        cell.row,
-        cell.column,
+        synced.sheet,
+        synced.row,
+        synced.column,
         workbookState.getEditingText(),
       );
       workbookState.clearEditingCell();
@@ -401,11 +402,7 @@ const Editor = (options: EditorOptions) => {
               onKeyDown(event);
             } catch (error) {
               // quit editing without modifying the cell
-              const cell = workbookState.getEditingCell();
-              if (cell) {
-                model.setSelectedSheet(cell.sheet);
-              }
-              workbookState.clearEditingCell();
+              workbookState.cancelEditingCell(model);
               onEditEnd();
               showFormulaError(errorMessage(error));
             }

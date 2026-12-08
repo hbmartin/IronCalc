@@ -44,8 +44,16 @@ export const useKeyDown = (
     (event: KeyboardEvent) => {
       const { key, shiftKey, altKey, ctrlKey } = event;
       const textarea = textareaRef.current;
-      const cell = workbookState.getEditingCell();
-      if (!textarea || !cell) {
+      if (!textarea || !workbookState.getEditingCell()) {
+        return;
+      }
+      // Another user can move or delete sheets while a cell is edited
+      const cell = workbookState.syncEditingCell(model);
+      if (!cell) {
+        // The edited sheet was deleted: its draft has nowhere to go
+        event.stopPropagation();
+        event.preventDefault();
+        onEditEnd();
         return;
       }
       switch (key) {
@@ -125,11 +133,7 @@ export const useKeyDown = (
         }
         case "Escape": {
           // quit editing without modifying the cell
-          const cell = workbookState.getEditingCell();
-          if (cell) {
-            model.setSelectedSheet(cell.sheet);
-          }
-          workbookState.clearEditingCell();
+          workbookState.cancelEditingCell(model);
           onEditEnd();
           return;
         }
