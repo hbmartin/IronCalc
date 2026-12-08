@@ -46,6 +46,7 @@ import Worksheet from "../Worksheet/Worksheet";
 import { LAST_COLUMN, LAST_ROW } from "../WorksheetCanvas/constants";
 import type WorksheetCanvas from "../WorksheetCanvas/worksheetCanvas";
 import {
+  canStartCellDrafts,
   type WorkbookState,
   zoomInLevel,
   zoomOutLevel,
@@ -139,10 +140,62 @@ const Workbook = (
   // Calling `setRedrawId((id) => id + 1);` forces a redraw
   // This is needed because `model` or `workbookState` can change without React being aware of it
   const setRedrawId = useState(0)[1];
+  // While a draft is open its editor owns the keyboard: focusing the workbook
+  // focuses that editor, so typing can never start another edit over it.
+  const focusEditingDraft = useCallback((): boolean => {
+    const cell = canEdit ? workbookState.syncEditingCell(model) : null;
+    if (!cell) {
+      return false;
+    }
+    const wrapper =
+      cell.focus === "cell"
+        ? "ic-worksheet-editor-wrapper"
+        : "ic-formula-bar-editor-wrapper";
+    rootRef.current
+      ?.querySelector<HTMLTextAreaElement>(`.${wrapper} textarea`)
+      ?.focus({ preventScroll: true });
+    return true;
+  }, [canEdit, model, rootRef, workbookState]);
+  const focusWorkbook = useCallback(() => {
+    const active = document.activeElement as HTMLElement | null;
+    // FIXME: Horrible HACK for now
+    // Prevents the workbook from stealing focus when the user is interacting with the color picker, border picker, advanced color picker, or a modal dialog
+    if (
+      active?.closest(
+        ".ic-color-picker, .ic-advanced-color-picker-panel, .ic-border-picker, .ic-modal-dialog",
+      )
+    ) {
+      return;
+    }
+    if (focusEditingDraft()) {
+      return;
+    }
+
+    if (rootRef.current) {
+      rootRef.current.focus({ preventScroll: true });
+      // HACK: We need to select something inside the root for onCopy to work
+      const selection = window.getSelection();
+      if (selection) {
+        selection.empty();
+        const range = new Range();
+        range.setStart(rootRef.current.firstChild as Node, 0);
+        range.setEnd(rootRef.current.firstChild as Node, 0);
+        selection.addRange(range);
+      }
+    }
+  }, [focusEditingDraft, rootRef]);
   const refreshWorkbook = useCallback(() => {
-    workbookState.syncEditingCell(model);
+    const editing = workbookState.getEditingCell() !== null;
+    if (editing && !workbookState.syncEditingCell(model)) {
+      // The edited cell is gone. An editor left with the focus would take
+      // typing that nothing commits.
+      const active = rootRef.current?.ownerDocument.activeElement;
+      if (active?.closest(".ic-editor-container")) {
+        focusWorkbook();
+      }
+    }
     setRedrawId((id) => id + 1);
-  }, [model, workbookState]);
+  }, [focusWorkbook, model, rootRef, workbookState]);
 
   const {
     entry: dialog,
@@ -246,6 +299,9 @@ const Workbook = (
   }, []);
 
   const worksheets = model.getWorksheetsProperties();
+  // An older WASM build cannot keep a draft on its cell: its cells are
+  // read-only, while the rest of the workbook stays editable.
+  const canEditCell = canEdit && canStartCellDrafts(model);
   const info = worksheets.map(
     ({ name, color, sheet_id, instance_id, state }: WorksheetProperties) => {
       return {
@@ -257,31 +313,6 @@ const Workbook = (
       };
     },
   );
-  const focusWorkbook = useCallback(() => {
-    const active = document.activeElement as HTMLElement | null;
-    // FIXME: Horrible HACK for now
-    // Prevents the workbook from stealing focus when the user is interacting with the color picker, border picker, advanced color picker, or a modal dialog
-    if (
-      active?.closest(
-        ".ic-color-picker, .ic-advanced-color-picker-panel, .ic-border-picker, .ic-modal-dialog",
-      )
-    ) {
-      return;
-    }
-
-    if (rootRef.current) {
-      rootRef.current.focus({ preventScroll: true });
-      // HACK: We need to select something inside the root for onCopy to work
-      const selection = window.getSelection();
-      if (selection) {
-        selection.empty();
-        const range = new Range();
-        range.setStart(rootRef.current.firstChild as Node, 0);
-        range.setEnd(rootRef.current.firstChild as Node, 0);
-        selection.addRange(range);
-      }
-    }
-  }, [rootRef]);
   // Turning read-only drops an edit in progress the way Escape does: the view
   // returns to the edited cell's sheet, which the user may have left to pick
   // a reference. The disabled editor loses focus, so the workbook takes it
@@ -943,6 +974,7 @@ const Workbook = (
   // the Rust backend
   const { onKeyDown } = useKeyboardNavigation({
     canEdit,
+    canEditCell,
     onCellsDeleted: (): void => {
       const {
         sheet,
@@ -973,6 +1005,10 @@ const Workbook = (
       setRedrawId((id) => id + 1);
     },
     onEditKeyPressStart: (initText: string): void => {
+      // Never start an edit over an open draft
+      if (focusEditingDraft()) {
+        return;
+      }
       const { sheet, row, column } = model.getSelectedView();
       const { width: editorWidth, height: editorHeight } = getEditorSize(
         model,
@@ -996,7 +1032,10 @@ const Workbook = (
       setRedrawId((id) => id + 1);
     },
     onCellEditStart: (): void => {
-      // User presses F2, we start editing at the edn of the text
+      // User presses F2, we start editing at the end of the text
+      if (focusEditingDraft()) {
+        return;
+      }
       const { sheet, row, column } = model.getSelectedView();
       const text = model.getCellContent(sheet, row, column);
       const { width: editorWidth, height: editorHeight } = getEditorSize(
@@ -1154,10 +1193,7 @@ const Workbook = (
       const array = arrayStructure.ArrayChild;
       return [`{${model.getCellContent(sheet, array[0], array[1])}}`, false];
     }
-    return [
-      model.getCellContent(sheet, row, column),
-      Boolean(worksheets[sheet]?.instance_id),
-    ];
+    return [model.getCellContent(sheet, row, column), true];
   };
 
   const [formulaValue, canEditFormula] = getFormulaValue();
@@ -1217,6 +1253,12 @@ const Workbook = (
       className={`ic-workbook-container${canEdit ? "" : " ic-workbook-container--readonly"}`}
       ref={rootRef}
       onKeyDown={onKeyDown}
+      onFocus={(event) => {
+        // Clicking the workbook's chrome or tabbing into it focuses the root
+        if (event.target === event.currentTarget) {
+          focusEditingDraft();
+        }
+      }}
       // biome-ignore lint/a11y/noNoninteractiveTabindex: This div needs to be focusable to handle keyboard events for the workbook
       tabIndex={0}
       onClick={(event: React.MouseEvent) => {
@@ -1351,14 +1393,16 @@ const Workbook = (
           model={model}
           workbookState={workbookState}
           openDrawer={actions.openNamedRanges}
-          canEdit={canEdit && canEditFormula}
+          canEdit={canEdit}
+          canEditCell={canEditCell && canEditFormula}
         />
         <Worksheet
           model={model}
           workbookState={workbookState}
           refresh={refreshWorkbook}
           ref={worksheetRef}
-          canEdit={canEdit && canEditFormula}
+          canEdit={canEdit}
+          canEditCell={canEditCell && canEditFormula}
           actions={actions}
           onEditLink={
             canEdit

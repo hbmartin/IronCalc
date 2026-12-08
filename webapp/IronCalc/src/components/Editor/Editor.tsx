@@ -56,6 +56,7 @@ import { useModalState } from "../Modal/useModalState";
 import { errorMessage } from "../util";
 import { useMenuPosition } from "../utils/useMenuPosition";
 import type { WorkbookState } from "../workbookState";
+import { rebaseEditorInput } from "./rebaseInput";
 import useKeyDown from "./useKeyDown";
 import getFormulaHTML from "./util";
 import "./editor.css";
@@ -105,11 +106,14 @@ const Editor = (options: EditorOptions) => {
     open: showFormulaError,
     close: closeFormulaError,
   } = useModalState<string>();
-  // Formula helper popup state: the highlighted row in list mode and whether
-  // the user dismissed it with Escape. The popup itself is rendered via a
-  // portal, to escape `overflow: hidden`.
+  // Formula helper popup state: the highlighted row in list mode and the text
+  // on which the user dismissed it with Escape. Editing the text shows it
+  // again. The popup itself is rendered via a portal, to escape
+  // `overflow: hidden`.
   const [helperSelected, setHelperSelected] = useState(0);
-  const [helperDismissed, setHelperDismissed] = useState(false);
+  const [helperDismissedText, setHelperDismissedText] = useState<string | null>(
+    null,
+  );
 
   const formulaRef = useRef<HTMLDivElement>(null);
   const maskRef = useRef<HTMLDivElement>(null);
@@ -178,12 +182,27 @@ const Editor = (options: EditorOptions) => {
     if (!canEdit || !textarea || !editing) {
       return;
     }
-    const previousReference = editing.referencedRange?.str;
+    const shownReference = editing.referencedRange?.str ?? "";
     const cell = workbookState.syncEditingCell(model);
-    if (!cell || previousReference !== cell.referencedRange?.str) {
-      // An input event can arrive before a host redraw updates the textarea.
-      onTextUpdated();
+    if (!cell) {
+      // The edited cell is gone: give the focus back to the workbook
+      onEditEnd();
       return;
+    }
+    const reference = cell.referencedRange?.str ?? "";
+    if (reference !== shownReference) {
+      // A paste, drop or input method can change the text before a host
+      // redraw shows the rebuilt reference
+      const rebased = rebaseEditorInput(
+        cell.text,
+        cell.cursorStart,
+        shownReference,
+        reference,
+        textarea.value,
+        textarea.selectionStart,
+      );
+      textarea.value = rebased.text;
+      textarea.setSelectionRange(rebased.caret, rebased.caret);
     }
     const value = textarea.value;
     if (value !== cell.text) {
@@ -209,7 +228,7 @@ const Editor = (options: EditorOptions) => {
     // Should we stop propagations?
     // event.stopPropagation();
     // event.preventDefault();
-  }, [canEdit, workbookState, model, onTextUpdated, type]);
+  }, [canEdit, workbookState, model, onEditEnd, onTextUpdated, type]);
 
   const onBlur = (event: React.FocusEvent<HTMLTextAreaElement>) => {
     // Disabling the focused textarea can blur it during the DOM commit.
@@ -269,22 +288,18 @@ const Editor = (options: EditorOptions) => {
     cell !== null &&
     cell.focus === type &&
     text.startsWith("=") &&
-    !helperDismissed;
+    helperDismissedText !== text;
   const completion = helperActive ? getCompletion(model, text, cursor) : null;
 
   const showHelper = helperAvailable && completion !== null;
 
   // Reset the highlighted row whenever the formula or caret changes (typing,
   // clicking); arrow-key navigation is preventDefaulted so it does not land
-  // here. Editing the text also clears a previous Escape dismissal.
+  // here.
   // biome-ignore lint/correctness/useExhaustiveDependencies: reset on edit/caret
   useEffect(() => {
     setHelperSelected(0);
   }, [text, cursor]);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: reset on text edit
-  useEffect(() => {
-    setHelperDismissed(false);
-  }, [text]);
 
   // Anchor the popup to the textarea, flipping above / right-aligning it when
   // it would overflow the viewport.
@@ -321,7 +336,8 @@ const Editor = (options: EditorOptions) => {
       return false;
     }
     if (event.key === "Escape") {
-      setHelperDismissed(true);
+      // The text this key acts on, even if a sync just rewrote it
+      setHelperDismissedText(event.currentTarget.value);
       event.preventDefault();
       event.stopPropagation();
       return true;
@@ -434,9 +450,11 @@ const Editor = (options: EditorOptions) => {
                 setCursor(caret);
                 onTextUpdated();
               }
+              // The helper's completion is computed from the text before a
+              // rebuilt reference. It can still be closed: Escape must not
+              // cancel the draft while it is open.
               if (
-                !referenceChanged &&
-                !synced.needsReplacementReference &&
+                (!referenceChanged || event.key === "Escape") &&
                 handleHelperKeyDown(event)
               ) {
                 return;

@@ -57,7 +57,9 @@ export interface ActiveRange {
 
 export interface ReferencedRange {
   range: SheetRange;
-  sheetInstanceId: string;
+  // A model range anchor that follows the range through sheet, row and column
+  // changes (see `syncEditingCell`)
+  rangeAnchor: number;
   str: string;
   anchorRow: number;
   anchorColumn: number;
@@ -72,10 +74,12 @@ type EditorMode = "accept" | "edit";
 // The cell that we are editing
 export interface EditingCell {
   model: Model;
-  // The sheet's index. Sheets can move while a cell is edited (another user
-  // can move or delete them): `syncEditingCell` finds it again by instance id.
+  // A model range anchor on the edited cell. Sheets, rows and columns can move
+  // while a cell is edited (another user can insert, delete or move them):
+  // `syncEditingCell` finds the cell again through it.
+  cellAnchor: number;
+  // Where the edited cell was at the last `syncEditingCell`
   sheet: number;
-  sheetInstanceId: string;
   row: number;
   column: number;
   // raw text in the editor
@@ -101,6 +105,45 @@ export const MIN_ZOOM = 10;
 export const MAX_ZOOM = 400;
 const ZOOM_STEP = 10;
 
+/**
+ * Whether a draft can be kept on its cell while sheets, rows and columns
+ * change. Older WASM builds cannot, so their cells are read-only.
+ */
+export function canStartCellDrafts(model: Model): boolean {
+  return typeof model.createRangeAnchor === "function";
+}
+
+// After the host replaced a model it may already be freed.
+function releaseRangeAnchor(model: Model, anchor: number) {
+  try {
+    model.releaseRangeAnchor(anchor);
+  } catch {
+    // Nothing to release
+  }
+}
+
+// Maps one axis of a reference onto where its anchor is now (`first` to
+// `last`). The reference keeps its direction and the end it grows from.
+function followAxis(
+  start: number,
+  end: number,
+  anchor: number,
+  first: number,
+  last: number,
+): [number, number, number] {
+  const [newStart, newEnd] = start <= end ? [first, last] : [last, first];
+  const newAnchor =
+    anchor === start
+      ? newStart
+      : anchor === end
+        ? newEnd
+        : Math.min(
+            last,
+            Math.max(first, anchor + first - Math.min(start, end)),
+          );
+  return [newStart, newEnd, newAnchor];
+}
+
 export function clampZoom(zoom: number): number {
   return Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, zoom));
 }
@@ -119,6 +162,10 @@ export class WorkbookState {
   private extendToArea: Area | null;
   private copyStyles: AreaStyles | null;
   private cell: EditingCell | null;
+  // The anchor of the edited cell's current reference. Some editing code
+  // drops the reference by setting it to null: the anchor is then released
+  // at the next `releaseStaleReferenceAnchor`.
+  private referenceAnchor: { model: Model; anchor: number } | null;
   private cutRange: CutRange | null;
   private selecting: boolean;
   private zoom: number;
@@ -129,6 +176,7 @@ export class WorkbookState {
     this.extendToArea = null;
     this.copyStyles = null;
     this.cell = null;
+    this.referenceAnchor = null;
     this.cutRange = null;
     this.selecting = false;
     this.zoom = 100;
@@ -200,60 +248,85 @@ export class WorkbookState {
     model: Model,
     cell: Omit<
       EditingCell,
-      | "model"
-      | "sheetInstanceId"
-      | "referencedRange"
-      | "needsReplacementReference"
+      "model" | "cellAnchor" | "referencedRange" | "needsReplacementReference"
     >,
   ) {
-    const sheetInstanceId =
-      model.getWorksheetsProperties()[cell.sheet]?.instance_id;
-    this.cell = sheetInstanceId
-      ? {
-          ...cell,
-          model,
-          sheetInstanceId,
-          referencedRange: null,
-          needsReplacementReference: false,
-        }
-      : null;
+    this.clearEditingCell();
+    if (!canStartCellDrafts(model)) {
+      return;
+    }
+    const { sheet, row, column } = cell;
+    let cellAnchor: number;
+    try {
+      cellAnchor = model.createRangeAnchor(sheet, row, column, row, column);
+    } catch {
+      return;
+    }
+    this.cell = {
+      ...cell,
+      model,
+      cellAnchor,
+      referencedRange: null,
+      needsReplacementReference: false,
+    };
   }
 
   /**
-   * Resolves the edited sheet and the pending reference against this model.
-   * Losing the edited sheet cancels the edit. Losing the reference leaves
-   * the draft open for the user to repair before committing it.
+   * Resolves the edited cell and the pending reference against this model.
+   * Losing the edited cell (its sheet, row or column was deleted, or the
+   * model was replaced) cancels the edit. Losing the reference leaves the
+   * draft open for the user to repair before committing it.
    */
   syncEditingCell(model: Model): EditingCell | null {
     const cell = this.cell;
     if (!cell) {
       return null;
     }
-    const sheets = model.getWorksheetsProperties();
-    const sheet = sheets.findIndex(
-      (properties) => properties.instance_id === cell.sheetInstanceId,
-    );
-    if (cell.model !== model || sheet === -1) {
+    const position =
+      cell.model === model ? model.getRangeAnchor(cell.cellAnchor) : undefined;
+    if (!position) {
       this.clearEditingCell();
       this.restoreVisibleSheet(model);
       return null;
     }
-    cell.sheet = sheet;
+    cell.sheet = position.sheet;
+    cell.row = position.row_start;
+    cell.column = position.column_start;
+    this.releaseStaleReferenceAnchor();
     const reference = cell.referencedRange;
     if (reference) {
-      const referenceSheet = sheets.findIndex(
-        (properties) => properties.instance_id === reference.sheetInstanceId,
-      );
-      if (referenceSheet === -1) {
+      const moved = model.getRangeAnchor(reference.rangeAnchor);
+      const name = moved && model.getWorksheetsProperties()[moved.sheet]?.name;
+      if (!moved || name === undefined) {
         cell.referencedRange = null;
         cell.needsReplacementReference = true;
+        this.releaseStaleReferenceAnchor();
       } else {
-        reference.range.sheet = referenceSheet;
-        reference.str = rangeToStr(
-          reference.range,
-          cell.sheet,
-          sheets[referenceSheet].name,
+        const { range } = reference;
+        const [rowStart, rowEnd, anchorRow] = followAxis(
+          range.rowStart,
+          range.rowEnd,
+          reference.anchorRow,
+          moved.row_start,
+          moved.row_end,
         );
+        const [columnStart, columnEnd, anchorColumn] = followAxis(
+          range.columnStart,
+          range.columnEnd,
+          reference.anchorColumn,
+          moved.column_start,
+          moved.column_end,
+        );
+        Object.assign(range, {
+          sheet: moved.sheet,
+          rowStart,
+          rowEnd,
+          columnStart,
+          columnEnd,
+        });
+        reference.anchorRow = anchorRow;
+        reference.anchorColumn = anchorColumn;
+        reference.str = rangeToStr(range, cell.sheet, name);
       }
     }
     return cell;
@@ -266,18 +339,48 @@ export class WorkbookState {
   ): boolean {
     const cell = this.cell;
     const sheet = cell?.model.getWorksheetsProperties()[range.sheet];
-    if (!cell || !sheet?.instance_id) {
+    if (!cell || !sheet) {
+      return false;
+    }
+    let rangeAnchor: number;
+    try {
+      rangeAnchor = cell.model.createRangeAnchor(
+        range.sheet,
+        Math.min(range.rowStart, range.rowEnd),
+        Math.min(range.columnStart, range.columnEnd),
+        Math.max(range.rowStart, range.rowEnd),
+        Math.max(range.columnStart, range.columnEnd),
+      );
+    } catch {
       return false;
     }
     cell.referencedRange = {
       range,
-      sheetInstanceId: sheet.instance_id,
+      rangeAnchor,
       str: rangeToStr(range, cell.sheet, sheet.name),
       anchorRow,
       anchorColumn,
     };
     cell.needsReplacementReference = false;
+    this.releaseStaleReferenceAnchor();
+    this.referenceAnchor = { model: cell.model, anchor: rangeAnchor };
     return true;
+  }
+
+  private releaseStaleReferenceAnchor() {
+    const tracked = this.referenceAnchor;
+    if (!tracked) {
+      return;
+    }
+    const cell = this.cell;
+    const current =
+      cell && cell.model === tracked.model
+        ? cell.referencedRange?.rangeAnchor
+        : undefined;
+    if (current !== tracked.anchor) {
+      releaseRangeAnchor(tracked.model, tracked.anchor);
+      this.referenceAnchor = null;
+    }
   }
 
   /**
@@ -312,7 +415,12 @@ export class WorkbookState {
   }
 
   clearEditingCell() {
+    const cell = this.cell;
     this.cell = null;
+    if (cell) {
+      releaseRangeAnchor(cell.model, cell.cellAnchor);
+    }
+    this.releaseStaleReferenceAnchor();
   }
 
   isCellEditorActive(): boolean {

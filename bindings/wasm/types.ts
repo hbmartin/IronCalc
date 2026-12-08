@@ -205,6 +205,16 @@ export interface WorksheetProperties {
   state: string;
 }
 
+/** Where a range anchor is now (see `Model.createRangeAnchor`). */
+export interface RangeAnchor {
+  /** The worksheet index */
+  sheet: number;
+  row_start: number;
+  row_end: number;
+  column_start: number;
+  column_end: number;
+}
+
 /**
  * A cell color value. Matches the Rust `Color` enum serialized with `#[serde(untagged)]`:
  * - `string`           → `Color::Rgb("#RRGGBB")`

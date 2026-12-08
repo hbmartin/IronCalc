@@ -37,6 +37,7 @@ use crate::{
 use crate::evaluation::{CellKey, Evaluation, FormulaCell, Seen};
 pub(crate) use crate::names::ParsedDefinedName;
 pub use crate::names::{DefinedNameEntry, NamedFunctionCheck, NamedFunctionEntry};
+use crate::range_anchors::RangeAnchors;
 use crate::{cf_types::CfCellResult, tz::Tz};
 
 #[cfg(any(test, feature = "mock_time"))]
@@ -181,6 +182,8 @@ pub struct Model<'a> {
     /// A Rust internal representation of an Excel workbook
     pub workbook: Workbook,
     pub(crate) worksheet_instances: WorksheetInstances,
+    /// Runtime ranges that follow their cells through structural edits
+    pub(crate) range_anchors: RangeAnchors,
     /// A list of parsed formulas. They are shared, not owned, so that the
     /// evaluation can hold on to the formula it is running, while the model is
     /// borrowed mutably, without copying it.
@@ -258,6 +261,10 @@ impl WorksheetInstances {
     pub(crate) fn get(&self, index: usize) -> Option<u64> {
         self.ids.get(index).copied()
     }
+
+    pub(crate) fn index_of(&self, id: u64) -> Option<usize> {
+        self.ids.iter().position(|&instance| instance == id)
+    }
 }
 
 pub(crate) enum ReplayInput<'a> {
@@ -325,6 +332,7 @@ impl<'a> Model<'a> {
         Self {
             workbook: self.workbook.clone(),
             worksheet_instances: self.worksheet_instances.clone(),
+            range_anchors: self.range_anchors.clone(),
             parsed_formulas: self.parsed_formulas.clone(),
             parsed_defined_names: self.parsed_defined_names.clone(),
             parsed_named_functions: self.parsed_named_functions.clone(),
@@ -377,6 +385,7 @@ impl<'a> Model<'a> {
         Ok(Model {
             workbook: self.workbook.clone(),
             worksheet_instances: self.worksheet_instances.clone(),
+            range_anchors: Default::default(),
             parsed_formulas: self.parsed_formulas.clone(),
             shared_formula_lookup: self.shared_formula_lookup.clone(),
             parsed_defined_names: self.parsed_defined_names.clone(),
@@ -2029,6 +2038,7 @@ impl<'a> Model<'a> {
 
         let mut model = Model {
             worksheet_instances: WorksheetInstances::new(workbook.worksheets.len()),
+            range_anchors: Default::default(),
             workbook,
             parsed_formulas,
             shared_formula_lookup: Vec::new(),

@@ -650,6 +650,41 @@ test('worksheet identities survive moves and selection follows the surviving tab
     assert.notEqual(replacement.instance_id, deleted.instance_id);
 });
 
+test('range anchors follow their cells through structural edits', () => {
+    const model = new Model('range anchors', 'en', 'UTC', 'en');
+    model.newSheet();
+    const peer = Model.fromBytes(model.toBytes(), 'en');
+    model.flushSendQueue();
+
+    const cell = model.createRangeAnchor(1, 5, 2, 5, 2);
+    const range = model.createRangeAnchor(1, 2, 1, 4, 3);
+    assert.equal(typeof cell, 'number');
+    assert.deepStrictEqual(model.getRangeAnchor(cell), {
+        sheet: 1, row_start: 5, row_end: 5, column_start: 2, column_end: 2,
+    });
+    assert.throws(() => model.createRangeAnchor(2, 1, 1, 1, 1));
+    assert.throws(() => model.createRangeAnchor(1, 2, 1, 1, 1));
+
+    // Another user inserts rows above the cell and moves its sheet
+    peer.insertRows(1, 1, 2);
+    peer.moveSheet(1, 0);
+    model.applyExternalDiffs(peer.flushSendQueue());
+    assert.deepStrictEqual(model.getRangeAnchor(cell), {
+        sheet: 0, row_start: 7, row_end: 7, column_start: 2, column_end: 2,
+    });
+
+    model.deleteRows(0, 7, 1);
+    assert.equal(model.getRangeAnchor(cell), undefined);
+    model.releaseRangeAnchor(range);
+    assert.equal(model.getRangeAnchor(range), undefined);
+    model.releaseRangeAnchor(range);
+
+    const declarations = readFileSync(new URL('../pkg-nodejs/wasm.d.ts', import.meta.url), 'utf8');
+    assert.match(declarations, /createRangeAnchor\(sheet: number, row_start: number, column_start: number, row_end: number, column_end: number\): number/);
+    assert.match(declarations, /getRangeAnchor\(anchor: number\): RangeAnchor \| undefined/);
+    assert.match(declarations, /releaseRangeAnchor\(anchor: number\): void/);
+});
+
 function portableCopy(model) {
     // Go through the JSON representation used by native clipboard events.
     return JSON.parse(JSON.stringify(model.captureWorkbookClipboard(false).portable));
