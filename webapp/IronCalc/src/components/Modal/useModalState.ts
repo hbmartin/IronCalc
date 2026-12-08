@@ -5,7 +5,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { ModalScopeContext } from "./modalScope";
+import { type ModalRequestOptions, ModalScopeContext } from "./modalScope";
 
 type OpenModal<T> = { id: number; value: T };
 
@@ -31,23 +31,26 @@ export function useModalState<T>(onDismiss?: () => void) {
     },
     [scope],
   );
+  // Returns the id of the open request, or `undefined` when a newer request
+  // replaced it before it could open.
   const open = useCallback(
-    (value: T, keepPreviousFocus = false) => {
+    (value: T, options?: ModalRequestOptions): number | undefined => {
       const id = scope
         ? scope.request((previousId) => {
             if (current.current?.id === previousId) {
               close(previousId);
               dismissRef.current?.();
             }
-          }, keepPreviousFocus)
+          }, options)
         : ++standaloneId.current;
       if (scope && !scope.isActive(id)) {
-        return;
+        return undefined;
       }
       const request = { id, value };
       // Imperative operations can open and close dialogs within one render.
       current.current = request;
       setEntry(request);
+      return id;
     },
     [close, scope],
   );

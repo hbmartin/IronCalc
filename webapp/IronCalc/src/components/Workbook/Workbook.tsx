@@ -23,6 +23,8 @@ import { useTranslation } from "react-i18next";
 import {
   CLIPBOARD_ID_SESSION_STORAGE_KEY,
   getNewClipboardId,
+  parseClipboardJson,
+  sameClipboardText,
 } from "../clipboard";
 import FormulaBar from "../FormulaBar/FormulaBar";
 import type { SaveError } from "../RightDrawer/NamedStyles/EditNamedStyle";
@@ -125,7 +127,10 @@ const Workbook = (
   const worksheetRef = useRef<{
     getCanvas: () => WorksheetCanvas | null;
   }>(null);
-  const lastClipboardJson = useRef<string | null>(null);
+  // The last copy or cut made in this workbook, with the plain text it put on
+  // the clipboard. `navigator.clipboard.read()` never returns IronCalc's JSON,
+  // so the toolbar's Paste adds it while the clipboard still holds that text.
+  const lastClipboard = useRef<{ json: string; text: string } | null>(null);
 
   // Calling `setRedrawId((id) => id + 1);` forces a redraw
   // This is needed because `model` or `workbookState` can change without React being aware of it
@@ -146,6 +151,10 @@ const Workbook = (
     if (previous) {
       modalScope?.dismissActive();
     }
+    if (previous && previous.model !== model) {
+      // The last copy's sheet and area refer to cells of the previous model.
+      lastClipboard.current = null;
+    }
   }, [canEdit, model, modalScope]);
   useLayoutEffect(
     () => () => {
@@ -160,7 +169,7 @@ const Workbook = (
         // An alert and its recovery prompt are steps in the same history action.
         const keepPreviousFocus =
           isHistoryDialog(value) && isHistoryDialog(getCurrentDialog()?.value);
-        openDialog({ ...value, model }, keepPreviousFocus);
+        openDialog({ ...value, model }, { keepPreviousFocus });
       }
     },
     [getCurrentDialog, model, openDialog],
@@ -441,23 +450,25 @@ const Workbook = (
           continue;
         }
 
+        const isJson = mimeType === "application/json";
+        const source = isJson ? parseClipboardJson(value) : null;
+        if (isJson && !source) {
+          // Another application's JSON: paste the plain text instead.
+          continue;
+        }
         try {
-          if (mimeType === "application/json") {
-            const source = JSON.parse(value);
-            const data = new Map<number, Map<number, ClipboardCell>>();
-            for (const row of Object.keys(source.sheetData)) {
-              const rowMap = new Map<number, ClipboardCell>();
-              for (const column of Object.keys(source.sheetData[row])) {
-                rowMap.set(Number(column), source.sheetData[row][column]);
-              }
-              data.set(Number(row), rowMap);
-            }
+          if (source) {
             model.pasteFromClipboard(
               source.sheet,
               source.area,
-              data,
-              source.type === "cut",
+              source.data,
+              source.cut,
             );
+            if (source.cut && lastClipboard.current?.json === value) {
+              // A cut moves its cells once: the toolbar's Paste must not
+              // move them again.
+              lastClipboard.current = null;
+            }
             setRedrawId((id) => id + 1);
           } else if (mimeType === "text/plain") {
             const {
@@ -573,8 +584,13 @@ const Workbook = (
     if (editContext.current !== context) {
       return;
     }
-    if (!data.getData("application/json") && lastClipboardJson.current) {
-      data.setData("application/json", lastClipboardJson.current);
+    const internal = lastClipboard.current;
+    if (
+      internal &&
+      !data.getData("application/json") &&
+      sameClipboardText(data.getData("text/plain"), internal.text)
+    ) {
+      data.setData("application/json", internal.json);
     }
     // Firefox drops the payload of a synthetic ClipboardEvent. Use the
     // same data handler as the native paste event.
@@ -1166,7 +1182,10 @@ const Workbook = (
           sheet,
           clipboardId,
         });
-        lastClipboardJson.current = clipboardJsonStr;
+        lastClipboard.current = {
+          json: clipboardJsonStr,
+          text: data.csv.trim(),
+        };
         event.clipboardData.setData("text/plain", data.csv.trim());
         event.clipboardData.setData("application/json", clipboardJsonStr);
         event.preventDefault();
@@ -1210,7 +1229,7 @@ const Workbook = (
           sheet,
           clipboardId,
         });
-        lastClipboardJson.current = clipboardJsonStr;
+        lastClipboard.current = { json: clipboardJsonStr, text: data.csv };
         event.clipboardData.setData("text/plain", data.csv);
         event.clipboardData.setData("application/json", clipboardJsonStr);
         workbookState.setCutRange({
@@ -1395,9 +1414,16 @@ const Workbook = (
               alert(`${e}`);
             }
           }}
-          onSheetDeleted={(): void => {
-            const selectedSheet = model.getSelectedSheet();
-            model.deleteSheet(selectedSheet);
+          onSheetDeleted={(sheetId: number): void => {
+            // The selected sheet can change while the confirmation is open,
+            // for instance when the host undoes: delete the sheet it names.
+            const index = model
+              .getWorksheetsProperties()
+              .findIndex((sheet) => sheet.sheet_id === sheetId);
+            if (index === -1) {
+              return;
+            }
+            model.deleteSheet(index);
             setRedrawId((value) => value + 1);
           }}
           onSheetDuplicated={(): void => {

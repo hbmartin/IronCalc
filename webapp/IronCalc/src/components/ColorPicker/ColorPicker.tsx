@@ -63,23 +63,26 @@ const ColorPicker = ({
   theme,
 }: ColorPickerProps) => {
   const [selectedColor, setSelectedColor] = useState<Color>(color);
-  const {
-    entry: advancedPicker,
-    open: openAdvancedPicker,
-    close: closeAdvancedPicker,
-  } = useModalState<true>(onClose);
-  const advancedId = advancedPicker?.id;
-  const isPickerOpen = advancedPicker !== null;
+  const [isPickerOpen, setPickerOpen] = useState(false);
+  const { open: requestPicker, close: releasePicker } =
+    useModalState<true>(onClose);
   const dismissPicker = () => {
-    closeAdvancedPicker(advancedId);
+    setPickerOpen(false);
     onClose();
   };
 
+  // One request covers the swatches and the advanced picker for as long as
+  // the picker is open, so a newer workbook dialog or a change of workbook
+  // closes both. The cleanup releases the request it made, which keeps
+  // StrictMode's second run from dismissing the picker.
   useLayoutEffect(() => {
     if (!open) {
-      closeAdvancedPicker(advancedId);
+      setPickerOpen(false);
+      return;
     }
-  }, [open, advancedId, closeAdvancedPicker]);
+    const id = requestPicker(true);
+    return () => releasePicker(id);
+  }, [open, requestPicker, releasePicker]);
 
   const { panelRef, position } = useAnchorPosition(
     open && !isPickerOpen,
@@ -144,7 +147,7 @@ const ColorPicker = ({
   const selectColor = (colorValue: Color) => {
     setSelectedColor(colorValue ?? FALLBACK_COLOR);
     onChange(colorValue);
-    closeAdvancedPicker(advancedId);
+    setPickerOpen(false);
   };
 
   const handleColorSelect = (colorValue: Color, displayHex: string) => {
@@ -203,7 +206,7 @@ const ColorPicker = ({
       <AdvancedColorPicker
         color={resolveColorToHex(selectedColor, theme) || FALLBACK_COLOR}
         onAccept={(hex) => handleColorSelect(hex, hex)}
-        onCancel={() => closeAdvancedPicker(advancedId)}
+        onCancel={() => setPickerOpen(false)}
         onDismiss={dismissPicker}
         anchorEl={anchorEl}
         open={true}
@@ -313,7 +316,7 @@ const ColorPicker = ({
           <button
             type="button"
             className="ic-color-picker__plus-button"
-            onClick={() => openAdvancedPicker(true)}
+            onClick={() => setPickerOpen(true)}
             title={t("color_picker.add")}
             aria-label={t("color_picker.add")}
             data-nav-row={8}
