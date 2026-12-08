@@ -21,6 +21,7 @@ import {
 import { useTranslation } from "react-i18next";
 import {
   type ClipboardInput,
+  isOwnClipboard,
   readNativeClipboard,
   readToolbarClipboard,
   type WorkbookClipboard,
@@ -268,25 +269,10 @@ const Workbook = (
   // a reference. The disabled editor loses focus, so the workbook takes it
   // back unless focus has moved outside the workbook.
   useLayoutEffect(() => {
-    const cell = workbookState.getEditingCell();
-    if (canEdit || !cell) {
+    if (canEdit || !workbookState.getEditingCell()) {
       return;
     }
-    const sheets = model.getWorksheetsProperties();
-    const selectedSheet = model.getSelectedSheet();
-    let restoreSheet = sheets.findIndex(
-      (sheet) =>
-        cell.sheetInstanceId !== undefined &&
-        sheet.instance_id === cell.sheetInstanceId &&
-        sheet.state === "visible",
-    );
-    if (restoreSheet === -1 && sheets[selectedSheet]?.state !== "visible") {
-      restoreSheet = sheets.findIndex((sheet) => sheet.state === "visible");
-    }
-    if (restoreSheet !== -1 && restoreSheet !== selectedSheet) {
-      model.setSelectedSheet(restoreSheet);
-    }
-    workbookState.clearEditingCell();
+    workbookState.cancelEditingCell(model);
     const root = rootRef.current;
     const active = root?.ownerDocument.activeElement;
     if (
@@ -494,10 +480,11 @@ const Workbook = (
   // formulas and styles too. Anything else, including a cut whose source has
   // changed, pastes as text.
   const pasteClipboardData = useCallback(
-    ({ text, marker, copy }: ClipboardInput): boolean => {
+    (input: ClipboardInput): boolean => {
+      const { text, copy } = input;
       const operation = lastClipboard.current;
       try {
-        if (operation?.model === model && marker === operation.marker) {
+        if (operation?.model === model && isOwnClipboard(input, operation)) {
           const sourceSheet = model
             .getWorksheetsProperties()
             .findIndex(
@@ -534,8 +521,13 @@ const Workbook = (
           setRedrawId((id) => id + 1);
         }
 
-        // A copy this build cannot read (false) pastes as text.
-        if (copy && model.pastePortableClipboard(copy) !== false) {
+        // A copy this build cannot read (false), or a WASM build without
+        // portable paste, pastes as text.
+        if (
+          copy &&
+          typeof model.pastePortableClipboard === "function" &&
+          model.pastePortableClipboard(copy) !== false
+        ) {
           clearPendingCut();
           setRedrawId((id) => id + 1);
           return true;
@@ -634,9 +626,14 @@ const Workbook = (
         return;
       }
       try {
+        // Only the text can be read here, which says nothing about where it
+        // came from: identical text copied elsewhere must not paste this
+        // workbook's formulas. So even the workbook's own copy pastes as its
+        // displayed values (see TextOnlyToolbarPasteUsesCurrentText).
         data = {
           text: await navigator.clipboard.readText(),
           marker: null,
+          htmlMarker: null,
           copy: null,
         };
       } catch {

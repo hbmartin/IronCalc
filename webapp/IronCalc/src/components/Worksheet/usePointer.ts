@@ -398,7 +398,9 @@ const usePointer = (options: PointerSettings): PointerEvents => {
         return;
       }
 
-      const editingCell = workbookState.getEditingCell();
+      // Another user can move or delete sheets while a cell is edited: an
+      // edit whose sheet was deleted is dropped, and the click just selects
+      const editingCell = workbookState.syncEditingCell(model);
       const cell = worksheet.getCellByCoordinates(x, y);
       if (cell) {
         if (options.canEdit && editingCell) {

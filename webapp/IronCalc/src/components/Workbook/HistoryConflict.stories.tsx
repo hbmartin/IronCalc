@@ -1855,6 +1855,33 @@ export const OlderWasmPastesPendingCutAsText: Story = {
   },
 };
 
+export const OlderWasmPastesForeignCopyAsText: Story = {
+  args: { direction: "undo" },
+  globals: { locale: "en-US" },
+  play: async ({ mount, canvasElement }) => {
+    const source = new Model("Other workbook", "en", "UTC", "en");
+    source.setUserInput(0, 1, 1, "=1+1");
+    const copy = new DataTransfer();
+    writeWorkbookClipboard(copy, source, false);
+    await expect(
+      JSON.parse(copy.getData(workbookClipboardMimeType)).copy,
+    ).toBeDefined();
+
+    const model = new Model("Older clipboard WASM", "en", "UTC", "en");
+    const actions = createRef<WorkbookActions>();
+    Object.defineProperty(model, "pastePortableClipboard", {
+      value: undefined,
+    });
+    await mount(renderTestWorkbook(model, actions));
+    const container = await waitFor(() => workbookContainer(canvasElement));
+    const screen = within(canvasElement.ownerDocument.body);
+    model.setSelectedCell(2, 1);
+    dispatchClipboard(container, "paste", copy);
+    await expect(model.getCellContent(0, 2, 1)).toBe("2");
+    await expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  },
+};
+
 function ReadOnlyEditorHarness({
   model,
   beforeReadOnly,
@@ -2038,6 +2065,97 @@ export const ReadOnlyAfterDeletingCellEditorSheet = readOnlyAfterSheetChange(
   "delete",
 );
 
+// Another user moves or deletes the sheet of the cell being edited, then the
+// user presses Enter or Escape. The draft goes to the edited sheet wherever
+// it now is, or nowhere: it never lands on the sheet that took its index.
+function editAfterSheetChange(
+  change: "move" | "delete",
+  key: "{Enter}" | "{Escape}",
+): Story {
+  return {
+    args: { direction: "undo" },
+    globals: { locale: "en-US" },
+    play: async ({ mount, canvasElement }) => {
+      const model = new Model("Edited sheet identity", "en", "UTC", "en");
+      const actions = createRef<WorkbookActions>();
+      const workbookState = new WorkbookState();
+      model.newSheet();
+      model.setUserInput(1, 1, 1, "Other sheet");
+      model.newSheet();
+      model.setUserInput(2, 1, 1, "Saved");
+      model.setSelectedSheet(2);
+      const [, other, source] = model
+        .getWorksheetsProperties()
+        .map((sheet) => sheet.instance_id);
+      await mount(
+        <div className="ic-widget" style={{ height: 480 }}>
+          <Workbook ref={actions} model={model} workbookState={workbookState} />
+        </div>,
+      );
+      const container = await waitFor(() => workbookContainer(canvasElement));
+      const screen = within(canvasElement.ownerDocument.body);
+      const editor = container.querySelector<HTMLTextAreaElement>(
+        ".ic-worksheet-editor-wrapper textarea",
+      );
+      if (!editor) {
+        throw new Error("Expected the cell editor");
+      }
+      container.focus();
+      await userEvent.keyboard("Draft");
+      await expect(editor).toHaveValue("Draft");
+      await expect(editor).toHaveFocus();
+
+      // The edited sheet was the last one: its old index now names another
+      // sheet, or no sheet at all
+      if (change === "move") {
+        model.moveSheet(2, 0);
+      } else {
+        model.deleteSheet(2);
+      }
+      actions.current?.refresh();
+      await userEvent.keyboard(key);
+
+      await waitFor(() => expect(workbookState.getEditingCell()).toBeNull());
+      await expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      const sheets = model.getWorksheetsProperties();
+      const index = (id: string | undefined) =>
+        sheets.findIndex((sheet) => sheet.instance_id === id);
+      await expect(model.getCellContent(index(other), 1, 1)).toBe(
+        "Other sheet",
+      );
+      await expect(sheets[model.getSelectedSheet()].state).toBe("visible");
+      if (change === "delete") {
+        await expect(index(source)).toBe(-1);
+        await expect(
+          sheets.map((_, sheet) => model.getCellContent(sheet, 1, 1)),
+        ).not.toContain("Draft");
+      } else if (key === "{Enter}") {
+        await expect(model.getCellContent(index(source), 1, 1)).toBe("Draft");
+      } else {
+        await expect(model.getCellContent(index(source), 1, 1)).toBe("Saved");
+        await expect(model.getSelectedSheet()).toBe(index(source));
+      }
+    },
+  };
+}
+
+export const EnterAfterMovingEditedSheet = editAfterSheetChange(
+  "move",
+  "{Enter}",
+);
+export const EscapeAfterMovingEditedSheet = editAfterSheetChange(
+  "move",
+  "{Escape}",
+);
+export const EnterAfterDeletingEditedSheet = editAfterSheetChange(
+  "delete",
+  "{Enter}",
+);
+export const EscapeAfterDeletingEditedSheet = editAfterSheetChange(
+  "delete",
+  "{Escape}",
+);
+
 export const CutRemainsBoundToItsSourceWorksheet: Story = {
   args: { direction: "undo" },
   globals: { locale: "en-US" },
@@ -2127,6 +2245,46 @@ export const CutExpiresAcrossPastePaths: Story = {
     model.setSelectedCell(6, 1);
     dispatchClipboard(container, "paste", edited);
     await expect([contents(2), contents(6)]).toEqual(["Peer edit", "2"]);
+  },
+};
+
+// A rich-text editor can keep the marker of a cut's HTML table while its user
+// edits the table: pasting it back pastes the edited text and moves nothing.
+export const EditedHtmlTableDoesNotMoveACut: Story = {
+  args: { direction: "undo" },
+  globals: { locale: "en-US" },
+  play: async ({ mount, canvasElement }) => {
+    const model = new Model("Edited clipboard table", "en", "UTC", "en");
+    const actions = createRef<WorkbookActions>();
+    model.setUserInput(0, 1, 1, "=1+1");
+    await mount(renderTestWorkbook(model, actions));
+    const container = await waitFor(() => workbookContainer(canvasElement));
+    const contents = (row: number) => model.getCellContent(0, row, 1);
+
+    const cut = dispatchClipboard(container, "cut");
+    const edited = new DataTransfer();
+    edited.setData("text/plain", "Edited elsewhere");
+    edited.setData("text/html", cut.getData("text/html"));
+    model.setSelectedCell(2, 1);
+    dispatchClipboard(container, "paste", edited);
+    await expect([contents(1), contents(2)]).toEqual([
+      "=1+1",
+      "Edited elsewhere",
+    ]);
+
+    model.setSelectedCell(1, 1);
+    const toolbarCut = dispatchClipboard(container, "cut");
+    model.setSelectedCell(3, 1);
+    await toolbarPaste(
+      actions,
+      {
+        "text/plain": "Edited again",
+        "text/html": toolbarCut.getData("text/html"),
+      },
+      () => {
+        expect([contents(1), contents(3)]).toEqual(["=1+1", "Edited again"]);
+      },
+    );
   },
 };
 
