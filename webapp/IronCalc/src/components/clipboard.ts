@@ -1,30 +1,22 @@
-import type { Clipboard, ClipboardCell, Model } from "@ironcalc/wasm";
+import type {
+  Clipboard,
+  ClipboardCutSource,
+  Model,
+  PortableClipboard,
+} from "@ironcalc/wasm";
 
+const clipboardVersion = 1;
 const markerAttribute = "data-ironcalc-clipboard-id";
 const markerPattern =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 type ClipboardArea = [number, number, number, number];
 
-/** A copy made in another IronCalc instance, read from the clipboard's JSON. */
-export type ClipboardCopy = {
-  area: ClipboardArea;
-  data: Map<number, Map<number, ClipboardCell>>;
-};
-
 /** What a paste reads from the clipboard. */
 export type ClipboardInput = {
   text: string;
-  /** The marker of an IronCalc copy or cut, or null for any other data. */
   marker: string | null;
-  /** A copy (never a cut) that some IronCalc instance put on the clipboard. */
-  copy: ClipboardCopy | null;
-  /**
-   * Only the plain text could be read. IronCalc always writes a marked HTML
-   * table, so when the other formats can be read, a missing marker means the
-   * data is not IronCalc's; here it is unknown.
-   */
-  textOnly: boolean;
+  copy: PortableClipboard | null;
 };
 
 export type WorkbookClipboard = {
@@ -33,6 +25,7 @@ export type WorkbookClipboard = {
   model: Model;
   sheetInstanceId: string;
   cut: boolean;
+  cutSource?: ClipboardCutSource;
 };
 
 /**
@@ -98,60 +91,35 @@ function markerFromPayload(payload: Record<string, unknown> | null) {
     : null;
 }
 
-/**
- * Reads the copy in IronCalc's clipboard JSON. A cut is never read: it only
- * moves cells through the live operation of the workbook that made it, and
- * older IronCalc versions wrote cuts as `type: "cut"`.
- */
 function copyFromPayload(
   payload: Record<string, unknown> | null,
-): ClipboardCopy | null {
-  if (!payload) {
-    return null;
-  }
-  const { type, ironcalcCut, area, sheetData } = payload;
+): PortableClipboard | null {
+  // Older IronCalc versions used the same JSON structure for copies and cuts.
   if (
-    type !== "copy" ||
-    ironcalcCut === true ||
-    !isArea(area) ||
-    !isObject(sheetData)
+    payload?.ironcalcClipboardVersion !== clipboardVersion ||
+    payload.ironcalcCut !== false ||
+    !markerFromPayload(payload)
   ) {
     return null;
   }
-  const data = new Map<number, Map<number, ClipboardCell>>();
-  for (const [row, cells] of Object.entries(sheetData)) {
-    if (!isObject(cells)) {
-      return null;
-    }
-    const rowMap = new Map<number, ClipboardCell>();
-    for (const [column, cell] of Object.entries(cells)) {
-      if (!isObject(cell)) {
-        return null;
-      }
-      const { text, is_spill, style, link } = cell;
-      if (typeof text !== "string" || !isObject(style)) {
-        return null;
-      }
-      // The model validates the style and the link when it pastes them.
-      rowMap.set(Number(column), {
-        text,
-        is_spill: is_spill === true,
-        style: style as unknown as ClipboardCell["style"],
-        link: isObject(link)
-          ? (link as unknown as ClipboardCell["link"])
-          : null,
-      });
-    }
-    data.set(Number(row), rowMap);
+  const copy = payload.copy;
+  if (
+    !isObject(copy) ||
+    !isArea(copy.range) ||
+    !Array.isArray(copy.cells) ||
+    !Array.isArray(copy.merges)
+  ) {
+    return null;
   }
-  return { area, data };
+  // The WASM decoder checks each cell, and the engine validates the paste area.
+  return copy as unknown as PortableClipboard;
 }
 
 export function clipboardMarkerFromJson(json: string): string | null {
   return markerFromPayload(parseJson(json));
 }
 
-export function clipboardCopyFromJson(json: string): ClipboardCopy | null {
+export function clipboardCopyFromJson(json: string): PortableClipboard | null {
   return copyFromPayload(parseJson(json));
 }
 
@@ -171,26 +139,12 @@ function clipboardMarkerFromHtml(
     : null;
 }
 
-function normalizeClipboardText(text: string): string {
-  return text.replace(/\r\n?/g, "\n").trimEnd();
-}
-
-/**
- * Whether the clipboard's plain text is the text of IronCalc's own copy or
- * cut. The system clipboard can change line endings and drop a final newline.
- * Empty text never matches: it says nothing about where it came from.
- */
-export function sameClipboardText(clipboard: string, own: string): boolean {
-  const text = normalizeClipboardText(clipboard);
-  return text !== "" && text === normalizeClipboardText(own);
-}
-
 export function readNativeClipboard(
   data: DataTransfer | null,
   document: Document,
 ): ClipboardInput {
   if (!data) {
-    return { text: "", marker: null, copy: null, textOnly: false };
+    return { text: "", marker: null, copy: null };
   }
   const payload = parseJson(data.getData("application/json"));
   return {
@@ -199,7 +153,6 @@ export function readNativeClipboard(
       markerFromPayload(payload) ??
       clipboardMarkerFromHtml(data.getData("text/html"), document),
     copy: copyFromPayload(payload),
-    textOnly: false,
   };
 }
 
@@ -211,7 +164,7 @@ export async function readToolbarClipboard(
     ({ types }) => types.includes("text/plain") || types.includes("text/html"),
   );
   if (!item) {
-    return { text: "", marker: null, copy: null, textOnly: false };
+    return { text: "", marker: null, copy: null };
   }
   const text = item.types.includes("text/plain")
     ? await (await item.getType("text/plain")).text()
@@ -225,7 +178,7 @@ export async function readToolbarClipboard(
       // Keep the text from this item if its HTML representation is unavailable.
     }
   }
-  return { text, marker, copy: null, textOnly: false };
+  return { text, marker, copy: null };
 }
 
 function escapeHtml(text: string): string {
@@ -269,7 +222,11 @@ export function writeWorkbookClipboard(
   model: Model,
   cut: boolean,
 ): WorkbookClipboard | null {
-  const data = model.copyToClipboard();
+  const capture =
+    typeof model.captureWorkbookClipboard === "function"
+      ? model.captureWorkbookClipboard(cut)
+      : null;
+  const data = capture?.clipboard ?? model.copyToClipboard();
   transfer.setData("text/plain", data.csv);
   const sheet = model.getSelectedSheet();
   const sheetInstanceId = model.getWorksheetsProperties()[sheet]?.instance_id;
@@ -278,52 +235,25 @@ export function writeWorkbookClipboard(
     return null;
   }
 
-  const sheetData = Object.fromEntries(
-    [...data.data].map(([row, cells]) => [row, Object.fromEntries(cells)]),
-  );
   transfer.setData(
     "application/json",
     JSON.stringify({
-      // Older IronCalc versions treat a cut payload as permission to clear
-      // cells in the receiving workbook. Only the live local operation can
-      // move, so a cut is written as a copy that this version does not read.
-      type: "copy",
-      ironcalcCut: cut,
-      area: data.range,
-      sheetData,
-      sheet,
+      ironcalcClipboardVersion: clipboardVersion,
       ironcalcClipboardId: marker,
+      ironcalcCut: cut,
+      copy: capture?.portable,
     }),
   );
   transfer.setData(
     "text/html",
     clipboardHtml(model, sheet, data.range, marker),
   );
-  return { data, marker, model, sheetInstanceId, cut };
-}
-
-/**
- * Whether the source of a cut still holds what was cut, so the paste can
- * move it. Builds without `clipboardSourceMatches` compare only the content,
- * leaving out spilled cells, whose values are recalculated.
- */
-export function cutSourceMatches(
-  model: Model,
-  sheet: number,
-  data: Clipboard,
-): boolean {
-  if (typeof model.clipboardSourceMatches === "function") {
-    return model.clipboardSourceMatches(sheet, data.data);
-  }
-  for (const [row, cells] of data.data) {
-    for (const [column, cell] of cells) {
-      if (
-        !cell.is_spill &&
-        model.getCellContent(sheet, row, column) !== cell.text
-      ) {
-        return false;
-      }
-    }
-  }
-  return true;
+  return {
+    data,
+    marker,
+    model,
+    sheetInstanceId,
+    cut,
+    cutSource: capture?.cut_source,
+  };
 }

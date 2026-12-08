@@ -204,7 +204,7 @@ impl<'a> UserModel<'a> {
     // (growing to swallow one merge can graze another, hence the fixpoint
     // loop). The orientation of the range is preserved: the start corner stays
     // on the same side it was.
-    fn grow_range_over_merged_cells(
+    pub(super) fn grow_range_over_merged_cells(
         &self,
         sheet: u32,
         range: [i32; 4],

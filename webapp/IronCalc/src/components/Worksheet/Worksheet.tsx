@@ -543,6 +543,7 @@ const Worksheet = forwardRef(
     } = usePointer({
       model,
       workbookState,
+      canEdit,
       refresh,
       onColumnSelected: (column: number, shift: boolean) => {
         let firstColumn = column;
