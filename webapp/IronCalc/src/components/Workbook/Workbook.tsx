@@ -24,6 +24,7 @@ import {
   cutSourceMatches,
   readNativeClipboard,
   readToolbarClipboard,
+  sameClipboardText,
   type WorkbookClipboard,
   writeWorkbookClipboard,
 } from "../clipboard";
@@ -151,24 +152,36 @@ const Workbook = (
   const editContext = useRef<{ model: Model; canEdit: boolean } | null>(null);
   useLayoutEffect(() => {
     const previous = editContext.current;
+    // A new `workbookState` object alone is not a new edit context.
+    if (previous?.model === model && previous.canEdit === canEdit) {
+      return;
+    }
     editContext.current = { model, canEdit };
     if (previous) {
       modalScope?.dismissActive();
     }
-    if (previous && previous.model !== model) {
-      lastClipboard.current = null;
-      workbookState.clearCutRange();
-    } else if (!canEdit) {
+    // A copy stays on the clipboard across a model change (it can paste into
+    // the new model), a cut does not.
+    if ((previous && previous.model !== model) || !canEdit) {
       clearPendingCut();
     }
-  }, [canEdit, clearPendingCut, model, modalScope, workbookState]);
+  }, [canEdit, clearPendingCut, model, modalScope]);
+  // The cut range lives in the state object, so a cut ends with it.
+  useLayoutEffect(
+    () => () => {
+      if (lastClipboard.current?.cut) {
+        lastClipboard.current = null;
+      }
+      workbookState.clearCutRange();
+    },
+    [workbookState],
+  );
   useLayoutEffect(
     () => () => {
       editContext.current = null;
       lastClipboard.current = null;
-      workbookState.clearCutRange();
     },
-    [workbookState],
+    [],
   );
 
   const openWorkbookDialog = useCallback(
@@ -441,11 +454,19 @@ const Workbook = (
     [showAlert, t],
   );
 
+  // The workbook's own copy or cut pastes with its formulas and styles, and
+  // a cut moves its cells. Another IronCalc instance's copy pastes with its
+  // formulas and styles too. Anything else, including a cut whose source has
+  // changed, pastes as text.
   const pasteClipboardData = useCallback(
-    ({ text, marker }: ClipboardInput): boolean => {
+    ({ text, marker, copy, textOnly }: ClipboardInput): boolean => {
       const operation = lastClipboard.current;
       try {
-        if (operation && marker === operation.marker) {
+        if (
+          operation?.model === model &&
+          (marker === operation.marker ||
+            (textOnly && sameClipboardText(text, operation.data.csv)))
+        ) {
           const sourceSheet = model
             .getWorksheetsProperties()
             .findIndex(
@@ -471,6 +492,20 @@ const Workbook = (
           clearPendingCut();
           lastClipboard.current = null;
           setRedrawId((id) => id + 1);
+        }
+
+        if (copy) {
+          // The source sheet only gives the formulas a context to be read in:
+          // the payload's sheet index belongs to the workbook it came from.
+          model.pasteFromClipboard(
+            model.getSelectedSheet(),
+            copy.area,
+            copy.data,
+            false,
+          );
+          clearPendingCut();
+          setRedrawId((id) => id + 1);
+          return true;
         }
 
         if (!text) {
@@ -566,7 +601,12 @@ const Workbook = (
         return;
       }
       try {
-        data = { text: await navigator.clipboard.readText(), marker: null };
+        data = {
+          text: await navigator.clipboard.readText(),
+          marker: null,
+          copy: null,
+          textOnly: true,
+        };
       } catch {
         if (editContext.current === context) {
           showAlert(
@@ -592,12 +632,7 @@ const Workbook = (
       return;
     }
     clearPendingCut();
-    const operation = writeWorkbookClipboard(
-      event.clipboardData,
-      model,
-      event.currentTarget.ownerDocument,
-      cut,
-    );
+    const operation = writeWorkbookClipboard(event.clipboardData, model, cut);
     lastClipboard.current = operation;
     if (operation?.cut) {
       const [rowStart, columnStart, rowEnd, columnEnd] = operation.data.range;
@@ -1308,6 +1343,12 @@ const Workbook = (
               model.unhideSheet(sheet);
             }
             model.setSelectedSheet(sheet);
+            // The tab stops its click from reaching the workbook, which would
+            // focus the grid. While a formula is edited the editor keeps the
+            // focus, to insert a reference to the selected sheet.
+            if (!workbookState.getEditingCell()) {
+              focusWorkbook();
+            }
             setRedrawId((value) => value + 1);
           }}
           onAddBlankSheet={(): void => {

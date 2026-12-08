@@ -528,7 +528,7 @@ impl<'a> UserModel<'a> {
                         .extend(named_functions.iter().cloned());
                     self.model.reset_parsed_structures();
 
-                    self.set_selected_sheet(sheet_index)?;
+                    self.update_view_after_sheet_insert(sheet_index, external)?;
                 }
                 Diff::SetColumnStyle {
                     sheet,
@@ -968,7 +968,7 @@ impl<'a> UserModel<'a> {
                 }
                 Diff::NewSheet { index, name } => {
                     self.model.insert_sheet(name, *index, None)?;
-                    self.set_selected_sheet(*index)?;
+                    self.update_view_after_sheet_insert(*index, external)?;
                 }
                 Diff::DuplicateSheet {
                     source_index,
@@ -978,7 +978,7 @@ impl<'a> UserModel<'a> {
                     // `duplicate_sheet` is deterministic given the workbook
                     // state, so re-running it reproduces the same copy.
                     self.model.duplicate_sheet(*source_index)?;
-                    self.set_selected_sheet(*new_index)?;
+                    self.update_view_after_sheet_insert(*new_index, external)?;
                 }
                 Diff::RenameSheet {
                     index,

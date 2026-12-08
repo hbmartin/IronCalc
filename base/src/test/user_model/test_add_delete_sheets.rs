@@ -194,3 +194,85 @@ fn failed_delete_keeps_selection_identity_and_history() {
         .unwrap();
     assert_eq!(peer.get_worksheets_properties().len(), 1);
 }
+
+#[test]
+fn peer_sheet_inserts_keep_the_peer_selection() {
+    let mut model = new_empty_user_model();
+    let mut peer = new_empty_user_model();
+    model.new_sheet().unwrap();
+    model.new_sheet().unwrap();
+    peer.apply_external_diffs(&model.flush_send_queue())
+        .unwrap();
+    peer.set_selected_sheet(2).unwrap();
+    let selected = peer.get_worksheet_instance_id(2);
+    assert!(selected.is_some());
+
+    // A peer duplicates a sheet before the selected one.
+    model.duplicate_sheet(0).unwrap();
+    peer.apply_external_diffs(&model.flush_send_queue())
+        .unwrap();
+    assert_eq!(peer.get_worksheets_properties().len(), 4);
+    assert_eq!(peer.get_selected_sheet(), 3);
+    assert_eq!(peer.get_worksheet_instance_id(3), selected);
+
+    // A peer adds a sheet at the end.
+    model.new_sheet().unwrap();
+    peer.apply_external_diffs(&model.flush_send_queue())
+        .unwrap();
+    assert_eq!(peer.get_selected_sheet(), 3);
+    assert_eq!(peer.get_worksheet_instance_id(3), selected);
+
+    // A peer deletes the first sheet, then restores it.
+    model.delete_sheet(0).unwrap();
+    peer.apply_external_diffs(&model.flush_send_queue())
+        .unwrap();
+    assert_eq!(peer.get_selected_sheet(), 2);
+    assert_eq!(peer.get_worksheet_instance_id(2), selected);
+    model.undo().unwrap();
+    peer.apply_external_diffs(&model.flush_send_queue())
+        .unwrap();
+    assert_eq!(peer.get_selected_sheet(), 3);
+    assert_eq!(peer.get_worksheet_instance_id(3), selected);
+
+    // The peer's redo of an add replays the insert, again without a jump.
+    model.undo().unwrap();
+    model.undo().unwrap();
+    model.redo().unwrap();
+    peer.apply_external_diffs(&model.flush_send_queue())
+        .unwrap();
+    assert_eq!(
+        peer.get_worksheet_instance_id(peer.get_selected_sheet() as usize),
+        selected
+    );
+}
+
+#[test]
+fn local_undo_of_a_delete_selects_the_restored_sheet() {
+    let mut model = new_empty_user_model();
+    model.new_sheet().unwrap();
+    model.new_sheet().unwrap();
+    model.set_selected_sheet(2).unwrap();
+    model.delete_sheet(0).unwrap();
+    model.undo().unwrap();
+    assert_eq!(model.get_selected_sheet(), 0);
+}
+
+#[test]
+fn deleting_the_last_visible_sheet_is_refused() {
+    let mut model = new_empty_user_model();
+    model.new_sheet().unwrap();
+    model.hide_sheet(1).unwrap();
+    assert_eq!(
+        model.delete_sheet(0),
+        Err("Cannot delete the last visible sheet".to_string())
+    );
+    assert_eq!(model.get_worksheets_properties().len(), 2);
+    // The refused delete left no history entry: undo reverts the hide.
+    model.undo().unwrap();
+    assert_eq!(model.get_worksheets_properties()[1].state, "visible");
+    model.redo().unwrap();
+
+    model.delete_sheet(1).unwrap();
+    assert_eq!(model.get_worksheets_properties().len(), 1);
+    assert_eq!(model.get_selected_sheet(), 0);
+}

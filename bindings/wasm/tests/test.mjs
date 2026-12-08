@@ -419,6 +419,23 @@ test('Merged cells', () => {
     assert.strictEqual(model.getFormattedCellValue(0, 3, 3), "42");
 });
 
+test('clipboardSourceMatches follows the copied cells', () => {
+    const model = new Model('Workbook1', 'en', 'UTC', 'en');
+    model.setUserInput(0, 1, 1, "=1+1");
+    model.setUserInput(0, 1, 3, "1");
+    model.setUserInput(0, 2, 1, "=SEQUENCE(2)*C1");
+    model.setSelectedRange(1, 1, 3, 1);
+    const clipboard = model.copyToClipboard();
+    assert.strictEqual(clipboard.data.get(3).get(1).is_spill, true);
+    assert.strictEqual(model.clipboardSourceMatches(0, clipboard.data), true);
+
+    // A recalculated spill value still matches; edited content does not.
+    model.setUserInput(0, 1, 3, "2");
+    assert.strictEqual(model.clipboardSourceMatches(0, clipboard.data), true);
+    model.setUserInput(0, 1, 1, "=1+2");
+    assert.strictEqual(model.clipboardSourceMatches(0, clipboard.data), false);
+});
+
 function addBlockedPasteUndo(model, row) {
     model.setUserArrayFormula(0, row, 2, 2, 1, "={1,2}");
     model.setSelectedCell(1, 2);
