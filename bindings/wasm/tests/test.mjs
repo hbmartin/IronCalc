@@ -689,15 +689,31 @@ test('foreign merges include covered blanks, replay, and reject partial footprin
     // A copy that is not usable (its merges do not fit its range, or this
     // build cannot decode a cell) pastes nothing, so the host pastes its text.
     const [first, ...rest] = clipboard.cells;
+    const [merge] = clipboard.merges;
     for (const unusable of [
         { ...clipboard, range: [1, 1, 1, 2] },
         { ...clipboard, cells: [{ ...first, value: { Unknown: 1 } }, ...rest] },
         { ...clipboard, cells: [{ ...first, value: { Number: null } }, ...rest] },
+        { ...clipboard, merges: [{ ...merge, width: 1 }] },
+        { ...clipboard, merges: [merge, merge] },
+        { ...clipboard, merges: [merge, { ...merge, column: 2, width: 2 }] },
+        {
+            ...clipboard,
+            cells: clipboard.cells.map(cell => cell.column === 2
+                ? { ...cell, value: { Text: 'Covered content' } }
+                : cell),
+        },
     ]) {
         assert.equal(target.pastePortableClipboard(unusable), false);
+        assert.deepEqual(target.toBytes(), before);
+        assert.deepEqual(target.flushSendQueue(), peer.flushSendQueue());
     }
+    // The earlier cell edit stays at the top of the undo stack.
+    target.undo();
+    assert.equal(target.getCellContent(0, 1, 7), '');
+    target.redo();
     assert.deepEqual(target.toBytes(), before);
-    assert.deepEqual(target.flushSendQueue(), peer.flushSendQueue());
+    target.flushSendQueue();
 
     target.setSelectedCell(1, 16384);
     const atSheetEdge = target.toBytes();

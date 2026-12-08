@@ -6,6 +6,8 @@ import type {
 } from "@ironcalc/wasm";
 
 const clipboardVersion = 1;
+export const workbookClipboardMimeType =
+  "application/x-ironcalc-clipboard+json";
 const markerAttribute = "data-ironcalc-clipboard-id";
 const markerPattern =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -139,20 +141,6 @@ function clipboardMarkerFromHtml(
     : null;
 }
 
-function normalizeClipboardText(text: string): string {
-  return text.replace(/\r\n?/g, "\n").trimEnd();
-}
-
-/**
- * Whether the clipboard's plain text is the text of IronCalc's own copy. The
- * system clipboard can change line endings and drop a final newline. Empty
- * text never matches: it says nothing about where it came from.
- */
-export function sameClipboardText(clipboard: string, own: string): boolean {
-  const text = normalizeClipboardText(clipboard);
-  return text !== "" && text === normalizeClipboardText(own);
-}
-
 export function readNativeClipboard(
   data: DataTransfer | null,
   document: Document,
@@ -160,7 +148,7 @@ export function readNativeClipboard(
   if (!data) {
     return { text: "", marker: null, copy: null };
   }
-  const payload = parseJson(data.getData("application/json"));
+  const payload = parseJson(data.getData(workbookClipboardMimeType));
   return {
     text: data.getData("text/plain"),
     marker:
@@ -249,25 +237,13 @@ export function writeWorkbookClipboard(
     return null;
   }
 
-  const sheetData = Object.fromEntries(
-    [...data.data].map(([row, cells]) => [row, Object.fromEntries(cells)]),
-  );
   transfer.setData(
-    "application/json",
+    workbookClipboardMimeType,
     JSON.stringify({
-      // The fields that older IronCalc versions read. They read any JSON on
-      // the clipboard this way, and fail the paste if the fields are missing.
-      // Older versions treat a cut payload as permission to clear cells in
-      // the receiving workbook. Only the live local operation can move, so a
-      // cut is written as a copy that this version does not read.
-      type: "copy",
-      area: data.range,
-      sheetData,
-      sheet,
       ironcalcClipboardVersion: clipboardVersion,
       ironcalcClipboardId: marker,
       ironcalcCut: cut,
-      copy: capture?.portable,
+      copy: cut ? undefined : capture?.portable,
     }),
   );
   transfer.setData(

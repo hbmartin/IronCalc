@@ -81,7 +81,7 @@ function FormulaBar(properties: FormulaBarProps) {
               row,
               column,
             );
-            workbookState.setEditingCell({
+            workbookState.startEditingCell(model, {
               sheet,
               row,
               column,

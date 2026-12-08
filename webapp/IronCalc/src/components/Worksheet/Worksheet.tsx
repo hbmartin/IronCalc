@@ -799,7 +799,7 @@ const Worksheet = forwardRef(
               row,
               column,
             );
-            workbookState.setEditingCell({
+            workbookState.startEditingCell(model, {
               sheet,
               row,
               column,
