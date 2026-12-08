@@ -14,6 +14,10 @@ import {
   writeWorkbookClipboard,
 } from "../clipboard";
 import { Confirm } from "../Modal";
+import {
+  headerColumnWidth,
+  headerRowHeight,
+} from "../WorksheetCanvas/constants";
 import { WorkbookState } from "../workbookState";
 import Workbook from "./Workbook";
 import type { WorkbookActions } from "./workbookActions";
@@ -1692,14 +1696,11 @@ function dispatchClipboard(
 function renderTestWorkbook(
   model: Model,
   actions: RefObject<WorkbookActions | null>,
+  workbookState = new WorkbookState(),
 ) {
   return (
     <div className="ic-widget" style={{ height: 480 }}>
-      <Workbook
-        ref={actions}
-        model={model}
-        workbookState={new WorkbookState()}
-      />
+      <Workbook ref={actions} model={model} workbookState={workbookState} />
     </div>
   );
 }
@@ -2156,6 +2157,172 @@ export const EscapeAfterDeletingEditedSheet = editAfterSheetChange(
   "{Escape}",
 );
 
+export const FormulaReferenceFollowsPeerSheetMove: Story = {
+  args: { direction: "undo" },
+  globals: { locale: "en-US" },
+  play: async ({ mount, canvasElement }) => {
+    const model = new Model("Moving a formula reference", "en", "UTC", "en");
+    const actions = createRef<WorkbookActions>();
+    model.setUserInput(0, 1, 3, "10");
+    model.newSheet();
+    model.setUserInput(1, 1, 3, "90");
+    model.setSelectedSheet(0);
+    await mount(renderTestWorkbook(model, actions));
+    workbookContainer(canvasElement).focus();
+    await userEvent.keyboard("={ArrowRight}");
+
+    editAsPeer(model, (peer) => peer.moveSheet(0, 1));
+    actions.current?.refresh();
+    await userEvent.keyboard("{ArrowRight}{Enter}");
+    await expect(model.getCellContent(1, 1, 1)).toBe("=C1");
+    await expect(model.getFormattedCellValue(1, 1, 1)).toBe("10");
+    await expect(model.getCellContent(0, 1, 1)).toBe("");
+  },
+};
+
+function sheetPointer(container: HTMLElement, model: Model) {
+  const grid = container.querySelector<HTMLElement>(
+    ".ic-worksheet-sheet-container",
+  );
+  const canvas = grid?.querySelector("canvas");
+  if (!grid || !canvas) {
+    throw new Error("Expected a worksheet canvas");
+  }
+  // Storybook uses synthetic pointer events, which have no native capture.
+  Object.defineProperty(grid, "setPointerCapture", { value: fn() });
+  const atColumn = (column: number) => {
+    const sheet = model.getSelectedSheet();
+    let x = headerColumnWidth;
+    for (let index = 1; index < column; index++) {
+      x += Math.round(model.getColumnWidth(sheet, index));
+    }
+    const rect = canvas.getBoundingClientRect();
+    return {
+      clientX: rect.left + x + 5,
+      clientY: rect.top + headerRowHeight + 5,
+      pointerId: 1,
+      pointerType: "mouse",
+    };
+  };
+  return { grid, atColumn };
+}
+
+export const DraggedFormulaReferenceFollowsPeerSheetMove: Story = {
+  args: { direction: "undo" },
+  globals: { locale: "en-US" },
+  play: async ({ mount, canvasElement }) => {
+    const model = new Model("Moving a dragged reference", "en", "UTC", "en");
+    const actions = createRef<WorkbookActions>();
+    const state = new WorkbookState();
+    model.newSheet();
+    model.renameSheet(1, "Source");
+    model.setUserInput(1, 1, 2, "10");
+    model.setUserInput(1, 1, 3, "20");
+    model.setSelectedSheet(0);
+    await mount(renderTestWorkbook(model, actions, state));
+    const container = workbookContainer(canvasElement);
+    container.focus();
+    await userEvent.keyboard("=SUM(");
+    model.setSelectedSheet(1);
+    actions.current?.refresh();
+
+    const { grid, atColumn } = sheetPointer(container, model);
+    fireEvent.pointerDown(grid, atColumn(2));
+    await expect(state.getEditingText()).toBe("=SUM(Source!B1");
+    editAsPeer(model, (peer) => peer.moveSheet(1, 0));
+    actions.current?.refresh();
+    fireEvent.pointerMove(grid, atColumn(3));
+    fireEvent.pointerUp(grid, atColumn(3));
+    await expect(state.getEditingText()).toBe("=SUM(Source!B1:C1");
+    await userEvent.keyboard("){Enter}");
+    await expect(model.getCellContent(1, 1, 1)).toBe("=SUM(Source!B1:C1)");
+    await expect(model.getFormattedCellValue(1, 1, 1)).toBe("30");
+  },
+};
+
+export const DeletedFormulaReferenceCanBeReplaced: Story = {
+  args: { direction: "undo" },
+  globals: { locale: "en-US" },
+  play: async ({ mount, canvasElement }) => {
+    const model = new Model("Replacing a formula reference", "en", "UTC", "en");
+    const actions = createRef<WorkbookActions>();
+    const state = new WorkbookState();
+    model.setUserInput(0, 1, 1, "Saved");
+    model.newSheet();
+    model.renameSheet(1, "Source");
+    model.setUserInput(1, 1, 2, "10");
+    model.setSelectedSheet(0);
+    await mount(
+      <>
+        {renderTestWorkbook(model, actions, state)}
+        <button type="button">Outside the workbook</button>
+      </>,
+    );
+    const container = workbookContainer(canvasElement);
+    const outside = within(canvasElement).getByRole("button", {
+      name: "Outside the workbook",
+    });
+    container.focus();
+    await userEvent.keyboard("=1+");
+    model.setSelectedSheet(1);
+    actions.current?.refresh();
+    const { grid, atColumn } = sheetPointer(container, model);
+    fireEvent.pointerDown(grid, atColumn(2));
+    fireEvent.pointerUp(grid, atColumn(2));
+    await expect(state.getEditingText()).toBe("=1+Source!B1");
+
+    editAsPeer(model, (peer) => {
+      peer.deleteSheet(1);
+      peer.newSheet();
+      peer.renameSheet(1, "Source");
+      peer.setUserInput(1, 1, 2, "23");
+    });
+    actions.current?.refresh();
+    await userEvent.keyboard("{Enter}{Tab}");
+    await expect(state.getEditingText()).toBe("=1+");
+    await expect(state.getEditingCell()?.referencedRange).toBeNull();
+    await expect(model.getCellContent(0, 1, 1)).toBe("Saved");
+    outside.focus();
+    await expect(outside).toHaveFocus();
+    await expect(state.getEditingText()).toBe("=1+");
+    await expect(model.getCellContent(0, 1, 1)).toBe("Saved");
+
+    model.setSelectedSheet(1);
+    actions.current?.refresh();
+    fireEvent.pointerDown(grid, atColumn(2));
+    fireEvent.pointerUp(grid, atColumn(2));
+    await waitFor(() => expect(state.getEditingText()).toBe("=1+Source!B1"));
+    await userEvent.keyboard("{Enter}");
+    await expect(model.getFormattedCellValue(0, 1, 1)).toBe("24");
+  },
+};
+
+export const MissingSheetIdentityPreventsDraftWrites: Story = {
+  args: { direction: "undo" },
+  globals: { locale: "en-US" },
+  play: async ({ mount, canvasElement }) => {
+    const model = new Model(
+      "Worksheet without an instance ID",
+      "en",
+      "UTC",
+      "en",
+    );
+    const actions = createRef<WorkbookActions>();
+    const state = new WorkbookState();
+    model.setUserInput(0, 1, 1, "Saved");
+    const sheets = model.getWorksheetsProperties();
+    Object.defineProperty(model, "getWorksheetsProperties", {
+      value: () =>
+        sheets.map((sheet) => ({ ...sheet, instance_id: undefined })),
+    });
+    await mount(renderTestWorkbook(model, actions, state));
+    workbookContainer(canvasElement).focus();
+    await userEvent.keyboard("Draft{Enter}");
+    await expect(state.getEditingCell()).toBeNull();
+    await expect(model.getCellContent(0, 1, 1)).toBe("Saved");
+  },
+};
+
 export const CutRemainsBoundToItsSourceWorksheet: Story = {
   args: { direction: "undo" },
   globals: { locale: "en-US" },
@@ -2285,6 +2452,85 @@ export const EditedHtmlTableDoesNotMoveACut: Story = {
         expect([contents(1), contents(3)]).toEqual(["=1+1", "Edited again"]);
       },
     );
+  },
+};
+
+export const AddedBlankClipboardColumnDoesNotMoveACut: Story = {
+  args: { direction: "undo" },
+  globals: { locale: "en-US" },
+  play: async ({ mount, canvasElement }) => {
+    const model = new Model("Edited cut dimensions", "en", "UTC", "en");
+    const actions = createRef<WorkbookActions>();
+    model.setUserInput(0, 1, 1, "=1+1");
+    model.setUserInput(0, 2, 2, "Native paste clears this cell");
+    model.setUserInput(0, 3, 2, "Toolbar paste clears this cell");
+    await mount(renderTestWorkbook(model, actions));
+    const container = workbookContainer(canvasElement);
+    const editedCut = () => {
+      model.setSelectedCell(1, 1);
+      const cut = dispatchClipboard(container, "cut");
+      return {
+        "text/plain": `${cut.getData("text/plain")}\t`,
+        "text/html": cut
+          .getData("text/html")
+          .replace("</tr>", "<td></td></tr>"),
+      };
+    };
+    const verify = (row: number) => {
+      expect(model.getCellContent(0, 1, 1)).toBe("=1+1");
+      expect(model.getCellContent(0, row, 1)).toBe("2");
+      expect(model.getCellContent(0, row, 2)).toBe("");
+    };
+    const native = new DataTransfer();
+    for (const [type, value] of Object.entries(editedCut())) {
+      native.setData(type, value);
+    }
+    model.setSelectedCell(2, 1);
+    dispatchClipboard(container, "paste", native);
+    verify(2);
+
+    const toolbar = editedCut();
+    model.setSelectedCell(3, 1);
+    await toolbarPaste(actions, toolbar, () => verify(3));
+  },
+};
+
+export const ToolbarPastesStyledBlankRange: Story = {
+  args: { direction: "undo" },
+  globals: { locale: "en-US" },
+  play: async ({ mount, canvasElement }) => {
+    const model = new Model("Styled blank cells", "en", "UTC", "en");
+    const actions = createRef<WorkbookActions>();
+    model.updateRangeStyle(
+      { sheet: 0, row: 1, column: 1, width: 2, height: 1 },
+      "font.b",
+      "true",
+    );
+    model.setUserInput(0, 3, 1, "First");
+    model.setUserInput(0, 3, 2, "Second");
+    model.setSelectedCell(1, 1);
+    model.setSelectedRange(1, 1, 1, 2);
+    await mount(renderTestWorkbook(model, actions));
+    const container = workbookContainer(canvasElement);
+    const copy = dispatchClipboard(container, "copy");
+    await expect(copy.getData("text/plain")).toBe("");
+    model.setSelectedCell(3, 1);
+    await toolbarPaste(
+      actions,
+      { "text/html": copy.getData("text/html") },
+      () => {
+        for (const column of [1, 2]) {
+          expect(model.getCellContent(0, 3, column)).toBe("");
+          expect(model.getCellStyle(0, 3, column).style.font.b).toBe(true);
+        }
+      },
+    );
+    model.undo();
+    await expect(model.getCellContent(0, 3, 1)).toBe("First");
+    await expect(model.getCellContent(0, 3, 2)).toBe("Second");
+    for (const column of [1, 2]) {
+      await expect(model.getCellStyle(0, 3, column).style.font.b).toBe(false);
+    }
   },
 };
 

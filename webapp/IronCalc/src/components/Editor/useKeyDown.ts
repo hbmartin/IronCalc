@@ -1,12 +1,8 @@
 import type { Model } from "@ironcalc/wasm";
 import { type KeyboardEvent, type RefObject, useCallback } from "react";
-import {
-  growRangeOverMergedCells,
-  mergedCellContaining,
-  rangeToStr,
-} from "../util";
+import { growRangeOverMergedCells, mergedCellContaining } from "../util";
 import { LAST_COLUMN, LAST_ROW } from "../WorksheetCanvas/constants";
-import type { SheetRange, WorkbookState } from "../workbookState";
+import type { EditingCell, SheetRange, WorkbookState } from "../workbookState";
 import { isInReferenceMode } from "./util";
 
 interface Options {
@@ -35,25 +31,22 @@ function isValidRange(range: SheetRange): boolean {
   return true;
 }
 
-export const useKeyDown = (
-  options: Options,
-): { onKeyDown: (event: KeyboardEvent) => void } => {
+export const useKeyDown = (options: Options) => {
   const { model, onEditEnd, onTextUpdated, workbookState, textareaRef } =
     options;
   const onKeyDown = useCallback(
-    (event: KeyboardEvent) => {
+    (event: KeyboardEvent, cell: EditingCell) => {
       const { key, shiftKey, altKey, ctrlKey } = event;
       const textarea = textareaRef.current;
-      if (!textarea || !workbookState.getEditingCell()) {
+      if (!textarea) {
         return;
       }
-      // Another user can move or delete sheets while a cell is edited
-      const cell = workbookState.syncEditingCell(model);
-      if (!cell) {
-        // The edited sheet was deleted: its draft has nowhere to go
+      if (
+        cell.needsReplacementReference &&
+        (key === "Tab" || (key === "Enter" && !altKey))
+      ) {
         event.stopPropagation();
         event.preventDefault();
-        onEditEnd();
         return;
       }
       switch (key) {
@@ -65,6 +58,10 @@ export const useKeyDown = (
             const value = textarea.value;
             const newText = `${value.slice(0, start)}\n${value.slice(end)}`;
             cell.text = newText;
+            cell.cursorStart = start + 1;
+            cell.cursorEnd = start + 1;
+            cell.referencedRange = null;
+            cell.needsReplacementReference = false;
             workbookState.setEditingCell(cell);
             setTimeout(() => {
               textarea.setSelectionRange(start + 1, start + 1);
@@ -149,9 +146,6 @@ export const useKeyDown = (
           if (cell.referencedRange) {
             // There is already a reference range we move it to the right
             // (or expand if shift is pressed)
-            const sheetNames = model
-              .getWorksheetsProperties()
-              .map((s) => s.name);
             const range = cell.referencedRange.range;
             const mergedCells = model.getMergedCells(range.sheet);
             let { anchorRow, anchorColumn } = cell.referencedRange;
@@ -204,22 +198,16 @@ export const useKeyDown = (
               anchorRow = row;
               anchorColumn = column;
             }
-            cell.referencedRange = {
-              range,
-              str: rangeToStr(range, cell.sheet, sheetNames[range.sheet]),
-              anchorRow,
-              anchorColumn,
-            };
-            workbookState.setEditingCell(cell);
+            workbookState.setEditingReference(range, anchorRow, anchorColumn);
             onTextUpdated();
             return;
           }
-          if (isInReferenceMode(model, cell.text, cell.cursorStart)) {
+          if (
+            cell.needsReplacementReference ||
+            isInReferenceMode(model, cell.text, cell.cursorStart)
+          ) {
             // there is not a referenced Range but we are in reference mode
             // we select the next cell
-            const sheetNames = model
-              .getWorksheetsProperties()
-              .map((s) => s.name);
             const mergedCells = model.getMergedCells(cell.sheet);
             // Leaving a merged cell starts past its last column
             const leaving = mergedCellContaining(
@@ -248,13 +236,11 @@ export const useKeyDown = (
               range.columnStart = landing.column;
               range.columnEnd = landing.column;
             }
-            cell.referencedRange = {
+            workbookState.setEditingReference(
               range,
-              str: rangeToStr(range, cell.sheet, sheetNames[range.sheet]),
-              anchorRow: range.rowStart,
-              anchorColumn: range.columnStart,
-            };
-            workbookState.setEditingCell(cell);
+              range.rowStart,
+              range.columnStart,
+            );
             onTextUpdated();
             return;
           }
@@ -284,9 +270,6 @@ export const useKeyDown = (
           if (cell.referencedRange) {
             // There is already a reference range we move it to the left
             // (or expand if shift is pressed)
-            const sheetNames = model
-              .getWorksheetsProperties()
-              .map((s) => s.name);
             const range = cell.referencedRange.range;
             const mergedCells = model.getMergedCells(range.sheet);
             let { anchorRow, anchorColumn } = cell.referencedRange;
@@ -337,22 +320,16 @@ export const useKeyDown = (
               anchorRow = row;
               anchorColumn = column;
             }
-            cell.referencedRange = {
-              range,
-              str: rangeToStr(range, cell.sheet, sheetNames[range.sheet]),
-              anchorRow,
-              anchorColumn,
-            };
-            workbookState.setEditingCell(cell);
+            workbookState.setEditingReference(range, anchorRow, anchorColumn);
             onTextUpdated();
             return;
           }
-          if (isInReferenceMode(model, cell.text, cell.cursorStart)) {
+          if (
+            cell.needsReplacementReference ||
+            isInReferenceMode(model, cell.text, cell.cursorStart)
+          ) {
             // there is not a referenced Range but we are in reference mode
             // we select the next cell
-            const sheetNames = model
-              .getWorksheetsProperties()
-              .map((s) => s.name);
             const mergedCells = model.getMergedCells(cell.sheet);
             // Leaving a merged cell starts before its first column
             const leaving = mergedCellContaining(
@@ -379,13 +356,11 @@ export const useKeyDown = (
               range.columnStart = landing.column;
               range.columnEnd = landing.column;
             }
-            cell.referencedRange = {
+            workbookState.setEditingReference(
               range,
-              str: rangeToStr(range, cell.sheet, sheetNames[range.sheet]),
-              anchorRow: range.rowStart,
-              anchorColumn: range.columnStart,
-            };
-            workbookState.setEditingCell(cell);
+              range.rowStart,
+              range.columnStart,
+            );
             onTextUpdated();
             return;
           }
@@ -415,9 +390,6 @@ export const useKeyDown = (
           if (cell.referencedRange) {
             // There is already a reference range we move it up
             // (or expand if shift is pressed)
-            const sheetNames = model
-              .getWorksheetsProperties()
-              .map((s) => s.name);
             const range = cell.referencedRange.range;
             const mergedCells = model.getMergedCells(range.sheet);
             let { anchorRow, anchorColumn } = cell.referencedRange;
@@ -466,22 +438,16 @@ export const useKeyDown = (
               anchorRow = row;
               anchorColumn = column;
             }
-            cell.referencedRange = {
-              range,
-              str: rangeToStr(range, cell.sheet, sheetNames[range.sheet]),
-              anchorRow,
-              anchorColumn,
-            };
-            workbookState.setEditingCell(cell);
+            workbookState.setEditingReference(range, anchorRow, anchorColumn);
             onTextUpdated();
             return;
           }
-          if (isInReferenceMode(model, cell.text, cell.cursorStart)) {
+          if (
+            cell.needsReplacementReference ||
+            isInReferenceMode(model, cell.text, cell.cursorStart)
+          ) {
             // there is not a referenced Range but we are in reference mode
             // we select the next cell
-            const sheetNames = model
-              .getWorksheetsProperties()
-              .map((s) => s.name);
             const mergedCells = model.getMergedCells(cell.sheet);
             // Leaving a merged cell starts above its first row
             const leaving = mergedCellContaining(
@@ -508,13 +474,11 @@ export const useKeyDown = (
               range.columnStart = landing.column;
               range.columnEnd = landing.column;
             }
-            cell.referencedRange = {
+            workbookState.setEditingReference(
               range,
-              str: rangeToStr(range, cell.sheet, sheetNames[range.sheet]),
-              anchorRow: range.rowStart,
-              anchorColumn: range.columnStart,
-            };
-            workbookState.setEditingCell(cell);
+              range.rowStart,
+              range.columnStart,
+            );
             onTextUpdated();
             return;
           }
@@ -544,9 +508,6 @@ export const useKeyDown = (
           if (cell.referencedRange) {
             // There is already a reference range we move it down
             // (or expand if shift is pressed)
-            const sheetNames = model
-              .getWorksheetsProperties()
-              .map((s) => s.name);
             const range = cell.referencedRange.range;
             const mergedCells = model.getMergedCells(range.sheet);
             let { anchorRow, anchorColumn } = cell.referencedRange;
@@ -595,22 +556,16 @@ export const useKeyDown = (
               anchorRow = row;
               anchorColumn = column;
             }
-            cell.referencedRange = {
-              range,
-              str: rangeToStr(range, cell.sheet, sheetNames[range.sheet]),
-              anchorRow,
-              anchorColumn,
-            };
-            workbookState.setEditingCell(cell);
+            workbookState.setEditingReference(range, anchorRow, anchorColumn);
             onTextUpdated();
             return;
           }
-          if (isInReferenceMode(model, cell.text, cell.cursorStart)) {
+          if (
+            cell.needsReplacementReference ||
+            isInReferenceMode(model, cell.text, cell.cursorStart)
+          ) {
             // there is not a referenced Range but we are in reference mode
             // we select the next cell
-            const sheetNames = model
-              .getWorksheetsProperties()
-              .map((s) => s.name);
             const mergedCells = model.getMergedCells(cell.sheet);
             // Leaving a merged cell starts below its last row
             const leaving = mergedCellContaining(
@@ -637,13 +592,11 @@ export const useKeyDown = (
               range.columnStart = landing.column;
               range.columnEnd = landing.column;
             }
-            cell.referencedRange = {
+            workbookState.setEditingReference(
               range,
-              str: rangeToStr(range, cell.sheet, sheetNames[range.sheet]),
-              anchorRow: range.rowStart,
-              anchorColumn: range.columnStart,
-            };
-            workbookState.setEditingCell(cell);
+              range.rowStart,
+              range.columnStart,
+            );
             onTextUpdated();
             return;
           }
@@ -698,7 +651,13 @@ export const useKeyDown = (
           const selectionStart = newChars.slice(0, newStart).join("").length;
           const selectionEnd = newChars.slice(0, newEnd).join("").length;
 
-          cell.text = newText;
+          if (newText !== value) {
+            cell.cursorStart = selectionStart;
+            cell.cursorEnd = selectionEnd;
+            cell.referencedRange = null;
+            cell.needsReplacementReference = false;
+            cell.text = newText;
+          }
           workbookState.setEditingCell(cell);
           setTimeout(() => {
             textarea.setSelectionRange(selectionStart, selectionEnd);

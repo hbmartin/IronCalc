@@ -14,21 +14,27 @@ const markerPattern =
 
 type ClipboardArea = [number, number, number, number];
 
+type ClipboardTable = {
+  marker: string;
+  cells: string[][];
+};
+
 /**
  * What a paste reads from the clipboard. `marker` comes from IronCalc's own
- * representation, `htmlMarker` from its HTML table, which other applications
+ * representation, `table` from its HTML table, which other applications
  * can keep after the table was edited there.
  */
 export type ClipboardInput = {
   text: string;
   marker: string | null;
-  htmlMarker: string | null;
+  table: ClipboardTable | null;
   copy: PortableClipboard | null;
 };
 
 export type WorkbookClipboard = {
   data: Clipboard;
   marker: string;
+  cells: string[][];
   model: Model;
   sheetInstanceId: string;
   cut: boolean;
@@ -130,34 +136,43 @@ export function clipboardCopyFromJson(json: string): PortableClipboard | null {
   return copyFromPayload(parseJson(json));
 }
 
-function clipboardMarkerFromHtml(
+function clipboardTableFromHtml(
   html: string,
   document: Document,
-): string | null {
+): ClipboardTable | null {
   if (!html) {
     return null;
   }
   const template = document.createElement("template");
   template.innerHTML = html;
-  const tables = template.content.querySelectorAll(`table[${markerAttribute}]`);
-  const marker = tables[0]?.getAttribute(markerAttribute);
-  return tables.length === 1 && marker && markerPattern.test(marker)
-    ? marker
-    : null;
+  const tables = template.content.querySelectorAll("table");
+  const table = tables[0];
+  const marker = table?.getAttribute(markerAttribute);
+  if (tables.length !== 1 || !marker || !markerPattern.test(marker)) {
+    return null;
+  }
+  const cells: string[][] = [];
+  for (const row of table.rows) {
+    const values: string[] = [];
+    for (const cell of row.cells) {
+      if (cell.colSpan !== 1 || cell.rowSpan !== 1) {
+        return null;
+      }
+      values.push(cell.textContent ?? "");
+    }
+    cells.push(values);
+  }
+  return { marker, cells };
+}
+
+function normalizeLineEndings(text: string): string {
+  return text.replace(/\r\n?/g, "\n");
 }
 
 function normalizeClipboardText(text: string): string {
-  return text.replace(/\r\n?/g, "\n").trimEnd();
-}
-
-/**
- * Whether the clipboard's plain text is the text of IronCalc's own copy. The
- * system clipboard can change line endings and drop a final newline. Empty
- * text never matches: it says nothing about where it came from.
- */
-export function sameClipboardText(clipboard: string, own: string): boolean {
-  const text = normalizeClipboardText(clipboard);
-  return text !== "" && text === normalizeClipboardText(own);
+  // Allow the browser to add or drop one record terminator. Tabs and spaces
+  // can distinguish cells even at the very end of the clipboard.
+  return normalizeLineEndings(text).replace(/\n$/, "");
 }
 
 /**
@@ -167,12 +182,33 @@ export function sameClipboardText(clipboard: string, own: string): boolean {
  */
 export function isOwnClipboard(
   input: ClipboardInput,
-  operation: Pick<WorkbookClipboard, "data" | "marker">,
+  operation: Pick<WorkbookClipboard, "data" | "marker" | "cells">,
 ): boolean {
+  if (input.marker !== null) {
+    return input.marker === operation.marker;
+  }
+  const table = input.table;
+  if (table?.marker !== operation.marker) {
+    return false;
+  }
+  const text = normalizeClipboardText(input.text);
+  const ownText = normalizeClipboardText(operation.data.csv);
   return (
-    input.marker === operation.marker ||
-    (input.htmlMarker === operation.marker &&
-      sameClipboardText(input.text, operation.data.csv))
+    table.cells.length === operation.cells.length &&
+    operation.cells.every((row, index) => {
+      const pastedRow = table.cells[index];
+      return (
+        row.length === pastedRow.length &&
+        row.every(
+          (cell, column) =>
+            normalizeLineEndings(cell) ===
+            normalizeLineEndings(pastedRow[column]),
+        )
+      );
+    }) &&
+    (text === ownText ||
+      (text === "" &&
+        operation.cells.every((row) => row.every((cell) => cell === ""))))
   );
 }
 
@@ -181,7 +217,7 @@ export function readNativeClipboard(
   document: Document,
 ): ClipboardInput {
   if (!data) {
-    return { text: "", marker: null, htmlMarker: null, copy: null };
+    return { text: "", marker: null, table: null, copy: null };
   }
   const payload = parseJson(data.getData(workbookClipboardMimeType));
   const marker = markerFromPayload(payload);
@@ -189,9 +225,9 @@ export function readNativeClipboard(
     text: data.getData("text/plain"),
     marker,
     // The same copy writes both markers: the HTML is only parsed without one
-    htmlMarker: marker
+    table: marker
       ? null
-      : clipboardMarkerFromHtml(data.getData("text/html"), document),
+      : clipboardTableFromHtml(data.getData("text/html"), document),
     copy: copyFromPayload(payload),
   };
 }
@@ -204,21 +240,21 @@ export async function readToolbarClipboard(
     ({ types }) => types.includes("text/plain") || types.includes("text/html"),
   );
   if (!item) {
-    return { text: "", marker: null, htmlMarker: null, copy: null };
+    return { text: "", marker: null, table: null, copy: null };
   }
   const text = item.types.includes("text/plain")
     ? await (await item.getType("text/plain")).text()
     : "";
-  let htmlMarker: string | null = null;
+  let table: ClipboardTable | null = null;
   if (item.types.includes("text/html")) {
     try {
       const html = await (await item.getType("text/html")).text();
-      htmlMarker = clipboardMarkerFromHtml(html, document);
+      table = clipboardTableFromHtml(html, document);
     } catch {
       // Keep the text from this item if its HTML representation is unavailable.
     }
   }
-  return { text, marker: null, htmlMarker, copy: null };
+  return { text, marker: null, table, copy: null };
 }
 
 function escapeHtml(text: string): string {
@@ -229,14 +265,12 @@ function escapeHtml(text: string): string {
     .replace(/"/g, "&quot;");
 }
 
-// The formatted values as an HTML table, for other applications and for the
-// marker. One `getCellsBlock` call reads the values of the whole range.
-function clipboardHtml(
+// Use the same displayed values for writing and verifying the HTML table.
+function clipboardCells(
   model: Model,
   sheet: number,
   range: ClipboardArea,
-  marker: string,
-): string {
+): string[][] {
   const [firstRow, firstColumn, lastRow, lastColumn] = range;
   const width = lastColumn - firstColumn + 1;
   const height = lastRow - firstRow + 1;
@@ -251,9 +285,15 @@ function clipboardHtml(
     new Array<string>(width).fill(""),
   );
   for (const { row, column, text } of texts) {
-    cells[row - firstRow][column - firstColumn] = escapeHtml(text);
+    cells[row - firstRow][column - firstColumn] = text;
   }
-  const rows = cells.map((row) => `<tr><td>${row.join("</td><td>")}</td></tr>`);
+  return cells;
+}
+
+function clipboardHtml(cells: string[][], marker: string): string {
+  const rows = cells.map(
+    (row) => `<tr><td>${row.map(escapeHtml).join("</td><td>")}</td></tr>`,
+  );
   return `<table ${markerAttribute}="${marker}"><tbody>${rows.join("")}</tbody></table>`;
 }
 
@@ -284,13 +324,12 @@ export function writeWorkbookClipboard(
       copy: cut ? undefined : capture?.portable,
     }),
   );
-  transfer.setData(
-    "text/html",
-    clipboardHtml(model, sheet, data.range, marker),
-  );
+  const cells = clipboardCells(model, sheet, data.range);
+  transfer.setData("text/html", clipboardHtml(cells, marker));
   return {
     data,
     marker,
+    cells,
     model,
     sheetInstanceId,
     cut,
