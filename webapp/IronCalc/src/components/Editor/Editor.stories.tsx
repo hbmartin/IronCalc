@@ -60,7 +60,7 @@ function EditorHarness() {
           const [sheet, row, column] = model.getSelectedCell();
           const editorWidth = model.getColumnWidth(sheet, column);
           const editorHeight = model.getRowHeight(sheet, row);
-          workbookState.setEditingCell({
+          workbookState.startEditingCell(model, {
             sheet,
             row,
             column,

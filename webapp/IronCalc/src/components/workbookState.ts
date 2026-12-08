@@ -70,6 +70,7 @@ type EditorMode = "accept" | "edit";
 // The cell that we are editing
 export interface EditingCell {
   sheet: number;
+  sheetInstanceId: string | undefined;
   row: number;
   column: number;
   // raw text in the editor
@@ -187,6 +188,12 @@ export class WorkbookState {
 
   getEditingCell(): EditingCell | null {
     return this.cell;
+  }
+
+  startEditingCell(model: Model, cell: Omit<EditingCell, "sheetInstanceId">) {
+    const sheetInstanceId =
+      model.getWorksheetsProperties()[cell.sheet]?.instance_id;
+    this.cell = { ...cell, sheetInstanceId };
   }
 
   setEditingCell(cell: EditingCell) {
