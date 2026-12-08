@@ -6,7 +6,8 @@
 //! user inserts rows. Anchors live only as long as the model: they are not
 //! saved, not part of the history and not sent to other users. They follow
 //! every structural edit, whether it is local, an undo or redo, or applied
-//! from another user.
+//! from another user. Lines pushed past the last row or column leave the
+//! worksheet, as if they were deleted.
 
 use std::collections::HashMap;
 
@@ -47,14 +48,22 @@ pub struct RangeAnchorPosition {
     pub column_end: i32,
 }
 
-/// Maps the lines `first..=last` through one structural edit of their axis.
-/// Inserting inside the range grows it and deleting part of it shrinks it. A
-/// move maps each end with the lines it holds, as formula references do.
-/// Returns `None` when every line of the range was deleted.
-fn map_interval(first: i32, last: i32, start: i32, edit: AxisEdit) -> Option<(i32, i32)> {
+/// Maps the lines `first..=last` through one structural edit of their axis,
+/// whose last line is `limit`. Inserting inside the range grows it and
+/// deleting part of it shrinks it. A move maps each end with the lines it
+/// holds, as formula references do. An insert can push lines past `limit`:
+/// they leave the worksheet. Returns `None` when every line of the range was
+/// deleted or pushed off the worksheet.
+fn map_interval(
+    first: i32,
+    last: i32,
+    start: i32,
+    edit: AxisEdit,
+    limit: i32,
+) -> Option<(i32, i32)> {
     let map_line =
         |line: i32| map_axis((0, line, 0), 0, true, start, edit).map(|(_, mapped, _)| mapped);
-    match edit {
+    let (first, last) = match edit {
         AxisEdit::Delete(count) => {
             let end = start + count - 1;
             if first >= start && last <= end {
@@ -71,13 +80,16 @@ fn map_interval(first: i32, last: i32, start: i32, edit: AxisEdit) -> Option<(i3
             } else {
                 map_line(last)?
             };
-            Some((first, last))
+            (first, last)
         }
         AxisEdit::Insert(_) | AxisEdit::Move { .. } => {
             let (first, last) = (map_line(first)?, map_line(last)?);
-            Some((first.min(last), first.max(last)))
+            (first.min(last), first.max(last))
         }
-    }
+    };
+    // The engine checks that an insert pushes no stored cell off the
+    // worksheet, but an anchor can be on an empty cell
+    (first <= limit).then_some((first, last.min(limit)))
 }
 
 impl RangeAnchors {
@@ -100,7 +112,8 @@ impl RangeAnchors {
     }
 
     /// Moves the anchors on one worksheet through a row or column edit. An
-    /// anchor whose lines were all deleted or pushed off the grid is dropped.
+    /// anchor whose lines were all deleted or pushed off the worksheet is
+    /// dropped.
     pub(crate) fn apply(&mut self, sheet_instance: u64, rows: bool, start: i32, edit: AxisEdit) {
         self.anchors.retain(|_, anchor| {
             if anchor.sheet_instance != sheet_instance {
@@ -115,18 +128,14 @@ impl RangeAnchors {
                     LAST_COLUMN,
                 )
             };
-            let Some((mapped_first, mapped_last)) = map_interval(*first, *last, start, edit) else {
-                return false;
-            };
-            // An insert can push empty anchored cells off the worksheet.
-            let new_first = mapped_first.max(1);
-            let new_last = mapped_last.min(limit);
-            if new_first > new_last {
-                return false;
+            match map_interval(*first, *last, start, edit, limit) {
+                Some((new_first, new_last)) => {
+                    *first = new_first;
+                    *last = new_last;
+                    true
+                }
+                None => false,
             }
-            *first = new_first;
-            *last = new_last;
-            true
         });
     }
 }
@@ -198,44 +207,71 @@ impl Model<'_> {
 mod tests {
     use super::*;
 
+    fn map_rows(first: i32, last: i32, start: i32, edit: AxisEdit) -> Option<(i32, i32)> {
+        map_interval(first, last, start, edit, LAST_ROW)
+    }
+
+    #[test]
+    fn insert_pushes_lines_off_the_worksheet() {
+        assert_eq!(map_rows(LAST_ROW, LAST_ROW, 5, AxisEdit::Insert(1)), None);
+        assert_eq!(
+            map_rows(LAST_ROW - 2, LAST_ROW, 1, AxisEdit::Insert(3)),
+            None
+        );
+        // A range across the edge keeps the lines that are left
+        assert_eq!(
+            map_rows(LAST_ROW - 1, LAST_ROW, 1, AxisEdit::Insert(1)),
+            Some((LAST_ROW, LAST_ROW))
+        );
+        assert_eq!(
+            map_interval(5, LAST_COLUMN, 3, AxisEdit::Insert(2), LAST_COLUMN),
+            Some((7, LAST_COLUMN))
+        );
+        // Up to the edge nothing is lost
+        assert_eq!(
+            map_rows(LAST_ROW - 1, LAST_ROW - 1, 1, AxisEdit::Insert(1)),
+            Some((LAST_ROW, LAST_ROW))
+        );
+    }
+
     #[test]
     fn insert_shifts_or_grows() {
         // Lines at or after the insert move
-        assert_eq!(map_interval(5, 7, 5, AxisEdit::Insert(2)), Some((7, 9)));
-        assert_eq!(map_interval(5, 7, 8, AxisEdit::Insert(2)), Some((5, 7)));
+        assert_eq!(map_rows(5, 7, 5, AxisEdit::Insert(2)), Some((7, 9)));
+        assert_eq!(map_rows(5, 7, 8, AxisEdit::Insert(2)), Some((5, 7)));
         // An insert inside the range grows it
-        assert_eq!(map_interval(5, 7, 6, AxisEdit::Insert(2)), Some((5, 9)));
+        assert_eq!(map_rows(5, 7, 6, AxisEdit::Insert(2)), Some((5, 9)));
     }
 
     #[test]
     fn delete_shifts_shrinks_or_drops() {
-        assert_eq!(map_interval(5, 7, 1, AxisEdit::Delete(2)), Some((3, 5)));
-        assert_eq!(map_interval(5, 7, 8, AxisEdit::Delete(2)), Some((5, 7)));
+        assert_eq!(map_rows(5, 7, 1, AxisEdit::Delete(2)), Some((3, 5)));
+        assert_eq!(map_rows(5, 7, 8, AxisEdit::Delete(2)), Some((5, 7)));
         // Deleting the first lines of the range
-        assert_eq!(map_interval(5, 7, 4, AxisEdit::Delete(2)), Some((4, 5)));
+        assert_eq!(map_rows(5, 7, 4, AxisEdit::Delete(2)), Some((4, 5)));
         // Deleting the last lines of the range
-        assert_eq!(map_interval(5, 7, 7, AxisEdit::Delete(3)), Some((5, 6)));
+        assert_eq!(map_rows(5, 7, 7, AxisEdit::Delete(3)), Some((5, 6)));
         // Deleting lines inside the range
-        assert_eq!(map_interval(5, 9, 6, AxisEdit::Delete(2)), Some((5, 7)));
+        assert_eq!(map_rows(5, 9, 6, AxisEdit::Delete(2)), Some((5, 7)));
         // Deleting every line
-        assert_eq!(map_interval(5, 7, 4, AxisEdit::Delete(5)), None);
-        assert_eq!(map_interval(5, 5, 5, AxisEdit::Delete(1)), None);
+        assert_eq!(map_rows(5, 7, 4, AxisEdit::Delete(5)), None);
+        assert_eq!(map_rows(5, 5, 5, AxisEdit::Delete(1)), None);
     }
 
     #[test]
     fn move_follows_each_end() {
         // The moved block
         assert_eq!(
-            map_interval(5, 6, 5, AxisEdit::Move { count: 2, delta: 3 }),
+            map_rows(5, 6, 5, AxisEdit::Move { count: 2, delta: 3 }),
             Some((8, 9))
         );
         // The lines the block moved past
         assert_eq!(
-            map_interval(7, 8, 5, AxisEdit::Move { count: 2, delta: 3 }),
+            map_rows(7, 8, 5, AxisEdit::Move { count: 2, delta: 3 }),
             Some((5, 6))
         );
         assert_eq!(
-            map_interval(
+            map_rows(
                 3,
                 3,
                 5,
@@ -248,12 +284,12 @@ mod tests {
         );
         // Lines the move does not cross
         assert_eq!(
-            map_interval(1, 2, 5, AxisEdit::Move { count: 2, delta: 3 }),
+            map_rows(1, 2, 5, AxisEdit::Move { count: 2, delta: 3 }),
             Some((1, 2))
         );
         // A range across the edge of the block keeps its ends in order
         assert_eq!(
-            map_interval(
+            map_rows(
                 4,
                 5,
                 5,
