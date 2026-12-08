@@ -65,7 +65,6 @@ function EditorHarness() {
             row,
             column,
             text: formulaValue,
-            referencedRange: null,
             cursorStart: formulaValue.length,
             cursorEnd: formulaValue.length,
             focus: "formula-bar",

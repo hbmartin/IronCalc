@@ -15,6 +15,7 @@
 //   Those are the ranges or cells that appear in the formula
 
 import type { CellStyle, Model } from "@ironcalc/wasm";
+import { rangeToStr } from "./util";
 
 export interface SheetRange {
   sheet: number;
@@ -56,6 +57,7 @@ export interface ActiveRange {
 
 export interface ReferencedRange {
   range: SheetRange;
+  sheetInstanceId: string;
   str: string;
   anchorRow: number;
   anchorColumn: number;
@@ -69,10 +71,11 @@ type EditorMode = "accept" | "edit";
 
 // The cell that we are editing
 export interface EditingCell {
+  model: Model;
   // The sheet's index. Sheets can move while a cell is edited (another user
   // can move or delete them): `syncEditingCell` finds it again by instance id.
   sheet: number;
-  sheetInstanceId: string | undefined;
+  sheetInstanceId: string;
   row: number;
   column: number;
   // raw text in the editor
@@ -82,6 +85,7 @@ export interface EditingCell {
   cursorEnd: number;
   // referenced range
   referencedRange: ReferencedRange | null;
+  needsReplacementReference: boolean;
   focus: Focus;
   activeRanges: ActiveRange[];
   mode: EditorMode;
@@ -192,17 +196,33 @@ export class WorkbookState {
     return this.cell;
   }
 
-  startEditingCell(model: Model, cell: Omit<EditingCell, "sheetInstanceId">) {
+  startEditingCell(
+    model: Model,
+    cell: Omit<
+      EditingCell,
+      | "model"
+      | "sheetInstanceId"
+      | "referencedRange"
+      | "needsReplacementReference"
+    >,
+  ) {
     const sheetInstanceId =
       model.getWorksheetsProperties()[cell.sheet]?.instance_id;
-    this.cell = { ...cell, sheetInstanceId };
+    this.cell = sheetInstanceId
+      ? {
+          ...cell,
+          model,
+          sheetInstanceId,
+          referencedRange: null,
+          needsReplacementReference: false,
+        }
+      : null;
   }
 
   /**
-   * Points the edited cell at its sheet's current index and returns it. If
-   * the sheet no longer exists the edit is dropped and this returns null.
-   * Without an instance id (an older WASM build) the index is kept while it
-   * still names a sheet.
+   * Resolves the edited sheet and the pending reference against this model.
+   * Losing the edited sheet cancels the edit. Losing the reference leaves
+   * the draft open for the user to repair before committing it.
    */
   syncEditingCell(model: Model): EditingCell | null {
     const cell = this.cell;
@@ -210,20 +230,54 @@ export class WorkbookState {
       return null;
     }
     const sheets = model.getWorksheetsProperties();
-    const sheet =
-      cell.sheetInstanceId === undefined
-        ? cell.sheet < sheets.length
-          ? cell.sheet
-          : -1
-        : sheets.findIndex(
-            (properties) => properties.instance_id === cell.sheetInstanceId,
-          );
-    if (sheet === -1) {
-      this.cell = null;
+    const sheet = sheets.findIndex(
+      (properties) => properties.instance_id === cell.sheetInstanceId,
+    );
+    if (cell.model !== model || sheet === -1) {
+      this.clearEditingCell();
+      this.restoreVisibleSheet(model);
       return null;
     }
     cell.sheet = sheet;
+    const reference = cell.referencedRange;
+    if (reference) {
+      const referenceSheet = sheets.findIndex(
+        (properties) => properties.instance_id === reference.sheetInstanceId,
+      );
+      if (referenceSheet === -1) {
+        cell.referencedRange = null;
+        cell.needsReplacementReference = true;
+      } else {
+        reference.range.sheet = referenceSheet;
+        reference.str = rangeToStr(
+          reference.range,
+          cell.sheet,
+          sheets[referenceSheet].name,
+        );
+      }
+    }
     return cell;
+  }
+
+  setEditingReference(
+    range: SheetRange,
+    anchorRow: number,
+    anchorColumn: number,
+  ): boolean {
+    const cell = this.cell;
+    const sheet = cell?.model.getWorksheetsProperties()[range.sheet];
+    if (!cell || !sheet?.instance_id) {
+      return false;
+    }
+    cell.referencedRange = {
+      range,
+      sheetInstanceId: sheet.instance_id,
+      str: rangeToStr(range, cell.sheet, sheet.name),
+      anchorRow,
+      anchorColumn,
+    };
+    cell.needsReplacementReference = false;
+    return true;
   }
 
   /**
@@ -233,11 +287,18 @@ export class WorkbookState {
    */
   cancelEditingCell(model: Model) {
     const cell = this.syncEditingCell(model);
-    this.cell = null;
+    this.clearEditingCell();
+    this.restoreVisibleSheet(model, cell?.sheet);
+  }
+
+  private restoreVisibleSheet(model: Model, preferredSheet?: number) {
     const sheets = model.getWorksheetsProperties();
     const selectedSheet = model.getSelectedSheet();
     let restoreSheet =
-      cell && sheets[cell.sheet]?.state === "visible" ? cell.sheet : -1;
+      preferredSheet !== undefined &&
+      sheets[preferredSheet]?.state === "visible"
+        ? preferredSheet
+        : -1;
     if (restoreSheet === -1 && sheets[selectedSheet]?.state !== "visible") {
       restoreSheet = sheets.findIndex((sheet) => sheet.state === "visible");
     }

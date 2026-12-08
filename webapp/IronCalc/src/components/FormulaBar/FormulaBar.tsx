@@ -74,6 +74,13 @@ function FormulaBar(properties: FormulaBarProps) {
             if (!properties.canEdit) {
               return;
             }
+            const editing = workbookState.syncEditingCell(model);
+            if (editing) {
+              editing.focus = "formula-bar";
+              editing.mode = "edit";
+              event.stopPropagation();
+              return;
+            }
             const [sheet, row, column] = model.getSelectedCell();
             const { width: editorWidth, height: editorHeight } = getEditorSize(
               model,
@@ -86,7 +93,6 @@ function FormulaBar(properties: FormulaBarProps) {
               row,
               column,
               text: formulaValue,
-              referencedRange: null,
               cursorStart: formulaValue.length,
               cursorEnd: formulaValue.length,
               focus: "formula-bar",

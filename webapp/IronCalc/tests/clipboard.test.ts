@@ -7,7 +7,6 @@ import {
   isOwnClipboard,
   newClipboardMarker,
   readNativeClipboard,
-  sameClipboardText,
   workbookClipboardMimeType,
   writeWorkbookClipboard,
 } from "../src/components/clipboard";
@@ -116,14 +115,18 @@ describe("newClipboardMarker", () => {
   });
 });
 
-// A document whose HTML parser finds one marked table, or none
-function htmlDocument(htmlMarker: string | null): Document {
+function htmlDocument(
+  ...tables: { marker?: string; colSpan?: number }[]
+): Document {
   return {
     createElement: () => ({
       innerHTML: "",
       content: {
         querySelectorAll: () =>
-          htmlMarker ? [{ getAttribute: () => htmlMarker }] : [],
+          tables.map(({ marker, colSpan = 1 }) => ({
+            getAttribute: () => marker ?? null,
+            rows: [{ cells: [{ rowSpan: 1, colSpan, textContent: "2" }] }],
+          })),
       },
     }),
   } as unknown as Document;
@@ -140,7 +143,7 @@ describe("readNativeClipboard", () => {
     expect(readNativeClipboard(null, {} as Document)).toEqual({
       text: "",
       marker: null,
-      htmlMarker: null,
+      table: null,
       copy: null,
     });
   });
@@ -150,9 +153,14 @@ describe("readNativeClipboard", () => {
     expect(
       readNativeClipboard(
         clipboardData({ "text/plain": "2", "text/html": html }),
-        htmlDocument(marker),
+        htmlDocument({ marker }),
       ),
-    ).toEqual({ text: "2", marker: null, htmlMarker: marker, copy: null });
+    ).toEqual({
+      text: "2",
+      marker: null,
+      table: { marker, cells: [["2"]] },
+      copy: null,
+    });
     // The HTML is not parsed when the IronCalc representation has the marker
     const unparsed = {
       createElement: () => {
@@ -168,7 +176,17 @@ describe("readNativeClipboard", () => {
         }),
         unparsed,
       ),
-    ).toEqual({ text: "2", marker, htmlMarker: null, copy });
+    ).toEqual({ text: "2", marker, table: null, copy });
+  });
+
+  test("rejects multiple tables and spanning cells", () => {
+    const data = clipboardData({ "text/html": "<table></table>" });
+    for (const document of [
+      htmlDocument({ marker }, {}),
+      htmlDocument({ marker, colSpan: 2 }),
+    ]) {
+      expect(readNativeClipboard(data, document).table).toBeNull();
+    }
   });
 
   test("treats generic JSON as plain text even if it contains an IronCalc copy", () => {
@@ -182,36 +200,26 @@ describe("readNativeClipboard", () => {
     expect(readNativeClipboard(transfer, {} as Document)).toEqual({
       text: "2 ",
       marker: null,
-      htmlMarker: null,
+      table: null,
       copy: null,
     });
   });
 });
 
-describe("sameClipboardText", () => {
-  test("ignores line endings and a final newline", () => {
-    expect(sameClipboardText("1\t2\r\n3\t4\r\n", "1\t2\n3\t4")).toBe(true);
-    expect(sameClipboardText("1\r2", "1\n2")).toBe(true);
-  });
-
-  test("tells different text apart", () => {
-    expect(sameClipboardText("1\t2", "1\t3")).toBe(false);
-  });
-
-  test("never matches empty text", () => {
-    expect(sameClipboardText("", "")).toBe(false);
-    expect(sameClipboardText("\n", "")).toBe(false);
-  });
-});
-
 describe("isOwnClipboard", () => {
-  const operation = { marker, data: { csv: "1\t2\n3\t4" } } as Parameters<
-    typeof isOwnClipboard
-  >[1];
-  const input = (overrides: Partial<ClipboardInput>): ClipboardInput => ({
+  const cells = [
+    ["1", "2"],
+    ["3", "4"],
+  ];
+  const operation = {
+    marker,
+    cells,
+    data: { csv: "1\t2\n3\t4" },
+  } as Parameters<typeof isOwnClipboard>[1];
+  const input = (overrides: Partial<ClipboardInput> = {}): ClipboardInput => ({
     text: "1\t2\r\n3\t4\r\n",
     marker: null,
-    htmlMarker: null,
+    table: { marker, cells },
     copy: null,
     ...overrides,
   });
@@ -222,24 +230,67 @@ describe("isOwnClipboard", () => {
     );
   });
 
-  test("trusts the HTML marker only while the text is unchanged", () => {
-    expect(isOwnClipboard(input({ htmlMarker: marker }), operation)).toBe(true);
+  test("accepts a matching table with normalized line endings and record terminator", () => {
+    expect(isOwnClipboard(input(), operation)).toBe(true);
+  });
+
+  test.each([
+    "1\t2\n3\t5",
+    "1\t2\n3\t4\t",
+    "1\t2\n3\t4 ",
+    "1\t2\n3\t4\n\n",
+    "",
+  ])(
+    "rejects changed or missing plain text %j for a populated table",
+    (text) => {
+      expect(isOwnClipboard(input({ text }), operation)).toBe(false);
+    },
+  );
+
+  test.each([
+    [
+      ["1", "2"],
+      ["3", "4", ""],
+    ],
+    [
+      ["1", "2"],
+      ["3", "5"],
+    ],
+    [["1", "2"]],
+  ])("rejects different table dimensions or cells %j", (...rows) => {
     expect(
-      isOwnClipboard(
-        input({ htmlMarker: marker, text: "1\t2\n3\t5" }),
-        operation,
-      ),
-    ).toBe(false);
-    expect(
-      isOwnClipboard(input({ htmlMarker: marker, text: "" }), operation),
+      isOwnClipboard(input({ table: { marker, cells: rows } }), operation),
     ).toBe(false);
   });
 
-  test("ignores another operation's markers", () => {
+  test.each(["", '""'])(
+    "accepts a verified blank table with omitted text (copied text %j)",
+    (csv) => {
+      const blankCells = [["", ""]];
+      const blank = {
+        ...operation,
+        cells: blankCells,
+        data: { ...operation.data, csv },
+      };
+      expect(
+        isOwnClipboard(
+          input({ text: "", table: { marker, cells: blankCells } }),
+          blank,
+        ),
+      ).toBe(true);
+      expect(isOwnClipboard(input({ text: "", table: null }), blank)).toBe(
+        false,
+      );
+    },
+  );
+
+  test("ignores another operation's markers and plain text alone", () => {
     const other = "ffffffff-ffff-4fff-bfff-ffffffffffff";
     expect(isOwnClipboard(input({ marker: other }), operation)).toBe(false);
-    expect(isOwnClipboard(input({ htmlMarker: other }), operation)).toBe(false);
-    expect(isOwnClipboard(input({}), operation)).toBe(false);
+    expect(
+      isOwnClipboard(input({ table: { marker: other, cells } }), operation),
+    ).toBe(false);
+    expect(isOwnClipboard(input({ table: null }), operation)).toBe(false);
   });
 });
 
@@ -289,7 +340,7 @@ describe("writeWorkbookClipboard", () => {
       expect(readNativeClipboard(transfer, {} as Document)).toEqual({
         text: "2",
         marker: operation?.marker,
-        htmlMarker: null,
+        table: null,
         copy: cut ? null : copy,
       });
     },

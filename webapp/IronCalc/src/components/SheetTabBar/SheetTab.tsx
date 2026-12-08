@@ -178,8 +178,12 @@ function SheetTab(props: SheetTabProps) {
         }}
         onContextMenu={handleContextMenu}
         onPointerDown={(event) => {
-          const cell = workbookState.getEditingCell();
-          if (cell && isInReferenceMode(model, cell.text, cell.cursorStart)) {
+          const cell = workbookState.syncEditingCell(model);
+          if (
+            cell &&
+            (cell.needsReplacementReference ||
+              isInReferenceMode(model, cell.text, cell.cursorStart))
+          ) {
             event.stopPropagation();
             event.preventDefault();
           }

@@ -8,11 +8,7 @@ import {
 } from "react";
 import { isInReferenceMode } from "../Editor/util";
 import type { Cell } from "../types";
-import {
-  growRangeOverMergedCells,
-  mergedCellContaining,
-  rangeToStr,
-} from "../util";
+import { growRangeOverMergedCells, mergedCellContaining } from "../util";
 import {
   headerColumnWidth,
   headerRowHeight,
@@ -235,12 +231,14 @@ const usePointer = (options: PointerSettings): PointerEvents => {
         options.onAreaSelecting(cell);
       } else if (isInsertingRef.current) {
         const { workbookState } = options;
-        const editingCell = workbookState.getEditingCell();
-        if (!editingCell?.referencedRange) {
+        const reference = workbookState.syncEditingCell(model)?.referencedRange;
+        if (!reference || reference.range.sheet !== model.getSelectedSheet()) {
+          isInsertingRef.current = false;
+          releasePointer(event.pointerId);
+          refresh();
           return;
         }
-        const { anchorRow, anchorColumn } = editingCell.referencedRange;
-        const range = editingCell.referencedRange.range;
+        const { anchorRow, anchorColumn, range } = reference;
         range.rowStart = anchorRow;
         range.columnStart = anchorColumn;
         range.rowEnd = cell.row;
@@ -251,18 +249,11 @@ const usePointer = (options: PointerSettings): PointerEvents => {
           growRangeOverMergedCells(model.getMergedCells(range.sheet), range),
         );
 
-        const sheetNames = model.getWorksheetsProperties().map((s) => s.name);
-
-        editingCell.referencedRange.str = rangeToStr(
-          range,
-          editingCell.sheet,
-          sheetNames[range.sheet],
-        );
-        workbookState.setEditingCell(editingCell);
+        workbookState.setEditingReference(range, anchorRow, anchorColumn);
         refresh();
       }
     },
-    [options, isDragging, cancelTouchGesture],
+    [options, isDragging, cancelTouchGesture, releasePointer],
   );
 
   const onPointerUp = useCallback(
@@ -416,7 +407,10 @@ const usePointer = (options: PointerSettings): PointerEvents => {
           // now we are editing one cell and we click in another one
           // If we can insert a range we do that
           const text = editingCell.text;
-          if (isInReferenceMode(model, text, editingCell.cursorEnd)) {
+          if (
+            editingCell.needsReplacementReference ||
+            isInReferenceMode(model, text, editingCell.cursorEnd)
+          ) {
             const sheet = model.getSelectedSheet();
             // Clicking inside a merged cell references its anchor
             const merge = mergedCellContaining(
@@ -433,20 +427,9 @@ const usePointer = (options: PointerSettings): PointerEvents => {
               columnStart: column,
               columnEnd: column,
             };
-            const sheetNames = model
-              .getWorksheetsProperties()
-              .map((s) => s.name);
-            editingCell.referencedRange = {
-              range,
-              str: rangeToStr(
-                range,
-                editingCell.sheet,
-                sheetNames[range.sheet],
-              ),
-              anchorRow: range.rowStart,
-              anchorColumn: range.columnStart,
-            };
-            workbookState.setEditingCell(editingCell);
+            if (!workbookState.setEditingReference(range, row, column)) {
+              return;
+            }
             event.stopPropagation();
             event.preventDefault();
             isInsertingRef.current = true;
