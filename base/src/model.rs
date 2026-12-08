@@ -180,6 +180,7 @@ fn formula_value_to_spill_value(v: &FormulaValue) -> SpillValue {
 pub struct Model<'a> {
     /// A Rust internal representation of an Excel workbook
     pub workbook: Workbook,
+    pub(crate) worksheet_instances: WorksheetInstances,
     /// A list of parsed formulas. They are shared, not owned, so that the
     /// evaluation can hold on to the formula it is running, while the model is
     /// borrowed mutably, without copying it.
@@ -221,6 +222,42 @@ pub struct Model<'a> {
     /// (`parse_formulas`), extended when a formula is added. See
     /// `shared_formula_index`.
     pub(crate) shared_formula_lookup: Vec<SharedFormulaLookup>,
+}
+
+/// Runtime identities in worksheet order. A restored sheet gets a new identity
+/// even when undo or peer replay restores its original, persistent sheet ID.
+#[derive(Clone)]
+pub(crate) struct WorksheetInstances {
+    ids: Vec<u64>,
+    next_id: u64,
+}
+
+impl WorksheetInstances {
+    pub(crate) fn new(sheet_count: usize) -> Self {
+        let next_id = sheet_count as u64;
+        Self {
+            ids: (0..next_id).collect(),
+            next_id,
+        }
+    }
+
+    pub(crate) fn insert(&mut self, index: usize) {
+        self.ids.insert(index, self.next_id);
+        self.next_id += 1;
+    }
+
+    pub(crate) fn remove(&mut self, index: usize) {
+        self.ids.remove(index);
+    }
+
+    pub(crate) fn move_sheet(&mut self, from: usize, to: usize) {
+        let id = self.ids.remove(from);
+        self.ids.insert(to, id);
+    }
+
+    pub(crate) fn get(&self, index: usize) -> Option<u64> {
+        self.ids.get(index).copied()
+    }
 }
 
 pub(crate) enum ReplayInput<'a> {
@@ -287,6 +324,7 @@ impl<'a> Model<'a> {
         evaluation.calculation_time = Arc::new(std::sync::Mutex::new(time));
         Self {
             workbook: self.workbook.clone(),
+            worksheet_instances: self.worksheet_instances.clone(),
             parsed_formulas: self.parsed_formulas.clone(),
             parsed_defined_names: self.parsed_defined_names.clone(),
             parsed_named_functions: self.parsed_named_functions.clone(),
@@ -338,6 +376,7 @@ impl<'a> Model<'a> {
         evaluation.cycle_reach = self.evaluation.cycle_reach.clone();
         Ok(Model {
             workbook: self.workbook.clone(),
+            worksheet_instances: self.worksheet_instances.clone(),
             parsed_formulas: self.parsed_formulas.clone(),
             shared_formula_lookup: self.shared_formula_lookup.clone(),
             parsed_defined_names: self.parsed_defined_names.clone(),
@@ -1989,6 +2028,7 @@ impl<'a> Model<'a> {
         }
 
         let mut model = Model {
+            worksheet_instances: WorksheetInstances::new(workbook.worksheets.len()),
             workbook,
             parsed_formulas,
             shared_formula_lookup: Vec::new(),

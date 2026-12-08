@@ -200,6 +200,8 @@ export interface WorksheetProperties {
   /** Tab color. Absent when Color::None. */
   color?: Color;
   sheet_id: number;
+  /** Runtime-only identity, scoped to a Model. Changes on sheet replacement. */
+  instance_id?: string;
   state: string;
 }
 

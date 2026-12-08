@@ -929,7 +929,34 @@ impl Model {
     )]
     #[allow(clippy::unwrap_used)]
     pub fn get_worksheets_properties(&self) -> JsValue {
-        serde_wasm_bindgen::to_value(&self.model.get_worksheets_properties()).unwrap()
+        #[derive(Serialize)]
+        struct WorksheetProperties {
+            name: String,
+            state: String,
+            sheet_id: u32,
+            #[serde(skip_serializing_if = "Color::is_none")]
+            color: Color,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            instance_id: Option<String>,
+        }
+
+        let sheets: Vec<_> = self
+            .model
+            .get_worksheets_properties()
+            .into_iter()
+            .enumerate()
+            .map(|(index, sheet)| WorksheetProperties {
+                name: sheet.name,
+                state: sheet.state,
+                sheet_id: sheet.sheet_id,
+                color: sheet.color,
+                instance_id: self
+                    .model
+                    .get_worksheet_instance_id(index)
+                    .map(|id| id.to_string()),
+            })
+            .collect();
+        serde_wasm_bindgen::to_value(&sheets).unwrap()
     }
 
     #[wasm_bindgen(js_name = "getSelectedSheet")]
