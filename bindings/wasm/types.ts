@@ -593,6 +593,38 @@ export interface Clipboard {
   range: [number, number, number, number];
 }
 
+export interface ClipboardCapture {
+  clipboard: Clipboard;
+  portable?: PortableClipboard;
+  cut_source?: ClipboardCutSource;
+}
+
+export interface ClipboardCutSource {
+  sheet_instance_id: string;
+  range: Clipboard["range"];
+  merges: MergedCell[];
+  arrays: [number, number, CellArrayStructure][];
+}
+
+export interface PortableClipboard {
+  range: Clipboard["range"];
+  merges: MergedCell[];
+  cells: {
+    row: number;
+    column: number;
+    value:
+      | "Empty"
+      | "Spill"
+      | { Formula: string }
+      | { Number: number }
+      | { Boolean: boolean }
+      | { Text: string }
+      | { Error: string };
+    style: CellStyle;
+    link?: Link | null;
+  }[];
+}
+
 export interface DefinedName {
   name: string;
   scope?: number;

@@ -21,10 +21,8 @@ import {
 import { useTranslation } from "react-i18next";
 import {
   type ClipboardInput,
-  cutSourceMatches,
   readNativeClipboard,
   readToolbarClipboard,
-  sameClipboardText,
   type WorkbookClipboard,
   writeWorkbookClipboard,
 } from "../clipboard";
@@ -165,7 +163,11 @@ const Workbook = (
     if ((previous && previous.model !== model) || !canEdit) {
       clearPendingCut();
     }
-  }, [canEdit, clearPendingCut, model, modalScope]);
+    if (!canEdit && workbookState.getEditingCell()) {
+      workbookState.clearEditingCell();
+      setRedrawId((id) => id + 1);
+    }
+  }, [canEdit, clearPendingCut, model, modalScope, workbookState]);
   // The cut range lives in the state object, so a cut ends with it.
   useLayoutEffect(
     () => () => {
@@ -459,50 +461,48 @@ const Workbook = (
   // formulas and styles too. Anything else, including a cut whose source has
   // changed, pastes as text.
   const pasteClipboardData = useCallback(
-    ({ text, marker, copy, textOnly }: ClipboardInput): boolean => {
+    ({ text, marker, copy }: ClipboardInput): boolean => {
       const operation = lastClipboard.current;
       try {
-        if (
-          operation?.model === model &&
-          (marker === operation.marker ||
-            (textOnly && sameClipboardText(text, operation.data.csv)))
-        ) {
+        if (operation?.model === model && marker === operation.marker) {
           const sourceSheet = model
             .getWorksheetsProperties()
             .findIndex(
               (sheet) => sheet.instance_id === operation.sheetInstanceId,
             );
-          if (
-            sourceSheet >= 0 &&
-            (!operation.cut ||
-              cutSourceMatches(model, sourceSheet, operation.data))
-          ) {
-            model.pasteFromClipboard(
-              sourceSheet,
-              operation.data.range,
-              operation.data.data,
-              operation.cut,
-            );
-            clearPendingCut();
-            setRedrawId((id) => id + 1);
-            return true;
+          if (sourceSheet >= 0) {
+            if (!operation.cut) {
+              model.pasteFromClipboard(
+                sourceSheet,
+                operation.data.range,
+                operation.data.data,
+                false,
+              );
+              setRedrawId((id) => id + 1);
+              return true;
+            }
+            if (
+              operation.cutSource &&
+              typeof model.pasteCutFromClipboardIfCurrent === "function" &&
+              model.pasteCutFromClipboardIfCurrent(
+                sourceSheet,
+                operation.data,
+                operation.cutSource,
+              )
+            ) {
+              clearPendingCut();
+              setRedrawId((id) => id + 1);
+              return true;
+            }
           }
 
-          // The clipboard still holds this operation, but its source changed.
           clearPendingCut();
           lastClipboard.current = null;
           setRedrawId((id) => id + 1);
         }
 
-        if (copy) {
-          // The source sheet only gives the formulas a context to be read in:
-          // the payload's sheet index belongs to the workbook it came from.
-          model.pasteFromClipboard(
-            model.getSelectedSheet(),
-            copy.area,
-            copy.data,
-            false,
-          );
+        if (copy && typeof model.pastePortableClipboard === "function") {
+          model.pastePortableClipboard(copy);
           clearPendingCut();
           setRedrawId((id) => id + 1);
           return true;
@@ -605,7 +605,6 @@ const Workbook = (
           text: await navigator.clipboard.readText(),
           marker: null,
           copy: null,
-          textOnly: true,
         };
       } catch {
         if (editContext.current === context) {
@@ -1105,7 +1104,7 @@ const Workbook = (
   // (false for array formulas)
   const getFormulaValue = (): [string, boolean] => {
     const cell = workbookState.getEditingCell();
-    if (cell) {
+    if (canEdit && cell) {
       return [workbookState.getEditingText(), true];
     }
     const { sheet, row, column } = model.getSelectedView();

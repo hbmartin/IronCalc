@@ -630,3 +630,154 @@ test('worksheet identities survive moves and selection follows the surviving tab
     assert.equal(replacement.sheet_id, deleted.sheet_id);
     assert.notEqual(replacement.instance_id, deleted.instance_id);
 });
+
+function portableCopy(model) {
+    // Go through the JSON representation used by native clipboard events.
+    return JSON.parse(JSON.stringify(model.captureWorkbookClipboard(false).portable));
+}
+
+test('foreign clipboard leaves unrelated destination merges and cells alone', () => {
+    const source = new Model('Source', 'en', 'UTC', 'en');
+    const target = new Model('Target', 'en', 'UTC', 'en');
+    source.setUserInput(0, 1, 1, '=1+1');
+    target.mergeCells({ sheet: 0, row: 1, column: 1, width: 2, height: 1 });
+    target.setUserInput(0, 1, 5, 'Keep E1');
+    target.setSelectedCell(1, 4);
+
+    target.pastePortableClipboard(portableCopy(source));
+
+    assert.equal(target.getCellContent(0, 1, 4), '=1+1');
+    assert.equal(target.getCellContent(0, 1, 5), 'Keep E1');
+    assert.deepEqual(target.getMergedCells(0), [{ row: 1, column: 1, width: 2, height: 1 }]);
+});
+
+test('foreign merges include covered blanks, replay, and reject partial footprints atomically', () => {
+    const source = new Model('Source', 'en', 'UTC', 'en');
+    const target = new Model('Target', 'en', 'UTC', 'en');
+    source.setUserInput(0, 1, 1, 'Merged source');
+    source.mergeCells({ sheet: 0, row: 1, column: 1, width: 3, height: 1 });
+    source.setSelectedCell(1, 1);
+    const clipboard = portableCopy(source);
+    assert.deepEqual(clipboard.range, [1, 1, 1, 3]);
+    assert.equal(clipboard.cells.length, 3);
+
+    target.setUserInput(0, 1, 5, 'Replace E1');
+    target.setUserInput(0, 1, 7, 'Keep G1');
+    target.setSelectedCell(1, 4);
+    target.flushSendQueue();
+    const before = target.toBytes();
+    const peer = Model.fromBytes(before, 'en');
+    assert.throws(
+        () => target.pastePortableClipboard({ ...clipboard, range: [1, 1, 1, 2] }),
+        /merged cell/,
+    );
+    assert.deepEqual(target.toBytes(), before);
+    assert.deepEqual(target.flushSendQueue(), peer.flushSendQueue());
+
+    target.setSelectedCell(1, 16384);
+    const atSheetEdge = target.toBytes();
+    assert.throws(() => target.pastePortableClipboard(clipboard), /boundaries/);
+    assert.deepEqual(target.toBytes(), atSheetEdge);
+
+    target.setSelectedCell(1, 4);
+    target.pastePortableClipboard(clipboard);
+    const translated = [{ row: 1, column: 4, width: 3, height: 1 }];
+    assert.deepEqual(target.getMergedCells(0), translated);
+    peer.applyExternalDiffs(target.flushSendQueue());
+    assert.deepEqual(peer.getMergedCells(0), translated);
+    assert.equal(peer.getCellContent(0, 1, 5), '');
+    assert.equal(target.getCellContent(0, 1, 5), '');
+    assert.equal(target.getCellContent(0, 1, 7), 'Keep G1');
+
+    target.undo();
+    peer.applyExternalDiffs(target.flushSendQueue());
+    assert.deepEqual(peer.getMergedCells(0), []);
+    assert.equal(peer.getCellContent(0, 1, 5), 'Replace E1');
+    assert.deepEqual(target.getMergedCells(0), []);
+    assert.equal(target.getCellContent(0, 1, 5), 'Replace E1');
+    target.redo();
+    peer.applyExternalDiffs(target.flushSendQueue());
+    assert.deepEqual(peer.getMergedCells(0), translated);
+    assert.deepEqual(target.getMergedCells(0), translated);
+    assert.equal(target.getCellContent(0, 1, 5), '');
+    assert.equal(target.getCellContent(0, 1, 7), 'Keep G1');
+});
+
+test('foreign clipboard rebases localized formulas and keeps scalar types, styles and links', () => {
+    const source = new Model('Source', 'fr', 'UTC', 'fr');
+    const target = new Model('Target', 'en', 'UTC', 'en');
+    source.setUserInput(0, 1, 1, '=SOMME(B1;1,5;$A$10)');
+    source.setUserInput(0, 1, 2, '1,5');
+    const link = { type: 'External', target: 'https://example.com/' };
+    source.setCellLink(0, 1, 2, link);
+    source.setSelectedRange(1, 1, 1, 2);
+
+    target.setUserInput(0, 10, 1, '1');
+    target.setSelectedCell(1, 4);
+    target.pastePortableClipboard(portableCopy(source));
+
+    assert.equal(target.getCellContent(0, 1, 4), '=SUM(E1,1.5,$A$10)');
+    assert.equal(target.getFormattedCellValue(0, 1, 4), '4');
+    assert.equal(target.getCellContent(0, 1, 5), '1.5');
+    assert.equal(target.getCellType(0, 1, 5), source.getCellType(0, 1, 2));
+    assert.equal(target.getCellStyle(0, 1, 5).style.num_fmt, source.getCellStyle(0, 1, 2).style.num_fmt);
+    assert.deepEqual(target.getCellLink(0, 1, 5), { ...link, tooltip: undefined });
+});
+
+test('foreign clipboard resolves explicit sheets and names in the destination workbook', () => {
+    const source = new Model('Source', 'en', 'UTC', 'en');
+    const target = new Model('Target', 'en', 'UTC', 'en');
+    source.newSheet();
+    source.renameSheet(1, 'Inputs');
+    source.setUserInput(1, 1, 1, '1');
+    source.newDefinedName({ name: 'Multiplier', formula: '=2' });
+    source.setSelectedSheet(0);
+    source.setUserInput(0, 1, 1, '=Inputs!$A$1*Multiplier');
+
+    target.newSheet();
+    target.newSheet();
+    target.renameSheet(2, 'Inputs');
+    target.setUserInput(2, 1, 1, '5');
+    target.newDefinedName({ name: 'Multiplier', formula: '=3' });
+    target.setSelectedSheet(0);
+    target.setSelectedCell(1, 4);
+    target.pastePortableClipboard(portableCopy(source));
+
+    assert.equal(target.getCellContent(0, 1, 4), '=Inputs!$A$1*Multiplier');
+    assert.equal(target.getFormattedCellValue(0, 1, 4), '15');
+});
+
+test('guarded cut rejects changed source merges and replaced spill children', () => {
+    const mergeModel = new Model('Changed merge', 'en', 'UTC', 'en');
+    mergeModel.setUserInput(0, 1, 1, 'Source');
+    const mergeCut = mergeModel.captureWorkbookClipboard(true);
+    mergeModel.mergeCells({ sheet: 0, row: 1, column: 1, width: 2, height: 1 });
+    mergeModel.setUserInput(0, 1, 5, 'Keep E1');
+    mergeModel.setSelectedCell(1, 4);
+    assert.equal(mergeModel.pasteCutFromClipboardIfCurrent(0, mergeCut.clipboard, mergeCut.cut_source), false);
+    assert.equal(mergeModel.getCellContent(0, 1, 5), 'Keep E1');
+    assert.equal(mergeModel.getCellContent(0, 1, 1), 'Source');
+
+    const spillModel = new Model('Changed spill', 'en', 'UTC', 'en');
+    spillModel.setUserInput(0, 1, 1, '=SEQUENCE(2)');
+    spillModel.setSelectedRange(1, 1, 2, 1);
+    const spillCut = spillModel.captureWorkbookClipboard(true);
+    spillModel.setUserInput(0, 2, 1, 'Peer edit');
+    spillModel.setSelectedCell(1, 3);
+    assert.equal(spillModel.pasteCutFromClipboardIfCurrent(0, spillCut.clipboard, spillCut.cut_source), false);
+    assert.equal(spillModel.getCellContent(0, 2, 1), 'Peer edit');
+});
+
+test('guarded cut moves a recalculated spill with unchanged ownership and extent', () => {
+    const model = new Model('Spill cut', 'en', 'UTC', 'en');
+    model.setUserInput(0, 1, 5, '1');
+    model.setUserInput(0, 1, 1, '=SEQUENCE(2)*$E$1');
+    model.setSelectedRange(1, 1, 2, 1);
+    const cut = model.captureWorkbookClipboard(true);
+    model.setUserInput(0, 1, 5, '2');
+    model.setSelectedCell(1, 3);
+
+    assert.equal(model.pasteCutFromClipboardIfCurrent(0, cut.clipboard, cut.cut_source), true);
+    assert.equal(model.getCellContent(0, 1, 1), '');
+    assert.equal(model.getFormattedCellValue(0, 2, 3), '4');
+});

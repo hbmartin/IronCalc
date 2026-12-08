@@ -153,7 +153,7 @@ const Editor = (options: EditorOptions) => {
 
   useEffect(() => {
     const cell = workbookState.getEditingCell();
-    if (!cell) {
+    if (!canEdit || !cell) {
       return;
     }
     const { editorWidth, editorHeight } = cell;
@@ -175,7 +175,7 @@ const Editor = (options: EditorOptions) => {
   const onChange = useCallback(() => {
     const textarea = textareaRef.current;
     const cell = workbookState.getEditingCell();
-    if (!textarea || !cell) {
+    if (!canEdit || !textarea || !cell) {
       return;
     }
     const value = textarea.value;
@@ -199,9 +199,13 @@ const Editor = (options: EditorOptions) => {
     // Should we stop propagations?
     // event.stopPropagation();
     // event.preventDefault();
-  }, [workbookState, model, onTextUpdated, type]);
+  }, [canEdit, workbookState, model, onTextUpdated, type]);
 
-  const onBlur = useCallback(() => {
+  const onBlur = (event: React.FocusEvent<HTMLTextAreaElement>) => {
+    // Disabling the focused textarea can blur it during the DOM commit.
+    if (!canEdit || event.currentTarget.disabled) {
+      return;
+    }
     const cell = workbookState.getEditingCell();
     if (type !== cell?.focus) {
       // If the onBlur event is called because we switch from the cell editor to the formula editor
@@ -225,11 +229,11 @@ const Editor = (options: EditorOptions) => {
       workbookState.clearEditingCell();
     }
     onEditEnd();
-  }, [model, workbookState, onEditEnd, type]);
+  };
 
   const cell = workbookState.getEditingCell();
 
-  const showEditor = cell !== null || type === "formula-bar";
+  const showEditor = (canEdit && cell !== null) || type === "formula-bar";
   const mtext = cell ? workbookState.getEditingText() : originalText;
   // In read-only mode the formula is rendered as plain grey text
   const styledFormula = canEdit
@@ -390,7 +394,7 @@ const Editor = (options: EditorOptions) => {
           defaultValue={text}
           spellCheck="false"
           onKeyDown={(event) => {
-            if (handleHelperKeyDown(event)) {
+            if (!canEdit || handleHelperKeyDown(event)) {
               return;
             }
             try {

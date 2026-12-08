@@ -120,40 +120,39 @@ impl<'a> UserModel<'a> {
     ) -> Result<PreparedClipboard<'a>, String> {
         let (r1, c1, r2, c2) = source_range;
         let view = self.get_selected_view();
-        let mut areas = vec![
-            Area {
+        let mut areas = vec![Area {
+            sheet: view.sheet,
+            row: view.row,
+            column: view.column,
+            width: c2 - c1 + 1,
+            height: r2 - r1 + 1,
+        }];
+        if !plan.portable {
+            areas.push(Area {
                 sheet: source_sheet,
                 row: r1,
                 column: c1,
                 width: c2 - c1 + 1,
                 height: r2 - r1 + 1,
-            },
-            Area {
-                sheet: view.sheet,
-                row: view.row,
-                column: view.column,
-                width: c2 - c1 + 1,
-                height: r2 - r1 + 1,
-            },
-        ];
-        for m in self.model.get_merged_cells(source_sheet)? {
-            if m.intersects(r1, c1, c2 - c1 + 1, r2 - r1 + 1) {
-                let row = m.row + view.row - r1;
-                let column = m.column + view.column - c1;
-                // Invalid translated merges are skipped by the prepared operation.
-                if row > 0
-                    && column > 0
-                    && row + m.height - 1 <= crate::constants::LAST_ROW
-                    && column + m.width - 1 <= crate::constants::LAST_COLUMN
-                {
-                    areas.push(Area {
-                        sheet: view.sheet,
-                        row,
-                        column,
-                        width: m.width,
-                        height: m.height,
-                    });
-                }
+            });
+        }
+        let mut footprint = ClipboardFootprintBuilder::new(&areas);
+        for m in &plan.source_merges {
+            let row = m.row + view.row - r1;
+            let column = m.column + view.column - c1;
+            // The portable path already validates merges as part of the paste area.
+            if row > 0
+                && column > 0
+                && row + m.height - 1 <= crate::constants::LAST_ROW
+                && column + m.width - 1 <= crate::constants::LAST_COLUMN
+            {
+                areas.push(Area {
+                    sheet: view.sheet,
+                    row,
+                    column,
+                    width: m.width,
+                    height: m.height,
+                });
             }
         }
         for &(sheet, row, column, _) in &plan.formula_updates {
@@ -167,7 +166,6 @@ impl<'a> UserModel<'a> {
         }
         let mut positions = HashSet::new();
         let mut owners = HashSet::new();
-        let mut footprint = ClipboardFootprintBuilder::new(&areas[..2]);
         while let Some(area) = areas.pop() {
             footprint.include(&area);
             let ws = self.model.workbook.worksheet(area.sheet)?;

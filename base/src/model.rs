@@ -2570,6 +2570,33 @@ impl<'a> Model<'a> {
         Ok(value.to_string())
     }
 
+    pub(crate) fn rebase_portable_clipboard_input(
+        &mut self,
+        value: &str,
+        source: &CellReferenceIndex,
+        target: &CellReferenceIndex,
+    ) -> Result<String, String> {
+        let Some(body) = value.strip_prefix('=') else {
+            return Ok(value.to_string());
+        };
+        let sheet = self.workbook.worksheet(target.sheet)?.get_name();
+        let from = CellReferenceRC {
+            sheet: sheet.clone(),
+            row: source.row,
+            column: source.column,
+        };
+        let node = self.parse_internal_formula(body, &from);
+        let to = CellReferenceRC {
+            sheet,
+            row: target.row,
+            column: target.column,
+        };
+        Ok(format!(
+            "={}",
+            to_localized_string(&node, &to, self.locale, self.language)
+        ))
+    }
+
     /// Returns the formula in (`sheet`, `row`, `column`) if any
     ///
     /// # Examples
@@ -2656,6 +2683,32 @@ impl<'a> Model<'a> {
             },
             None => Ok(None),
         }
+    }
+
+    pub(crate) fn get_canonical_a1_formula(
+        &self,
+        sheet: u32,
+        row: i32,
+        column: i32,
+    ) -> Result<Option<String>, String> {
+        let worksheet = self.workbook.worksheet(sheet)?;
+        let Some(index) = worksheet
+            .cell(row, column)
+            .and_then(|cell| cell.get_formula())
+        else {
+            return Ok(None);
+        };
+        let (node, _) = self
+            .parsed_formulas
+            .get(sheet as usize)
+            .and_then(|formulas| formulas.get(index as usize))
+            .ok_or("Missing clipboard formula")?;
+        let context = CellReferenceRC {
+            sheet: worksheet.get_name(),
+            row,
+            column,
+        };
+        Ok(Some(format!("={}", to_english_string(node, &context))))
     }
 
     /// Updates the value of a cell with some text

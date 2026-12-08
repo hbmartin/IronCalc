@@ -14,9 +14,10 @@ use ironcalc_base::{
     },
     types::{CellType, Color, Link, Style, StyleIncludes},
     worksheet::NavigationDirection,
-    BorderArea, ClipboardData, DefinedNameEntry, ExternalReplayError, HistoryConflict,
-    LocalReplayError, NamedFunctionEntry, UserModel as BaseModel, COLUMN_WIDTH_FACTOR,
-    DEFAULT_COLUMN_WIDTH, DEFAULT_ROW_HEIGHT, ROW_HEIGHT_FACTOR,
+    BorderArea, Clipboard, ClipboardCutSource, ClipboardData, DefinedNameEntry,
+    ExternalReplayError, HistoryConflict, LocalReplayError, NamedFunctionEntry, PortableClipboard,
+    UserModel as BaseModel, COLUMN_WIDTH_FACTOR, DEFAULT_COLUMN_WIDTH, DEFAULT_ROW_HEIGHT,
+    ROW_HEIGHT_FACTOR,
 };
 
 fn to_js_error(error: String) -> JsError {
@@ -1307,6 +1308,46 @@ impl Model {
         self.model
             .paste_from_clipboard(source_sheet, source_range, &clipboard, is_cut)
             .map_err(|e| to_js_error(e.to_string()))
+    }
+
+    #[wasm_bindgen(
+        js_name = "captureWorkbookClipboard",
+        unchecked_return_type = "ClipboardCapture"
+    )]
+    pub fn capture_workbook_clipboard(&self, cut: bool) -> Result<JsValue, JsError> {
+        let capture = self
+            .model
+            .capture_workbook_clipboard(cut)
+            .map_err(to_js_error)?;
+        serde_wasm_bindgen::to_value(&capture).map_err(|error| to_js_error(error.to_string()))
+    }
+
+    #[wasm_bindgen(js_name = "pasteCutFromClipboardIfCurrent")]
+    pub fn paste_cut_from_clipboard_if_current(
+        &mut self,
+        sheet: u32,
+        #[wasm_bindgen(unchecked_param_type = "Clipboard")] clipboard: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "ClipboardCutSource")] source: JsValue,
+    ) -> Result<bool, JsError> {
+        let clipboard: Clipboard = serde_wasm_bindgen::from_value(clipboard)
+            .map_err(|error| to_js_error(error.to_string()))?;
+        let source: ClipboardCutSource = serde_wasm_bindgen::from_value(source)
+            .map_err(|error| to_js_error(error.to_string()))?;
+        self.model
+            .paste_cut_from_clipboard_if_current(sheet, &clipboard, &source)
+            .map_err(to_js_error)
+    }
+
+    #[wasm_bindgen(js_name = "pastePortableClipboard")]
+    pub fn paste_portable_clipboard(
+        &mut self,
+        #[wasm_bindgen(unchecked_param_type = "PortableClipboard")] copy: JsValue,
+    ) -> Result<(), JsError> {
+        let copy: PortableClipboard =
+            serde_wasm_bindgen::from_value(copy).map_err(|error| to_js_error(error.to_string()))?;
+        self.model
+            .paste_portable_clipboard(copy)
+            .map_err(to_js_error)
     }
 
     /// Whether the cells that `clipboard` was copied from on `sheet` still hold

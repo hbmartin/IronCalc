@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used)]
-use crate::types::Color;
+use crate::{types::Color, UserModel};
 
 use crate::{constants::DEFAULT_COLUMN_WIDTH, test::user_model::util::new_empty_user_model};
 
@@ -275,4 +275,73 @@ fn deleting_the_last_visible_sheet_is_refused() {
     model.delete_sheet(1).unwrap();
     assert_eq!(model.get_worksheets_properties().len(), 1);
     assert_eq!(model.get_selected_sheet(), 0);
+}
+
+#[test]
+fn redo_cannot_delete_the_last_visible_sheet_after_a_peer_hides_the_other_sheet() {
+    let mut model = new_empty_user_model();
+    model.new_sheet().unwrap();
+    model.delete_sheet(0).unwrap();
+    model.undo().unwrap();
+    model.flush_send_queue();
+
+    let mut peer = UserModel::from_bytes(&model.to_bytes(), "en").unwrap();
+    peer.hide_sheet(1).unwrap();
+    model
+        .apply_external_diffs(&peer.flush_send_queue())
+        .unwrap();
+
+    let selected = model.get_selected_sheet();
+    let mut idle_peer = new_empty_user_model();
+    assert_eq!(
+        model.redo(),
+        Err("Cannot delete the last visible sheet".into())
+    );
+    assert!(model.can_redo());
+    assert_eq!(model.get_selected_sheet(), selected);
+    assert_eq!(model.get_worksheets_properties().len(), 2);
+    assert_eq!(model.flush_send_queue(), idle_peer.flush_send_queue());
+
+    peer.unhide_sheet(1).unwrap();
+    model
+        .apply_external_diffs(&peer.flush_send_queue())
+        .unwrap();
+    model.redo().unwrap();
+    assert_eq!(model.get_worksheets_properties().len(), 1);
+}
+
+#[test]
+fn undo_cannot_remove_the_last_visible_added_or_duplicated_sheet() {
+    for duplicate in [false, true] {
+        let mut model = new_empty_user_model();
+        if duplicate {
+            model.duplicate_sheet(0).unwrap();
+        } else {
+            model.new_sheet().unwrap();
+        }
+        model.flush_send_queue();
+
+        let mut peer = UserModel::from_bytes(&model.to_bytes(), "en").unwrap();
+        peer.hide_sheet(0).unwrap();
+        model
+            .apply_external_diffs(&peer.flush_send_queue())
+            .unwrap();
+
+        let selected = model.get_selected_sheet();
+        assert_eq!(
+            model.undo(),
+            Err("Cannot delete the last visible sheet".into())
+        );
+        assert!(model.can_undo());
+        assert!(!model.can_redo());
+        assert_eq!(model.get_selected_sheet(), selected);
+        assert_eq!(model.get_worksheets_properties().len(), 2);
+
+        peer.unhide_sheet(0).unwrap();
+        model
+            .apply_external_diffs(&peer.flush_send_queue())
+            .unwrap();
+        model.undo().unwrap();
+        assert_eq!(model.get_worksheets_properties().len(), 1);
+    }
 }

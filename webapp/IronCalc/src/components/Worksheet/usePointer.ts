@@ -34,6 +34,7 @@ interface PointerSettings {
   onAreaSelected: () => void;
   model: Model;
   workbookState: WorkbookState;
+  canEdit: boolean;
   refresh: () => void;
 }
 
@@ -400,7 +401,7 @@ const usePointer = (options: PointerSettings): PointerEvents => {
       const editingCell = workbookState.getEditingCell();
       const cell = worksheet.getCellByCoordinates(x, y);
       if (cell) {
-        if (editingCell) {
+        if (options.canEdit && editingCell) {
           if (
             model.getSelectedSheet() === editingCell.sheet &&
             cell.row === editingCell.row &&
