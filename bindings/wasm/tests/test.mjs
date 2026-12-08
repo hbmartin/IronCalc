@@ -494,6 +494,25 @@ test('only the original error for the latest blocked history attempt can skip', 
     assert.throws(() => model.undo(), { conflictKind: "clipboard" });
 });
 
+test('undo that would remove the last visible sheet is a skippable conflict', () => {
+    const model = new Model('Sheets', 'en', 'UTC', 'en');
+    model.newSheet();
+    model.flushSendQueue();
+    const peer = Model.fromBytes(model.toBytes(), 'en');
+    peer.hideSheet(0);
+    model.applyExternalDiffs(peer.flushSendQueue());
+
+    let blocked;
+    assert.throws(() => model.undo(), error => {
+        blocked = error;
+        return error.name === 'IronCalcMergeHistoryConflict'
+            && error.conflictKind === 'sheet-visibility';
+    });
+    assert.equal(model.getWorksheetsProperties().length, 2);
+    assert.equal(model.skipBlockedHistory(blocked), true);
+    assert.equal(model.getWorksheetsProperties().length, 2);
+});
+
 test('Merge cells variants', () => {
     const model = new Model('Workbook1', 'en', 'UTC', 'en');
 
@@ -667,10 +686,16 @@ test('foreign merges include covered blanks, replay, and reject partial footprin
     target.flushSendQueue();
     const before = target.toBytes();
     const peer = Model.fromBytes(before, 'en');
-    assert.throws(
-        () => target.pastePortableClipboard({ ...clipboard, range: [1, 1, 1, 2] }),
-        /merged cell/,
-    );
+    // A copy that is not usable (its merges do not fit its range, or this
+    // build cannot decode a cell) pastes nothing, so the host pastes its text.
+    const [first, ...rest] = clipboard.cells;
+    for (const unusable of [
+        { ...clipboard, range: [1, 1, 1, 2] },
+        { ...clipboard, cells: [{ ...first, value: { Unknown: 1 } }, ...rest] },
+        { ...clipboard, cells: [{ ...first, value: { Number: null } }, ...rest] },
+    ]) {
+        assert.equal(target.pastePortableClipboard(unusable), false);
+    }
     assert.deepEqual(target.toBytes(), before);
     assert.deepEqual(target.flushSendQueue(), peer.flushSendQueue());
 
@@ -680,7 +705,7 @@ test('foreign merges include covered blanks, replay, and reject partial footprin
     assert.deepEqual(target.toBytes(), atSheetEdge);
 
     target.setSelectedCell(1, 4);
-    target.pastePortableClipboard(clipboard);
+    assert.equal(target.pastePortableClipboard(clipboard), true);
     const translated = [{ row: 1, column: 4, width: 3, height: 1 }];
     assert.deepEqual(target.getMergedCells(0), translated);
     peer.applyExternalDiffs(target.flushSendQueue());

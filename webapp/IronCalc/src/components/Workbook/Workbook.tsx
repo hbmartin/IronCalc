@@ -23,6 +23,7 @@ import {
   type ClipboardInput,
   readNativeClipboard,
   readToolbarClipboard,
+  sameClipboardText,
   type WorkbookClipboard,
   writeWorkbookClipboard,
 } from "../clipboard";
@@ -81,7 +82,7 @@ type WorkbookDialog =
       history: boolean;
     }
   | {
-      // A blocked merge, paste or autofill entry that the model can skip
+      // A blocked merge, paste, autofill or sheet entry that the model can skip
       kind: "blocked-history";
       direction: "undo" | "redo";
       error: Error;
@@ -163,11 +164,7 @@ const Workbook = (
     if ((previous && previous.model !== model) || !canEdit) {
       clearPendingCut();
     }
-    if (!canEdit && workbookState.getEditingCell()) {
-      workbookState.clearEditingCell();
-      setRedrawId((id) => id + 1);
-    }
-  }, [canEdit, clearPendingCut, model, modalScope, workbookState]);
+  }, [canEdit, clearPendingCut, model, modalScope]);
   // The cut range lives in the state object, so a cut ends with it.
   useLayoutEffect(
     () => () => {
@@ -267,6 +264,31 @@ const Workbook = (
       }
     }
   }, [rootRef]);
+  // Turning read-only drops an edit in progress the way Escape does: the view
+  // returns to the edited cell's sheet, which the user may have left to pick
+  // a reference. The disabled editor loses focus, so the workbook takes it
+  // back unless focus has moved outside the workbook.
+  useLayoutEffect(() => {
+    const cell = workbookState.getEditingCell();
+    if (canEdit || !cell) {
+      return;
+    }
+    try {
+      model.setSelectedSheet(cell.sheet);
+    } catch {
+      // The sheet no longer exists: keep the current view.
+    }
+    workbookState.clearEditingCell();
+    const root = rootRef.current;
+    const active = root?.ownerDocument.activeElement;
+    if (
+      root &&
+      (!active || active === root.ownerDocument.body || root.contains(active))
+    ) {
+      focusWorkbook();
+    }
+    setRedrawId((id) => id + 1);
+  }, [canEdit, focusWorkbook, model, rootRef, workbookState]);
   const historyConflictMessage = (error: Error) => {
     const kind = "conflictKind" in error ? error.conflictKind : undefined;
     switch (kind) {
@@ -278,14 +300,17 @@ const Workbook = (
         return t("historyConflict.autofillMessage");
       case "clipboard":
         return t("historyConflict.clipboardMessage");
+      case "sheet-visibility":
+        return t("historyConflict.sheetVisibilityMessage");
       default:
         return t("historyConflict.genericMessage");
     }
   };
-  // A blocked merge, paste or autofill history entry opens the skip dialog and
-  // never throws (a wasm build that cannot skip that exact entry shows an alert
-  // instead). Other failures show an alert and are rethrown when `rethrow` is
-  // set so a host application calling the imperative handle learns of them.
+  // A blocked merge, paste, autofill or sheet history entry opens the skip
+  // dialog and never throws (a wasm build that cannot skip that exact entry
+  // shows an alert instead). Other failures show an alert and are rethrown
+  // when `rethrow` is set so a host application calling the imperative handle
+  // learns of them.
   // Each of these dialogs replaces whatever dialog is open, and a later
   // successful call may close it (see `closesAfterReplay`).
   const replayHistory = (direction: "undo" | "redo", rethrow: boolean) => {
@@ -501,8 +526,12 @@ const Workbook = (
           setRedrawId((id) => id + 1);
         }
 
-        if (copy && typeof model.pastePortableClipboard === "function") {
-          model.pastePortableClipboard(copy);
+        // A copy this build cannot read (false) pastes as text.
+        if (
+          copy &&
+          typeof model.pastePortableClipboard === "function" &&
+          model.pastePortableClipboard(copy)
+        ) {
           clearPendingCut();
           setRedrawId((id) => id + 1);
           return true;
@@ -601,9 +630,20 @@ const Workbook = (
         return;
       }
       try {
+        const text = await navigator.clipboard.readText();
+        // Only the text can be read here. If it is the text of this
+        // workbook's own copy, paste that copy with its formulas and styles.
+        // A cut never matches on text alone: it would move cells.
+        const operation = lastClipboard.current;
         data = {
-          text: await navigator.clipboard.readText(),
-          marker: null,
+          text,
+          marker:
+            operation &&
+            !operation.cut &&
+            operation.model === model &&
+            sameClipboardText(text, operation.data.csv)
+              ? operation.marker
+              : null,
           copy: null,
         };
       } catch {
