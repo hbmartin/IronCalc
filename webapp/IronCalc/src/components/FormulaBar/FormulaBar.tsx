@@ -18,6 +18,9 @@ type FormulaBarProps = {
   onTextUpdated: () => void;
   openDrawer: () => void;
   canEdit: boolean;
+  // Whether the selected cell can be edited (false for array formulas and on
+  // WASM builds that cannot keep a draft on its cell)
+  canEditCell: boolean;
 };
 
 function FormulaBar(properties: FormulaBarProps) {
@@ -71,7 +74,7 @@ function FormulaBar(properties: FormulaBarProps) {
           // textarea's focus/caret placement, so the first click would set the
           // editing cell but never focus the editor.
           onPointerDown={(event) => {
-            if (!properties.canEdit) {
+            if (!properties.canEditCell) {
               return;
             }
             const editing = workbookState.syncEditingCell(model);
@@ -113,7 +116,7 @@ function FormulaBar(properties: FormulaBarProps) {
             }}
             onTextUpdated={onTextUpdated}
             type="formula-bar"
-            canEdit={properties.canEdit}
+            canEdit={properties.canEditCell}
           />
         </div>
       </div>

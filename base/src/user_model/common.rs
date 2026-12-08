@@ -14,6 +14,7 @@ use crate::{
         utils::{is_valid_column_number, is_valid_row},
     },
     model::{DefinedNameEntry, FmtSettings, Model, NamedFunctionCheck, NamedFunctionEntry},
+    range_anchors::RangeAnchorPosition,
     types::{
         Alignment, ArrayKind, BorderItem, Cell, CellType, Col, Color, DateSystem,
         HorizontalAlignment, IterativeCalculation, MergedCell, SheetProperties, SheetState, Style,
@@ -2675,6 +2676,34 @@ impl<'a> UserModel<'a> {
     /// Identifies a worksheet for the lifetime of this model instance.
     pub fn get_worksheet_instance_id(&self, index: usize) -> Option<u64> {
         self.model.worksheet_instances.get(index)
+    }
+
+    /// Remembers a range of the worksheet at index `sheet` for this model
+    /// instance. The anchor follows its cells through row and column inserts,
+    /// deletes and moves, local or from another user, and through undo and
+    /// redo. It is not saved and not part of the history: release it with
+    /// [UserModel::release_range_anchor] when it is no longer needed.
+    pub fn create_range_anchor(
+        &mut self,
+        sheet: u32,
+        row_start: i32,
+        column_start: i32,
+        row_end: i32,
+        column_end: i32,
+    ) -> Result<u32, String> {
+        self.model
+            .create_range_anchor(sheet, row_start, column_start, row_end, column_end)
+    }
+
+    /// Where the anchor is now, or `None` once its worksheet or all of its rows
+    /// or columns were deleted, or it was released.
+    pub fn get_range_anchor(&self, anchor: u32) -> Option<RangeAnchorPosition> {
+        self.model.get_range_anchor(anchor)
+    }
+
+    /// Forgets the anchor. Unknown anchors are ignored.
+    pub fn release_range_anchor(&mut self, anchor: u32) {
+        self.model.release_range_anchor(anchor);
     }
 
     /// Sets the workbook theme.

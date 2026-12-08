@@ -202,7 +202,12 @@ impl Model<'_> {
             .collect()
     }
 
-    pub(super) fn restore_axis_before_images(&mut self, images: SavedImages, edit: CseAxisEdit) {
+    /// Moves the runtime state that follows cells (CSE before-images and range
+    /// anchors) through a row or column insert, delete or move. Every one of
+    /// them calls this exactly once, whether it is local, an undo or redo, or
+    /// applied from another user.
+    pub(super) fn finish_axis_edit(&mut self, images: SavedImages, edit: CseAxisEdit) {
+        self.shift_range_anchors(edit.sheet, edit.rows, edit.start, edit.edit);
         if images.is_empty() {
             return;
         }

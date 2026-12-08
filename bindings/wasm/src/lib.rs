@@ -961,6 +961,41 @@ impl Model {
         serde_wasm_bindgen::to_value(&sheets).unwrap()
     }
 
+    /// Remembers a range of a worksheet for the lifetime of this model. The
+    /// anchor follows its cells through row and column inserts, deletes and
+    /// moves, local or from another user, and through undo and redo. It is not
+    /// saved: release it with `releaseRangeAnchor` when it is no longer needed.
+    #[wasm_bindgen(js_name = "createRangeAnchor")]
+    pub fn create_range_anchor(
+        &mut self,
+        sheet: u32,
+        row_start: i32,
+        column_start: i32,
+        row_end: i32,
+        column_end: i32,
+    ) -> Result<u32, JsError> {
+        self.model
+            .create_range_anchor(sheet, row_start, column_start, row_end, column_end)
+            .map_err(to_js_error)
+    }
+
+    /// Where the anchor is now, or undefined once its worksheet or all of its
+    /// rows or columns were deleted, or it was released.
+    #[wasm_bindgen(
+        js_name = "getRangeAnchor",
+        unchecked_return_type = "RangeAnchor | undefined"
+    )]
+    pub fn get_range_anchor(&self, anchor: u32) -> Result<JsValue, JsError> {
+        serde_wasm_bindgen::to_value(&self.model.get_range_anchor(anchor))
+            .map_err(|e| to_js_error(e.to_string()))
+    }
+
+    /// Forgets the anchor. Unknown anchors are ignored.
+    #[wasm_bindgen(js_name = "releaseRangeAnchor")]
+    pub fn release_range_anchor(&mut self, anchor: u32) {
+        self.model.release_range_anchor(anchor);
+    }
+
     #[wasm_bindgen(js_name = "getSelectedSheet")]
     pub fn get_selected_sheet(&self) -> u32 {
         self.model.get_selected_sheet()

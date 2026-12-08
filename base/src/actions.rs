@@ -861,7 +861,7 @@ impl<'a> Model<'a> {
                 delta: column_count,
             },
         )?;
-        self.restore_axis_before_images(
+        self.finish_axis_edit(
             before_images,
             CseAxisEdit {
                 sheet,
@@ -1025,7 +1025,7 @@ impl<'a> Model<'a> {
                 delta: -column_count,
             },
         )?;
-        self.restore_axis_before_images(
+        self.finish_axis_edit(
             before_images,
             CseAxisEdit {
                 sheet,
@@ -1308,7 +1308,7 @@ impl<'a> Model<'a> {
                 delta: row_count,
             },
         )?;
-        self.restore_axis_before_images(
+        self.finish_axis_edit(
             before_images,
             CseAxisEdit {
                 sheet,
@@ -1448,7 +1448,7 @@ impl<'a> Model<'a> {
                 delta: -row_count,
             },
         )?;
-        self.restore_axis_before_images(
+        self.finish_axis_edit(
             before_images,
             CseAxisEdit {
                 sheet,
@@ -2032,7 +2032,7 @@ impl<'a> Model<'a> {
             })
             .collect();
 
-        self.restore_axis_before_images(
+        self.finish_axis_edit(
             before_images,
             CseAxisEdit {
                 sheet,
@@ -2148,7 +2148,7 @@ impl<'a> Model<'a> {
             })
             .collect();
 
-        self.restore_axis_before_images(
+        self.finish_axis_edit(
             before_images,
             CseAxisEdit {
                 sheet,
