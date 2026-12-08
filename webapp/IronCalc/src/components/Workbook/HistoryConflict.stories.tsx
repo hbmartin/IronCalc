@@ -2189,7 +2189,10 @@ function sheetPointer(container: HTMLElement, model: Model) {
     throw new Error("Expected a worksheet canvas");
   }
   // Storybook uses synthetic pointer events, which have no native capture.
-  Object.defineProperty(grid, "setPointerCapture", { value: fn() });
+  Object.defineProperty(grid, "setPointerCapture", {
+    configurable: true,
+    value: fn(),
+  });
   const atColumn = (column: number) => {
     const sheet = model.getSelectedSheet();
     let x = headerColumnWidth;
@@ -2279,12 +2282,12 @@ export const DeletedFormulaReferenceCanBeReplaced: Story = {
     });
     actions.current?.refresh();
     await userEvent.keyboard("{Enter}{Tab}");
-    await expect(state.getEditingText()).toBe("=1+");
+    await expect(state.getEditingText()).toBe("=1+#REF!");
     await expect(state.getEditingCell()?.referencedRange).toBeNull();
     await expect(model.getCellContent(0, 1, 1)).toBe("Saved");
     outside.focus();
     await expect(outside).toHaveFocus();
-    await expect(state.getEditingText()).toBe("=1+");
+    await expect(state.getEditingText()).toBe("=1+#REF!");
     await expect(model.getCellContent(0, 1, 1)).toBe("Saved");
 
     model.setSelectedSheet(1);
@@ -2324,10 +2327,135 @@ async function draftWithDeletedReference(
 
   editAsPeer(model, (peer) => peer.deleteSheet(1));
   actions.current?.refresh();
-  await expect(state.getEditingText()).toBe(formula);
-  await expect(state.getEditingCell()?.needsReplacementReference).toBe(true);
+  await expect(state.getEditingText()).toBe(`${formula}#REF!`);
+  await expect(state.getEditingCell()?.missingReferenceAt).toBe(formula.length);
+  await waitFor(() =>
+    expect(activeCellEditor(container)).toHaveValue(`${formula}#REF!`),
+  );
   return container;
 }
+
+function activeCellEditor(container: HTMLElement) {
+  const editor = container.querySelector<HTMLTextAreaElement>(
+    ".ic-worksheet-editor-wrapper textarea",
+  );
+  if (!editor) {
+    throw new Error("Expected a cell editor");
+  }
+  return editor;
+}
+
+// Simulate a native input without a keydown, before a scheduled redraw can
+// rewrite the textarea. The native setter bypasses React's value tracker.
+function appendNativeInput(editor: HTMLTextAreaElement, text: string) {
+  const value = editor.value + text;
+  Object.getOwnPropertyDescriptor(
+    HTMLTextAreaElement.prototype,
+    "value",
+  )?.set?.call(editor, value);
+  editor.setSelectionRange(value.length, value.length);
+  editor.dispatchEvent(
+    new InputEvent("input", {
+      bubbles: true,
+      inputType: "insertFromPaste",
+      data: text,
+    }),
+  );
+}
+
+export const DraftInputFollowsPeerReferenceChanges: Story = {
+  args: { direction: "undo" },
+  globals: { locale: "en-US" },
+  play: async ({ mount, canvasElement }) => {
+    const model = new Model("Pending formula input", "en", "UTC", "en");
+    const actions = createRef<WorkbookActions>();
+    const state = new WorkbookState();
+    model.newSheet();
+    model.renameSheet(1, "Source");
+    model.setUserInput(1, 1, 2, "10");
+    model.setSelectedSheet(0);
+    await mount(renderTestWorkbook(model, actions, state));
+    const container = workbookContainer(canvasElement);
+    const editor = activeCellEditor(container);
+    const pickReference = () => {
+      model.setSelectedSheet(1);
+      actions.current?.refresh();
+      const pointer = sheetPointer(container, model);
+      fireEvent.pointerDown(pointer.grid, pointer.atColumn(2));
+      fireEvent.pointerUp(pointer.grid, pointer.atColumn(2));
+    };
+    const startFormula = async () => {
+      model.setSelectedSheet(0);
+      model.setSelectedCell(1, 1);
+      actions.current?.refresh();
+      container.focus();
+      await userEvent.keyboard("=SUM(");
+      pickReference();
+    };
+    await startFormula();
+    await expect(editor).toHaveValue("=SUM(Source!B1");
+    editAsPeer(model, (peer) => peer.renameSheet(1, "Data"));
+    actions.current?.refresh();
+    appendNativeInput(editor, ")");
+    await expect(state.getEditingText()).toBe("=SUM(Data!B1)");
+    await userEvent.keyboard("{Enter}");
+    await expect(model.getFormattedCellValue(0, 1, 1)).toBe("10");
+
+    await startFormula();
+    await expect(editor).toHaveValue("=SUM(Data!B1");
+    fireEvent.compositionStart(editor);
+    appendNativeInput(editor, "*2");
+    editAsPeer(model, (peer) => peer.renameSheet(1, "Final"));
+    actions.current?.refresh();
+    await waitFor(() =>
+      expect(
+        container.querySelector(".ic-formula-bar-editor-wrapper textarea"),
+      ).toHaveValue("=SUM(Final!B1"),
+    );
+    await expect(editor).toHaveValue("=SUM(Data!B1*2");
+    appendNativeInput(editor, ")");
+    fireEvent.compositionEnd(editor);
+    await expect(state.getEditingText()).toBe("=SUM(Final!B1*2)");
+    await userEvent.keyboard("{Enter}");
+    await expect(model.getFormattedCellValue(0, 1, 1)).toBe("20");
+
+    await startFormula();
+    await expect(editor).toHaveValue("=SUM(Final!B1");
+    editAsPeer(model, (peer) => peer.deleteSheet(1));
+    const saved = model.getCellContent(0, 1, 1);
+    actions.current?.refresh();
+    appendNativeInput(editor, ")");
+    await expect(editor).toHaveValue("=SUM(#REF!)");
+    await userEvent.keyboard("{Enter}{Tab}");
+    await expect(model.getCellContent(0, 1, 1)).toBe(saved);
+    await expect(state.getEditingCell()?.missingReferenceAt).toBe(5);
+    editor.setSelectionRange(5, 10);
+    await userEvent.keyboard("7{Enter}");
+    await expect(model.getCellContent(0, 1, 1)).toBe("=SUM(7)");
+  },
+};
+
+export const PendingReferenceExtendsFromItsMovedEndpoint: Story = {
+  args: { direction: "undo" },
+  globals: { locale: "en-US" },
+  play: async ({ mount, canvasElement }) => {
+    const model = new Model("Moved reference endpoint", "en", "UTC", "en");
+    const actions = createRef<WorkbookActions>();
+    const state = new WorkbookState();
+    model.setUserInput(0, 2, 1, "10");
+    model.setUserInput(0, 3, 1, "20");
+    await mount(renderTestWorkbook(model, actions, state));
+    workbookContainer(canvasElement).focus();
+    await userEvent.keyboard("=SUM({ArrowDown}{Shift>}{ArrowDown}{/Shift}");
+    await expect(state.getEditingText()).toBe("=SUM(A2:A3");
+    editAsPeer(model, (peer) => peer.moveRows(0, 3, 1, -1));
+    actions.current?.refresh();
+    await userEvent.keyboard("{Shift>}{ArrowDown}{/Shift}");
+    await expect(state.getEditingText()).toBe("=SUM(A3");
+    await userEvent.keyboard("){Enter}");
+    await expect(model.getFormattedCellValue(0, 1, 1)).toBe("10");
+  },
+};
 
 export const EscapeClosesHelperAndKeepsDraft: Story = {
   args: { direction: "undo" },
@@ -2349,11 +2477,14 @@ export const EscapeClosesHelperAndKeepsDraft: Story = {
     await waitFor(() => expect(page.querySelector(".ic-fh")).not.toBeNull());
     await userEvent.keyboard("{Escape}");
     await waitFor(() => expect(page.querySelector(".ic-fh")).toBeNull());
-    await expect(state.getEditingText()).toBe("=SUM(");
+    await expect(state.getEditingText()).toBe("=SUM(#REF!");
 
     await userEvent.keyboard("{Escape}");
     await expect(state.getEditingCell()).toBeNull();
     await expect(model.getCellContent(0, 1, 1)).toBe("Saved");
+    workbookContainer(canvasElement).focus();
+    await userEvent.keyboard("=SUM(");
+    await waitFor(() => expect(page.querySelector(".ic-fh")).not.toBeNull());
   },
 };
 
@@ -2385,20 +2516,212 @@ export const KeptDraftOwnsWorkbookFocus: Story = {
     within(canvasElement)
       .getByRole("button", { name: "Outside the workbook" })
       .focus();
-    await expect(state.getEditingText()).toBe("=1+");
+    await expect(state.getEditingText()).toBe("=1+#REF!");
 
     // A double-click on the grid does not start another edit over it
     const { grid, atColumn } = sheetPointer(container, model);
     fireEvent.doubleClick(grid, atColumn(3));
-    await expect(state.getEditingText()).toBe("=1+");
+    await expect(state.getEditingText()).toBe("=1+#REF!");
 
     // Focusing the workbook, as a click on its chrome does, focuses the draft
     container.focus();
     await expect(editor).toHaveFocus();
+    await expect(editor?.selectionStart).toBe(3);
+    await expect(editor?.selectionEnd).toBe(8);
     await userEvent.keyboard("5{Enter}");
     await expect(state.getEditingCell()).toBeNull();
     await expect(model.getCellContent(0, 1, 1)).toBe("=1+5");
     await expect(model.getFormattedCellValue(0, 1, 1)).toBe("6");
+  },
+};
+
+export const WorkbookClipboardKeepsTheDraft: Story = {
+  args: { direction: "undo" },
+  globals: { locale: "en-US" },
+  play: async ({ mount, canvasElement }) => {
+    const model = new Model("Clipboard with a draft", "en", "UTC", "en");
+    const actions = createRef<WorkbookActions>();
+    const state = new WorkbookState();
+    const container = await draftWithDeletedReference(
+      () => mount(renderTestWorkbook(model, actions, state)),
+      canvasElement,
+      model,
+      actions,
+      state,
+      "=1+",
+    );
+    const editor = activeCellEditor(container);
+    const doc = container.ownerDocument;
+    const execCommand = doc.execCommand;
+    const transfers: DataTransfer[] = [];
+    doc.execCommand = (command) => {
+      expect(command).toBe("copy");
+      expect(doc.activeElement).toBe(container);
+      expect(container.contains(doc.getSelection()?.anchorNode ?? null)).toBe(
+        true,
+      );
+      transfers.push(dispatchClipboard(container, "copy"));
+      return true;
+    };
+    try {
+      actions.current?.copy();
+      await expect(transfers[0]?.getData("text/plain").trim()).toBe("Saved");
+      await expect(state.getCutRange()).toBeNull();
+      actions.current?.cut();
+      await expect(transfers[1]?.getData(workbookClipboardMimeType)).toContain(
+        '"ironcalcCut":true',
+      );
+      await expect(state.getCutRange()).toMatchObject({
+        rowStart: 1,
+        columnStart: 1,
+      });
+      await expect(editor).toHaveFocus();
+      await expect(editor.selectionStart).toBe(3);
+      await expect(editor.selectionEnd).toBe(8);
+      await expect(model.getCellContent(0, 1, 1)).toBe("Saved");
+      await expect(state.getEditingText()).toBe("=1+#REF!");
+    } finally {
+      doc.execCommand = execCommand;
+    }
+  },
+};
+
+export const DraftResolvesAfterHistoryReplay: Story = {
+  args: { direction: "undo" },
+  globals: { locale: "en-US" },
+  play: async ({ mount, canvasElement }) => {
+    const model = new Model("History while editing", "en", "UTC", "en");
+    const actions = createRef<WorkbookActions>();
+    const state = new WorkbookState();
+    model.setUserInput(0, 4, 1, "Saved");
+    model.insertRows(0, 2, 1);
+    model.setSelectedCell(5, 1);
+    await mount(renderTestWorkbook(model, actions, state));
+    const container = workbookContainer(canvasElement);
+    container.focus();
+    await userEvent.keyboard("Draft");
+    actions.current?.undo();
+    await expect(state.getEditingCell()?.row).toBe(4);
+    actions.current?.redo();
+    await expect(state.getEditingCell()?.row).toBe(5);
+    await expect(activeCellEditor(container)).toHaveFocus();
+    await userEvent.keyboard("{Escape}");
+    model.setSelectedCell(2, 1);
+    actions.current?.refresh();
+    container.focus();
+    await userEvent.keyboard("Discard");
+    actions.current?.undo();
+    await expect(state.getEditingCell()).toBeNull();
+    await expect(container).toHaveFocus();
+    const { row, column } = model.getSelectedView();
+    await userEvent.keyboard("New{Enter}");
+    await expect(model.getCellContent(0, row, column)).toBe("New");
+  },
+};
+
+export const BackgroundRefreshKeepsOtherDraftFocused: Story = {
+  args: { direction: "undo" },
+  globals: { locale: "en-US" },
+  play: async ({ mount, canvasElement }) => {
+    const first = new Model("Background workbook", "en", "UTC", "en");
+    const second = new Model("Foreground workbook", "en", "UTC", "en");
+    const firstActions = createRef<WorkbookActions>();
+    const secondActions = createRef<WorkbookActions>();
+    const firstState = new WorkbookState();
+    const secondState = new WorkbookState();
+    await draftWithDeletedReference(
+      () =>
+        mount(
+          <>
+            {renderTestWorkbook(first, firstActions, firstState)}
+            <div data-testid="foreground">
+              {renderTestWorkbook(second, secondActions, secondState)}
+            </div>
+          </>,
+        ),
+      canvasElement,
+      first,
+      firstActions,
+      firstState,
+      "=1+",
+    );
+    const foreground = within(canvasElement).getByTestId("foreground");
+    const container = workbookContainer(foreground);
+    container.focus();
+    await userEvent.keyboard("Still editing");
+    const editor = activeCellEditor(container);
+    await expect(editor).toHaveFocus();
+    editAsPeer(first, (peer) => peer.deleteRows(0, 1, 1));
+    firstActions.current?.refresh();
+    await expect(firstState.getEditingCell()).toBeNull();
+    await expect(editor).toHaveFocus();
+    await expect(secondState.getEditingText()).toBe("Still editing");
+    await expect(second.getCellContent(0, 1, 1)).toBe("");
+  },
+};
+
+export const DiscardedWorkbookReleasesDraftAnchors: Story = {
+  args: { direction: "undo" },
+  globals: { locale: "en-US" },
+  play: async ({ mount, canvasElement }) => {
+    const first = new Model("Original workbook", "en", "UTC", "en");
+    const second = new Model("Replacement workbook", "en", "UTC", "en");
+    const recordAnchors = (model: Model) => {
+      const ids: number[] = [];
+      const create = model.createRangeAnchor.bind(model);
+      model.createRangeAnchor = (...args) => {
+        const id = create(...args);
+        ids.push(id);
+        return id;
+      };
+      return ids;
+    };
+    const firstIds = recordAnchors(first);
+    const secondIds = recordAnchors(second);
+    function Host() {
+      const [model, setModel] = useState<Model | null>(first);
+      return (
+        <>
+          <button type="button" onClick={() => setModel(second)}>
+            Replace workbook
+          </button>
+          <button type="button" onClick={() => setModel(null)}>
+            Unmount workbook
+          </button>
+          {model && (
+            <div style={{ height: 480 }}>
+              <IronCalc model={model} />
+            </div>
+          )}
+        </>
+      );
+    }
+    await mount(<Host />);
+    const startDraft = async (model: Model, ids: number[]) => {
+      const container = workbookContainer(canvasElement);
+      container.focus();
+      await userEvent.keyboard("=1+");
+      const { grid, atColumn } = sheetPointer(container, model);
+      fireEvent.pointerDown(grid, atColumn(2));
+      fireEvent.pointerUp(grid, atColumn(2));
+      await expect(ids).toHaveLength(4);
+      await expect(ids.every((id) => model.getRangeAnchor(id))).toBe(true);
+    };
+    await startDraft(first, firstIds);
+    // Dispatch the click without blurring the editor first.
+    fireEvent.click(
+      within(canvasElement).getByRole("button", { name: "Replace workbook" }),
+    );
+    await waitFor(() =>
+      expect(firstIds.every((id) => !first.getRangeAnchor(id))).toBe(true),
+    );
+    await startDraft(second, secondIds);
+    fireEvent.click(
+      within(canvasElement).getByRole("button", { name: "Unmount workbook" }),
+    );
+    await waitFor(() =>
+      expect(secondIds.every((id) => !second.getRangeAnchor(id))).toBe(true),
+    );
   },
 };
 

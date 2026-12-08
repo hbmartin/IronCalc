@@ -91,6 +91,14 @@ function fakeModel(sheets: Sheet[], selected = 0) {
         ) as [number, number];
       }
     },
+    swapRows: (sheet: number, first: number, second: number) => {
+      for (const anchor of onSheet(sheet)) {
+        const [start, end] = anchor.rows.map((row) =>
+          row === first ? second : row === second ? first : row,
+        );
+        anchor.rows = [Math.min(start, end), Math.max(start, end)];
+      }
+    },
     deleteRows: (sheet: number, row: number, count: number) => {
       const last = row + count - 1;
       for (const [id, anchor] of anchors) {
@@ -282,11 +290,35 @@ describe("syncEditingCell", () => {
       text: "Draft",
       cursorStart: 5,
       referencedRange: null,
-      needsReplacementReference: true,
+      missingReferenceAt: 5,
     });
-    expect(state.getEditingText()).toBe("Draft");
+    expect(state.getEditingText()).toBe("Draft#REF!");
     expect(state.setEditingReference(range, 1, 3)).toBe(true);
-    expect(state.getEditingCell()?.needsReplacementReference).toBe(false);
+    expect(state.getEditingCell()?.missingReferenceAt).toBeNull();
+  });
+
+  test("keeps the fixed row attached to its cell when range endpoints cross", () => {
+    const model = fakeModel([visible("a", "Edited"), visible("b", "Source")]);
+    const state = editOn(model, 0);
+    state.setEditingReference(
+      {
+        sheet: 1,
+        rowStart: 4,
+        rowEnd: 5,
+        columnStart: 1,
+        columnEnd: 1,
+      },
+      4,
+      1,
+    );
+    model.swapRows(1, 4, 5);
+    expect(
+      state.syncEditingCell(asModel(model))?.referencedRange,
+    ).toMatchObject({
+      anchorRow: 5,
+      anchorColumn: 1,
+      str: "Source!A4:A5",
+    });
   });
 
   test("releases the anchors of replaced and dropped references and of the draft", () => {
@@ -301,14 +333,13 @@ describe("syncEditingCell", () => {
     });
     state.setEditingReference(range(), 1, 3);
     state.setEditingReference(range(), 1, 3);
-    expect(model.anchors.size).toBe(2);
+    expect(model.anchors.size).toBe(4);
 
     // Typing folds the reference into the text
     const cell = state.getEditingCell();
     if (cell) {
-      cell.referencedRange = null;
+      state.updateEditingText(cell, "DraftSource!C1", 14, 14, null);
     }
-    state.syncEditingCell(asModel(model));
     expect(model.anchors.size).toBe(1);
 
     state.setEditingReference(range(), 1, 3);
@@ -332,6 +363,36 @@ describe("syncEditingCell", () => {
     expect(model.anchors.size).toBe(1);
     replaced.cancelEditingCell(asModel(model));
     expect(model.anchors.size).toBe(0);
+  });
+
+  test("releases a partially allocated range and keeps the prior reference", () => {
+    const model = fakeModel([visible("a", "Edited"), visible("b", "Source")]);
+    const state = editOn(model, 0);
+    const range = {
+      sheet: 1,
+      rowStart: 4,
+      rowEnd: 5,
+      columnStart: 1,
+      columnEnd: 1,
+    };
+    state.setEditingReference(range, 4, 1);
+    const create = model.createRangeAnchor;
+    const spy = vi
+      .spyOn(model, "createRangeAnchor")
+      .mockImplementationOnce(create)
+      .mockImplementationOnce(() => {
+        throw new Error("Anchor allocation failed");
+      });
+    expect(
+      state.setEditingReference(
+        { ...range, columnStart: 2, columnEnd: 2 },
+        4,
+        2,
+      ),
+    ).toBe(false);
+    expect(model.anchors.size).toBe(4);
+    expect(state.getEditingText()).toBe("DraftSource!A4:A5");
+    spy.mockRestore();
   });
 });
 

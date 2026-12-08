@@ -238,7 +238,8 @@ const usePointer = (options: PointerSettings): PointerEvents => {
           refresh();
           return;
         }
-        const { anchorRow, anchorColumn, range } = reference;
+        const { anchorRow, anchorColumn } = reference;
+        const range = { ...reference.range };
         range.rowStart = anchorRow;
         range.columnStart = anchorColumn;
         range.rowEnd = cell.row;
@@ -408,7 +409,7 @@ const usePointer = (options: PointerSettings): PointerEvents => {
           // If we can insert a range we do that
           const text = editingCell.text;
           if (
-            editingCell.needsReplacementReference ||
+            editingCell.missingReferenceAt !== null ||
             isInReferenceMode(model, text, editingCell.cursorEnd)
           ) {
             const sheet = model.getSelectedSheet();

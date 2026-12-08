@@ -142,60 +142,77 @@ const Workbook = (
   const setRedrawId = useState(0)[1];
   // While a draft is open its editor owns the keyboard: focusing the workbook
   // focuses that editor, so typing can never start another edit over it.
-  const focusEditingDraft = useCallback((): boolean => {
+  const draftEditor = useCallback(
+    (cell = workbookState.getEditingCell()) => {
+      if (!cell) {
+        return null;
+      }
+      const wrapper =
+        cell.focus === "cell"
+          ? "ic-worksheet-editor-wrapper"
+          : "ic-formula-bar-editor-wrapper";
+      return (
+        rootRef.current?.querySelector<HTMLTextAreaElement>(
+          `.${wrapper} textarea`,
+        ) ?? null
+      );
+    },
+    [rootRef, workbookState],
+  );
+  const focusEditingDraft = useCallback(() => {
     const cell = canEdit ? workbookState.syncEditingCell(model) : null;
-    if (!cell) {
+    const editor = draftEditor(cell);
+    if (!editor || editor.disabled) {
       return false;
     }
-    const wrapper =
-      cell.focus === "cell"
-        ? "ic-worksheet-editor-wrapper"
-        : "ic-formula-bar-editor-wrapper";
-    rootRef.current
-      ?.querySelector<HTMLTextAreaElement>(`.${wrapper} textarea`)
-      ?.focus({ preventScroll: true });
-    return true;
-  }, [canEdit, model, rootRef, workbookState]);
+    editor.focus({ preventScroll: true });
+    return editor.ownerDocument.activeElement === editor;
+  }, [canEdit, draftEditor, model, workbookState]);
+  const mayFocusWorkbook = useCallback(() => {
+    return !rootRef.current?.ownerDocument.activeElement?.closest(
+      ".ic-color-picker, .ic-advanced-color-picker-panel, .ic-border-picker, .ic-modal-dialog",
+    );
+  }, [rootRef]);
+  const focusGrid = useCallback(() => {
+    const root = rootRef.current;
+    if (!root) {
+      return;
+    }
+    root.focus({ preventScroll: true });
+    // The browser needs a selection in the grid to dispatch Copy and Cut.
+    const selection = root.ownerDocument.getSelection();
+    if (selection && root.firstChild) {
+      const range = root.ownerDocument.createRange();
+      range.setStart(root.firstChild, 0);
+      range.collapse(true);
+      selection.removeAllRanges();
+      selection.addRange(range);
+    }
+  }, [rootRef]);
   const focusWorkbook = useCallback(() => {
-    const active = document.activeElement as HTMLElement | null;
-    // FIXME: Horrible HACK for now
-    // Prevents the workbook from stealing focus when the user is interacting with the color picker, border picker, advanced color picker, or a modal dialog
-    if (
-      active?.closest(
-        ".ic-color-picker, .ic-advanced-color-picker-panel, .ic-border-picker, .ic-modal-dialog",
-      )
-    ) {
-      return;
+    if (mayFocusWorkbook() && !focusEditingDraft()) {
+      focusGrid();
     }
-    if (focusEditingDraft()) {
-      return;
-    }
-
-    if (rootRef.current) {
-      rootRef.current.focus({ preventScroll: true });
-      // HACK: We need to select something inside the root for onCopy to work
-      const selection = window.getSelection();
-      if (selection) {
-        selection.empty();
-        const range = new Range();
-        range.setStart(rootRef.current.firstChild as Node, 0);
-        range.setEnd(rootRef.current.firstChild as Node, 0);
-        selection.addRange(range);
-      }
-    }
-  }, [focusEditingDraft, rootRef]);
+  }, [focusEditingDraft, focusGrid, mayFocusWorkbook]);
+  const ownsEditorFocus = useCallback(() => {
+    const root = rootRef.current;
+    const active = root?.ownerDocument.activeElement;
+    return Boolean(
+      root &&
+        active?.closest(".ic-workbook-container") === root &&
+        active.closest(".ic-editor-container"),
+    );
+  }, [rootRef]);
   const refreshWorkbook = useCallback(() => {
-    const editing = workbookState.getEditingCell() !== null;
-    if (editing && !workbookState.syncEditingCell(model)) {
-      // The edited cell is gone. An editor left with the focus would take
-      // typing that nothing commits.
-      const active = rootRef.current?.ownerDocument.activeElement;
-      if (active?.closest(".ic-editor-container")) {
-        focusWorkbook();
-      }
+    if (
+      workbookState.getEditingCell() &&
+      !workbookState.syncEditingCell(model) &&
+      ownsEditorFocus()
+    ) {
+      focusWorkbook();
     }
     setRedrawId((id) => id + 1);
-  }, [focusWorkbook, model, rootRef, workbookState]);
+  }, [focusWorkbook, model, ownsEditorFocus, workbookState]);
 
   const {
     entry: dialog,
@@ -221,18 +238,20 @@ const Workbook = (
     if ((previous && previous.model !== model) || !canEdit) {
       clearPendingCut();
     }
-    if (
-      previous &&
-      previous.model !== model &&
-      workbookState.getEditingCell()
-    ) {
-      refreshWorkbook();
+    if (previous && previous.model !== model) {
+      if (workbookState.getEditingCell()) {
+        refreshWorkbook();
+      } else if (ownsEditorFocus()) {
+        focusWorkbook();
+      }
     }
   }, [
     canEdit,
     clearPendingCut,
+    focusWorkbook,
     model,
     modalScope,
+    ownsEditorFocus,
     refreshWorkbook,
     workbookState,
   ]);
@@ -243,6 +262,7 @@ const Workbook = (
         lastClipboard.current = null;
       }
       workbookState.clearCutRange();
+      workbookState.clearEditingCell();
     },
     [workbookState],
   );
@@ -394,7 +414,7 @@ const Workbook = (
         throw error;
       }
     } finally {
-      setRedrawId((id) => id + 1);
+      refreshWorkbook();
     }
   };
   const onUndo = () => replayHistory("undo", false);
@@ -801,7 +821,43 @@ const Workbook = (
       const title = t(`error_dialog.error_inserting_${what}`);
       showAlert(title, title);
     }
-    setRedrawId((id) => id + 1);
+    refreshWorkbook();
+  };
+
+  const runClipboardCommand = (command: "copy" | "cut") => {
+    const root = rootRef.current;
+    if (!root || !mayFocusWorkbook()) {
+      return;
+    }
+    const draft = workbookState.getEditingCell();
+    const editor = draftEditor(draft);
+    const selection = editor && {
+      start: editor.selectionStart,
+      end: editor.selectionEnd,
+      direction: editor.selectionDirection,
+    };
+    try {
+      workbookState.runGridClipboardCommand(command, () => {
+        focusGrid();
+        // Cut writes the clipboard and marks a pending move. WebKit skips
+        // native Cut for a grid selection, so use Copy to transport both.
+        root.ownerDocument.execCommand("copy");
+      });
+    } finally {
+      if (
+        draft &&
+        draft === workbookState.getEditingCell() &&
+        focusEditingDraft()
+      ) {
+        if (editor && selection) {
+          editor.setSelectionRange(
+            selection.start,
+            selection.end,
+            selection.direction,
+          );
+        }
+      }
+    }
   };
 
   // The one implementation behind the toolbar, the keyboard shortcuts and the
@@ -812,14 +868,8 @@ const Workbook = (
     redo: whenEditable(() => replayHistory("redo", true)),
     // Copy and cut go through the browser's clipboard events handled by the
     // root element below, so the workbook needs the focus and a selection
-    copy: () => {
-      focusWorkbook();
-      document.execCommand("copy");
-    },
-    cut: whenEditable(() => {
-      focusWorkbook();
-      document.execCommand("cut");
-    }),
+    copy: () => runClipboardCommand("copy"),
+    cut: whenEditable(() => runClipboardCommand("cut")),
     paste: whenEditable(() => {
       handlePaste();
     }),
@@ -1266,7 +1316,10 @@ const Workbook = (
       onKeyDown={onKeyDown}
       onFocus={(event) => {
         // Clicking the workbook's chrome or tabbing into it focuses the root
-        if (event.target === event.currentTarget) {
+        if (
+          event.target === event.currentTarget &&
+          workbookState.getGridClipboardCommand() === null
+        ) {
           focusEditingDraft();
         }
       }}
@@ -1293,7 +1346,9 @@ const Workbook = (
           event.stopPropagation();
         }
       }}
-      onCopy={(event) => handleCopy(event, false)}
+      onCopy={(event) =>
+        handleCopy(event, workbookState.getGridClipboardCommand() === "cut")
+      }
       onCut={(event) => handleCopy(event, true)}
     >
       {canEdit && (
@@ -1508,7 +1563,7 @@ const Workbook = (
           onHideSheet={(): void => {
             const selectedSheet = model.getSelectedSheet();
             model.hideSheet(selectedSheet);
-            setRedrawId((value) => value + 1);
+            refreshWorkbook();
           }}
           onMoveSheet={(fromIndex: number, toIndex: number): void => {
             model.moveSheet(fromIndex, toIndex);
@@ -1657,7 +1712,7 @@ const Workbook = (
               { history: true },
             );
           }
-          setRedrawId((id) => id + 1);
+          refreshWorkbook();
         }}
         title={t("historyConflict.title")}
         message={

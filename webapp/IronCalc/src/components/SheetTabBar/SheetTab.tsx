@@ -200,7 +200,7 @@ function SheetTab(props: SheetTabProps) {
           const cell = workbookState.syncEditingCell(model);
           if (
             cell &&
-            (cell.needsReplacementReference ||
+            (cell.missingReferenceAt !== null ||
               isInReferenceMode(model, cell.text, cell.cursorStart))
           ) {
             event.stopPropagation();
