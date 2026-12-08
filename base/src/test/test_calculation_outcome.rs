@@ -222,6 +222,48 @@ fn spill_over_an_earlier_read() -> (Model<'static>, Edits) {
     (m, vec![(0, 1, 1)])
 }
 
+#[test]
+fn incremental_fallback_discards_speculative_spill_ownership() {
+    use crate::cell::CellValue;
+    use crate::types::Cell;
+
+    let mut incremental = new_empty_model();
+    incremental._set("A1", "=SUM(A2)");
+    incremental._set("B1", "=SEQUENCE(D1,1,10)");
+    incremental._set("A2", "=SEQUENCE(1,D1,20)");
+    incremental._set("D1", "1");
+    // C2 is an explicit blank and D2 is absent. Only the losing spill
+    // would write either of them.
+    incremental.workbook.worksheets[0]
+        .sheet_data
+        .set_cell(2, 3, Cell::EmptyCell { s: 1 });
+    assert!(incremental.calculate().converged());
+    let mut full = incremental.fork_evaluation_session().unwrap();
+    incremental._set("D1", "4");
+    full._set("D1", "4");
+    let outcome = incremental.calculate_incremental(&[(0, 1, 4)]);
+    assert_eq!(
+        outcome.path,
+        CalculationPath::Fallback {
+            reason: IncrementalFallback::BecameArray,
+        }
+    );
+    assert_eq!(outcome.report, full.calculate().report);
+    let sheet = &incremental.workbook.worksheets[0];
+    assert_eq!(
+        incremental.get_cell_value_by_index(0, 2, 2).unwrap(),
+        CellValue::Number(11.0)
+    );
+    assert_eq!(incremental._get_text("A2"), "#SPILL!");
+    assert!(matches!(
+        sheet.cell(2, 2).as_deref(),
+        Some(Cell::SpillCell { a: (1, 2), .. })
+    ));
+    assert_eq!(sheet.cell(2, 3).as_deref(), Some(&Cell::EmptyCell { s: 1 }));
+    assert!(sheet.cell(2, 4).is_none());
+    assert_eq!(sheet.sheet_data, full.workbook.worksheets[0].sheet_data);
+}
+
 fn scalar_grows_into_spill() -> (Model<'static>, Edits) {
     let mut m = new_empty_model();
     m._set("A1", "1");
