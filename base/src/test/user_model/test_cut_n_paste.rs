@@ -1,10 +1,11 @@
 #![allow(clippy::unwrap_used)]
-use crate::types::Color;
+use crate::types::{CellType, Color};
+use serde_json::json;
 
 use crate::expressions::types::Area;
 use crate::test::user_model::util::new_empty_user_model;
 use crate::test::util::new_empty_model;
-use crate::UserModel;
+use crate::{PortableClipboard, UserModel};
 
 #[test]
 fn paused_cell_and_area_moves_invalidate_incremental_state() {
@@ -933,4 +934,71 @@ fn clipboard_source_matches_ignores_recalculated_spill_values() {
         model.clipboard_source_matches(0, &clipboard.data),
         Ok(false)
     );
+}
+
+// Text read from a file can be stored without a quote prefix. A copy keeps it
+// as text, and the cut source check reads it the same way.
+#[test]
+fn copied_text_without_a_quote_prefix_pastes_as_text() {
+    for text in ["02134", "TRUE", "#N/A", "=A1"] {
+        let mut model = new_empty_user_model();
+        model.model.set_cell_with_string(0, 1, 1, text, 0).unwrap();
+        model.set_selected_cell(1, 1).unwrap();
+        let clipboard = model.copy_to_clipboard().unwrap();
+        assert!(model.clipboard_source_matches(0, &clipboard.data).unwrap());
+
+        model.set_selected_cell(1, 2).unwrap();
+        model
+            .paste_from_clipboard(0, clipboard.range, &clipboard.data, false)
+            .unwrap();
+        assert_eq!(model.get_cell_type(0, 1, 2).unwrap(), CellType::Text);
+        assert_eq!(model.get_formatted_cell_value(0, 1, 2).unwrap(), text);
+
+        model.set_selected_cell(3, 1).unwrap();
+        model
+            .paste_from_clipboard(0, clipboard.range, &clipboard.data, true)
+            .unwrap();
+        assert_eq!(model.get_cell_content(0, 1, 1).unwrap(), "");
+        assert_eq!(model.get_cell_type(0, 3, 1).unwrap(), CellType::Text);
+        assert_eq!(model.get_formatted_cell_value(0, 3, 1).unwrap(), text);
+    }
+}
+
+fn portable_copy(model: &UserModel) -> serde_json::Value {
+    let capture = model.capture_workbook_clipboard(false).unwrap();
+    serde_json::to_value(capture).unwrap()["portable"].take()
+}
+
+#[test]
+fn unusable_portable_copies_paste_nothing() {
+    let mut source = new_empty_user_model();
+    source.set_user_input(0, 1, 1, "1").unwrap();
+    source.set_user_input(0, 1, 2, "=A1+1").unwrap();
+    source.set_selected_range(1, 1, 1, 2).unwrap();
+    let copy = portable_copy(&source);
+
+    let mut out_of_bounds = copy.clone();
+    out_of_bounds["range"] = json!([0, 1, 0, 2]);
+    let mut merge_outside = copy.clone();
+    merge_outside["merges"] = json!([{ "row": 1, "column": 1, "width": 3, "height": 1 }]);
+    let mut repeated_cell = copy.clone();
+    let first = repeated_cell["cells"][0].clone();
+    repeated_cell["cells"].as_array_mut().unwrap().push(first);
+    let mut missing_cell = copy.clone();
+    missing_cell["cells"].as_array_mut().unwrap().pop();
+
+    let mut target = new_empty_user_model();
+    target.set_selected_cell(3, 3).unwrap();
+    let before = target.to_bytes();
+    for case in [out_of_bounds, merge_outside, repeated_cell, missing_cell] {
+        let case: PortableClipboard = serde_json::from_value(case).unwrap();
+        assert_eq!(target.paste_portable_clipboard(case), Ok(false));
+        assert_eq!(target.to_bytes(), before);
+        assert!(!target.can_undo());
+    }
+
+    let copy: PortableClipboard = serde_json::from_value(copy).unwrap();
+    assert_eq!(target.paste_portable_clipboard(copy), Ok(true));
+    assert_eq!(target.get_cell_content(0, 3, 3).unwrap(), "1");
+    assert_eq!(target.get_cell_content(0, 3, 4).unwrap(), "=C3+1");
 }

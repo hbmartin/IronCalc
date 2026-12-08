@@ -249,7 +249,7 @@ impl<'a> UserModel<'a> {
                     CellStructure::SpillArray { .. } | CellStructure::SpillDynamic { .. }
                 );
                 if is_spill != cell.is_spill
-                    || (!is_spill && self.get_cell_content(sheet, row, column)? != cell.text)
+                    || (!is_spill && self.clipboard_cell_text(sheet, row, column)? != cell.text)
                     || self.model.get_style_for_cell(sheet, row, column)? != cell.style
                     || self.model.get_cell_link(sheet, row, column)? != cell.link
                 {
@@ -281,6 +281,25 @@ impl<'a> UserModel<'a> {
         ))
     }
 
+    /// The input that recreates a copied cell's content when it is pasted.
+    ///
+    /// Stored text is always quoted, so a string such as "02134", "TRUE" or
+    /// "=x" that has no quote prefix (for example one read from a file) is
+    /// pasted as text and not parsed into a number, boolean or formula.
+    fn clipboard_cell_text(&self, sheet: u32, row: i32, column: i32) -> Result<String, String> {
+        let worksheet = self.model.workbook.worksheet(sheet)?;
+        if let Some(Cell::SharedString { si, .. }) = worksheet.cell(row, column).as_deref() {
+            let text = self
+                .model
+                .workbook
+                .shared_strings
+                .get(*si as usize)
+                .ok_or("Copied cell is missing its text")?;
+            return Ok(format!("'{text}"));
+        }
+        self.get_cell_content(sheet, row, column)
+    }
+
     fn copy_clipboard_range(
         &self,
         sheet: u32,
@@ -293,7 +312,7 @@ impl<'a> UserModel<'a> {
             let mut text_row = Vec::new();
             for column in column_start..=column_end {
                 let text = self.get_formatted_cell_value(sheet, row, column)?;
-                let content = self.get_cell_content(sheet, row, column)?;
+                let content = self.clipboard_cell_text(sheet, row, column)?;
                 let style = self.model.get_style_for_cell(sheet, row, column)?;
                 let is_spill = matches!(
                     self.model.get_cell_structure(sheet, row, column)?,
@@ -467,23 +486,54 @@ impl<'a> UserModel<'a> {
     }
 
     /// Pastes data from another workbook without consulting any source cells in this workbook.
-    pub fn paste_portable_clipboard(&mut self, copy: PortableClipboard) -> Result<(), String> {
-        let (r1, c1, r2, c2) = copy.range;
-        validate_clipboard_bounds(r1, c1, r2, c2)?;
-        for m in &copy.merges {
-            if m.width <= 0
-                || m.height <= 0
-                || m.row < r1
-                || m.column < c1
-                || i64::from(m.row) + i64::from(m.height) - 1 > i64::from(r2)
-                || i64::from(m.column) + i64::from(m.width) - 1 > i64::from(c2)
-            {
-                return Err(PARTIAL_MERGE_PASTE_ERROR.to_string());
-            }
+    ///
+    /// Returns false, leaving the model unchanged, when `copy` is not a usable
+    /// capture (so the caller can paste its plain text instead), and an error
+    /// when the destination rejects the paste.
+    pub fn paste_portable_clipboard(&mut self, copy: PortableClipboard) -> Result<bool, String> {
+        let PortableClipboard {
+            range,
+            cells,
+            merges,
+        } = copy;
+        let Some(clipboard) = self.portable_clipboard_data(range, cells, &merges) else {
+            return Ok(false);
+        };
+        self.paste_clipboard_data(
+            self.get_selected_sheet(),
+            range,
+            &clipboard,
+            false,
+            Some(merges),
+        )?;
+        Ok(true)
+    }
+
+    /// The local clipboard data for a portable copy, or `None` if the copy is
+    /// malformed: out of bounds, with merges outside its range, a non-finite
+    /// number, a repeated cell, or cells that do not cover its range.
+    fn portable_clipboard_data(
+        &self,
+        range: ClipboardTuple,
+        cells: Vec<PortableCell>,
+        merges: &[MergedCell],
+    ) -> Option<ClipboardData> {
+        let (r1, c1, r2, c2) = range;
+        if validate_clipboard_bounds(r1, c1, r2, c2).is_err()
+            || merges.iter().any(|m| {
+                m.width <= 0
+                    || m.height <= 0
+                    || m.row < r1
+                    || m.column < c1
+                    || i64::from(m.row) + i64::from(m.height) - 1 > i64::from(r2)
+                    || i64::from(m.column) + i64::from(m.width) - 1 > i64::from(c2)
+            })
+        {
+            return None;
         }
 
         let mut clipboard = ClipboardData::new();
-        for cell in copy.cells {
+        for cell in cells {
             let is_spill = matches!(cell.value, PortableValue::Spill);
             let text = match cell.value {
                 PortableValue::Empty | PortableValue::Spill => String::new(),
@@ -491,38 +541,25 @@ impl<'a> UserModel<'a> {
                 PortableValue::Number(value) if value.is_finite() => value
                     .to_string()
                     .replace('.', &self.model.locale.numbers.symbols.decimal),
-                PortableValue::Number(_) => return Err("Invalid clipboard number".into()),
+                PortableValue::Number(_) => return None,
                 PortableValue::Boolean(value) => value.to_string(),
                 PortableValue::Text(value) => format!("'{value}"),
                 PortableValue::Error(error) => error.to_localized_error_string(self.model.language),
             };
-            if clipboard
-                .entry(cell.row)
-                .or_default()
-                .insert(
-                    cell.column,
-                    ClipboardCell {
-                        text,
-                        is_spill,
-                        style: cell.style,
-                        link: cell.link,
-                    },
-                )
-                .is_some()
-            {
-                return Err("Duplicate clipboard cell".into());
+            let previous = clipboard.entry(cell.row).or_default().insert(
+                cell.column,
+                ClipboardCell {
+                    text,
+                    is_spill,
+                    style: cell.style,
+                    link: cell.link,
+                },
+            );
+            if previous.is_some() {
+                return None;
             }
         }
-        if !clipboard_is_dense(&clipboard, copy.range) {
-            return Err("Clipboard cells do not cover the copied area".into());
-        }
-        self.paste_clipboard_data(
-            self.get_selected_sheet(),
-            copy.range,
-            &clipboard,
-            false,
-            Some(copy.merges),
-        )
+        clipboard_is_dense(&clipboard, range).then_some(clipboard)
     }
 
     /// Paste text that we copied

@@ -223,6 +223,7 @@
     "mergeRestoreMessage": "Una modifica successiva impedisce a questa unione di ripristinare le celle salvate sotto una matrice di dimensioni fisse. Risolvi il conflitto prima di riprovare.",
     "mergeResyncMessage": "Mancano le celle salvate sotto una matrice di dimensioni fisse. Sincronizza di nuovo la cartella di lavoro se devi recuperarle. Se puoi scartare la matrice, cancellala e riprova.",
     "redoMessage": "Se scarti i ripristini in sospeso, questa voce e tutte le successive verranno rimosse.",
+    "sheetVisibilityMessage": "Questa modifica lascerebbe la cartella di lavoro senza fogli visibili. Scopri un altro foglio prima di riprovare.",
     "skipRedo": "Scarta i ripristini in sospeso",
     "skipUndo": "Salta annullamento",
     "title": "Un conflitto blocca la cronologia",

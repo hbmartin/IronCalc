@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used)]
-use crate::{types::Color, UserModel};
+use crate::{types::Color, HistoryConflict, LocalReplayError, UserModel};
 
 use crate::{constants::DEFAULT_COLUMN_WIDTH, test::user_model::util::new_empty_user_model};
 
@@ -294,8 +294,10 @@ fn redo_cannot_delete_the_last_visible_sheet_after_a_peer_hides_the_other_sheet(
     let selected = model.get_selected_sheet();
     let mut idle_peer = new_empty_user_model();
     assert_eq!(
-        model.redo(),
-        Err("Cannot delete the last visible sheet".into())
+        model.redo_classified(),
+        Err(LocalReplayError::SkippableConflict(
+            HistoryConflict::SheetVisibility
+        ))
     );
     assert!(model.can_redo());
     assert_eq!(model.get_selected_sheet(), selected);
@@ -329,8 +331,10 @@ fn undo_cannot_remove_the_last_visible_added_or_duplicated_sheet() {
 
         let selected = model.get_selected_sheet();
         assert_eq!(
-            model.undo(),
-            Err("Cannot delete the last visible sheet".into())
+            model.undo_classified(),
+            Err(LocalReplayError::SkippableConflict(
+                HistoryConflict::SheetVisibility
+            ))
         );
         assert!(model.can_undo());
         assert!(!model.can_redo());
@@ -344,4 +348,99 @@ fn undo_cannot_remove_the_last_visible_added_or_duplicated_sheet() {
         model.undo().unwrap();
         assert_eq!(model.get_worksheets_properties().len(), 1);
     }
+}
+
+#[test]
+fn replaying_a_hide_cannot_hide_the_last_visible_sheet() {
+    // Redo of a hide, then undo of an unhide.
+    for redo in [true, false] {
+        let mut model = new_empty_user_model();
+        model.new_sheet().unwrap();
+        if redo {
+            model.hide_sheet(0).unwrap();
+            model.undo().unwrap();
+        } else {
+            model.hide_sheet(0).unwrap();
+            model.unhide_sheet(0).unwrap();
+        }
+        model.flush_send_queue();
+
+        let mut peer = UserModel::from_bytes(&model.to_bytes(), "en").unwrap();
+        peer.hide_sheet(1).unwrap();
+        model
+            .apply_external_diffs(&peer.flush_send_queue())
+            .unwrap();
+
+        let before = model.to_bytes();
+        let replay = if redo {
+            model.redo_classified()
+        } else {
+            model.undo_classified()
+        };
+        assert_eq!(
+            replay,
+            Err(LocalReplayError::SkippableConflict(
+                HistoryConflict::SheetVisibility
+            ))
+        );
+        assert_eq!(model.to_bytes(), before);
+        let states: Vec<String> = model
+            .get_worksheets_properties()
+            .into_iter()
+            .map(|sheet| sheet.state)
+            .collect();
+        assert_eq!(states, ["visible", "hidden"]);
+
+        // The blocked entry can be skipped, and sheet 0 stays visible.
+        if redo {
+            assert!(model.skip_blocked_redo());
+            assert!(!model.can_redo());
+        } else {
+            assert!(model.skip_blocked_undo());
+            assert!(model.can_undo());
+        }
+        assert_eq!(model.get_worksheets_properties()[0].state, "visible");
+    }
+}
+
+#[test]
+fn a_blocked_sheet_removal_can_be_skipped() {
+    let mut model = new_empty_user_model();
+    model.set_user_input(0, 1, 1, "Kept").unwrap();
+    model.new_sheet().unwrap();
+    model.flush_send_queue();
+
+    let mut peer = UserModel::from_bytes(&model.to_bytes(), "en").unwrap();
+    peer.hide_sheet(0).unwrap();
+    model
+        .apply_external_diffs(&peer.flush_send_queue())
+        .unwrap();
+
+    assert!(model.undo_classified().is_err());
+    assert!(model.skip_blocked_undo());
+    assert_eq!(model.get_worksheets_properties().len(), 2);
+    // The older entry is reachable again.
+    model.undo().unwrap();
+    assert_eq!(model.get_cell_content(0, 1, 1).unwrap(), "");
+}
+
+#[test]
+fn a_skip_needs_the_sheet_conflict_to_still_hold() {
+    let mut model = new_empty_user_model();
+    model.new_sheet().unwrap();
+    model.flush_send_queue();
+
+    let mut peer = UserModel::from_bytes(&model.to_bytes(), "en").unwrap();
+    peer.hide_sheet(0).unwrap();
+    model
+        .apply_external_diffs(&peer.flush_send_queue())
+        .unwrap();
+    assert!(model.undo_classified().is_err());
+
+    peer.unhide_sheet(0).unwrap();
+    model
+        .apply_external_diffs(&peer.flush_send_queue())
+        .unwrap();
+    assert!(!model.skip_blocked_undo());
+    assert!(model.can_undo());
 }

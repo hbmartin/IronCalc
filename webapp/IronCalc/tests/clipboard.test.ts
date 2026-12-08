@@ -1,9 +1,12 @@
+import type { Model } from "@ironcalc/wasm";
 import { describe, expect, test } from "vitest";
 import {
   clipboardCopyFromJson,
   clipboardMarkerFromJson,
   newClipboardMarker,
   readNativeClipboard,
+  sameClipboardText,
+  writeWorkbookClipboard,
 } from "../src/components/clipboard";
 
 const marker = "b751bd3f-bb9f-4df4-a67f-b9cf1daea42d";
@@ -118,4 +121,69 @@ describe("readNativeClipboard", () => {
       copy: null,
     });
   });
+});
+
+describe("sameClipboardText", () => {
+  test("ignores line endings and a final newline", () => {
+    expect(sameClipboardText("1\t2\r\n3\t4\r\n", "1\t2\n3\t4")).toBe(true);
+    expect(sameClipboardText("1\r2", "1\n2")).toBe(true);
+  });
+
+  test("tells different text apart", () => {
+    expect(sameClipboardText("1\t2", "1\t3")).toBe(false);
+  });
+
+  test("never matches empty text", () => {
+    expect(sameClipboardText("", "")).toBe(false);
+    expect(sameClipboardText("\n", "")).toBe(false);
+  });
+});
+
+describe("writeWorkbookClipboard", () => {
+  const cell = { text: "=1+1", is_spill: false, style: { num_fmt: "general" } };
+
+  function fakeModel(cut: boolean): Model {
+    const clipboard = {
+      csv: "2",
+      data: new Map([[1, new Map([[1, cell]])]]),
+      sheet: 0,
+      range: [1, 1, 1, 1],
+    };
+    return {
+      captureWorkbookClipboard: () => ({
+        clipboard,
+        portable: cut ? undefined : copy,
+        cut_source: cut ? { sheet_instance_id: "sheet-1" } : undefined,
+      }),
+      getSelectedSheet: () => 0,
+      getWorksheetsProperties: () => [{ instance_id: "sheet-1" }],
+      getCellsBlock: () => ({ texts: [{ row: 1, column: 1, text: "2" }] }),
+    } as unknown as Model;
+  }
+
+  // Older IronCalc versions read every JSON payload this way, and a payload
+  // without these fields fails their paste.
+  test.each([false, true])(
+    "writes the fields older versions read, as a copy (cut: %s)",
+    (cut) => {
+      const written = new Map<string, string>();
+      const transfer = {
+        setData: (type: string, value: string) => written.set(type, value),
+      } as unknown as DataTransfer;
+      expect(
+        writeWorkbookClipboard(transfer, fakeModel(cut), cut),
+      ).not.toBeNull();
+      const json = written.get("application/json") ?? "";
+      expect(JSON.parse(json)).toMatchObject({
+        type: "copy",
+        area: [1, 1, 1, 1],
+        sheetData: { 1: { 1: cell } },
+        sheet: 0,
+        ironcalcClipboardVersion: 1,
+        ironcalcCut: cut,
+      });
+      // This version reads only the versioned copy, and never a cut.
+      expect(clipboardCopyFromJson(json)).toEqual(cut ? null : copy);
+    },
+  );
 });

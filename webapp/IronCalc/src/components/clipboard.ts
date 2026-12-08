@@ -139,6 +139,20 @@ function clipboardMarkerFromHtml(
     : null;
 }
 
+function normalizeClipboardText(text: string): string {
+  return text.replace(/\r\n?/g, "\n").trimEnd();
+}
+
+/**
+ * Whether the clipboard's plain text is the text of IronCalc's own copy. The
+ * system clipboard can change line endings and drop a final newline. Empty
+ * text never matches: it says nothing about where it came from.
+ */
+export function sameClipboardText(clipboard: string, own: string): boolean {
+  const text = normalizeClipboardText(clipboard);
+  return text !== "" && text === normalizeClipboardText(own);
+}
+
 export function readNativeClipboard(
   data: DataTransfer | null,
   document: Document,
@@ -235,9 +249,21 @@ export function writeWorkbookClipboard(
     return null;
   }
 
+  const sheetData = Object.fromEntries(
+    [...data.data].map(([row, cells]) => [row, Object.fromEntries(cells)]),
+  );
   transfer.setData(
     "application/json",
     JSON.stringify({
+      // The fields that older IronCalc versions read. They read any JSON on
+      // the clipboard this way, and fail the paste if the fields are missing.
+      // Older versions treat a cut payload as permission to clear cells in
+      // the receiving workbook. Only the live local operation can move, so a
+      // cut is written as a copy that this version does not read.
+      type: "copy",
+      area: data.range,
+      sheetData,
+      sheet,
       ironcalcClipboardVersion: clipboardVersion,
       ironcalcClipboardId: marker,
       ironcalcCut: cut,
