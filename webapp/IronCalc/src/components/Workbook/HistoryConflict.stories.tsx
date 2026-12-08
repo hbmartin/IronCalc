@@ -1,5 +1,5 @@
 import type { Meta, StoryObj } from "@storybook/react";
-import { useRef, useState } from "react";
+import { createRef, type RefObject, useRef, useState } from "react";
 import {
   expect,
   fireEvent,
@@ -237,22 +237,13 @@ function HistoryConflictHarness({
           <button
             type="button"
             onClick={() => {
-              model.setSelectedSheet(0);
+              model.setSelectedSheet(
+                model.getWorksheetsProperties().length - 1,
+              );
               actions.current?.refresh();
             }}
           >
-            Select first sheet from host
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              // Copies as its value, "2", in plain text.
-              model.setUserInput(0, 20, 1, "=1+1");
-              model.setSelectedCell(20, 1);
-              actions.current?.refresh();
-            }}
-          >
-            Add a formula from host
+            Select last sheet from host
           </button>
           <button type="button" onClick={() => setMounted((value) => !value)}>
             Toggle workbook mount
@@ -1466,6 +1457,18 @@ export const ToolbarFormatPickerYieldsToWorkbookDialogs: Story = {
     await expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     await waitFor(() => expect(formatButton).toHaveFocus());
 
+    // Saving also restores the trigger even if the grid had focus first.
+    workbookContainer(canvasElement).focus();
+    const savePicker = await openToolbarPicker();
+    const formatInput = within(savePicker).getByRole("textbox");
+    await userEvent.clear(formatInput);
+    await userEvent.type(formatInput, "0.00");
+    await userEvent.click(
+      within(savePicker).getByRole("button", { name: "Save" }),
+    );
+    await waitFor(() => expect(formatButton).toHaveFocus());
+    await expect(savePicker).not.toBeInTheDocument();
+
     // A change of workbook closes it, so it cannot format the other one.
     const switchWorkbook = canvas.getByRole("button", {
       name: "Switch workbook",
@@ -1551,7 +1554,32 @@ export const ColorSwatchesCloseForWorkbookDialogs: Story = {
     await userEvent.keyboard("{Escape}");
     await expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
 
-    // So does a change of workbook.
+    const openHostConfirm = canvas.getByRole("button", {
+      name: "Open host confirm",
+    });
+    for (const advanced of [false, true]) {
+      await userEvent.click(fontColor);
+      const panel = await screen.findByRole("dialog", {
+        name: "Add new color",
+      });
+      if (advanced) {
+        await userEvent.click(
+          within(panel).getByRole("button", { name: "Add new color" }),
+        );
+        await screen.findByRole("dialog", { name: "Color Picker" });
+      }
+      await fireEvent.click(openHostConfirm);
+      const host = await screen.findByRole("dialog", { name: "Host confirm" });
+      await waitFor(() =>
+        expect(screen.getAllByRole("dialog")).toEqual([host]),
+      );
+      await userEvent.click(
+        within(host).getByRole("button", { name: "Cancel" }),
+      );
+      await expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    }
+
+    // A change of workbook also closes them.
     const switchWorkbook = canvas.getByRole("button", {
       name: "Switch workbook",
     });
@@ -1569,9 +1597,9 @@ export const SheetDeleteConfirmDeletesItsOwnSheet: Story = {
   globals: { locale: "en-US" },
   play: async ({ canvas, canvasElement }) => {
     const screen = within(canvasElement.ownerDocument.body);
-    await userEvent.click(
-      await canvas.findByRole("button", { name: "Add sheet" }),
-    );
+    const addSheet = await canvas.findByRole("button", { name: "Add sheet" });
+    await userEvent.click(addSheet);
+    await userEvent.click(addSheet);
     const sheet2 = await canvas.findByRole("tab", { name: /^Sheet2/ });
     await userEvent.click(sheet2);
     await userEvent.click(
@@ -1587,7 +1615,7 @@ export const SheetDeleteConfirmDeletesItsOwnSheet: Story = {
 
     // The host moves the selection while the confirmation is open.
     await fireEvent.click(
-      canvas.getByRole("button", { name: "Select first sheet from host" }),
+      canvas.getByRole("button", { name: "Select last sheet from host" }),
     );
     await userEvent.click(
       within(confirm).getByRole("button", { name: "Yes, delete sheet" }),
@@ -1597,7 +1625,9 @@ export const SheetDeleteConfirmDeletesItsOwnSheet: Story = {
         canvas.queryByRole("tab", { name: /^Sheet2/ }),
       ).not.toBeInTheDocument(),
     );
-    await expect(canvas.getByRole("tab", { name: /^Sheet1/ })).toBeVisible();
+    await expect(
+      canvas.getByRole("tab", { name: /^Sheet3/, selected: true }),
+    ).toBeVisible();
   },
 };
 
@@ -1635,20 +1665,38 @@ async function withClipboard(
   }
 }
 
-// Copies or cuts the workbook's selection and returns the plain text it
-// wrote to the clipboard.
-function copyFromWorkbook(kind: "copy" | "cut", canvasElement: HTMLElement) {
-  const container = canvasElement.querySelector(".ic-workbook-container");
+function workbookContainer(canvas: HTMLElement) {
+  const container = canvas.querySelector<HTMLElement>(".ic-workbook-container");
   if (!container) {
     throw new Error("Expected a workbook");
   }
-  const written = new Map<string, string>();
-  fireEvent[kind](container, {
-    clipboardData: {
-      setData: (type: string, value: string) => written.set(type, value),
-    },
-  });
-  return written.get("text/plain") ?? "";
+  return container;
+}
+
+function dispatchClipboard(
+  container: HTMLElement,
+  kind: "copy" | "cut" | "paste",
+  data = new DataTransfer(),
+): DataTransfer {
+  const event = new Event(kind, { bubbles: true, cancelable: true });
+  Object.defineProperty(event, "clipboardData", { value: data });
+  fireEvent(container, event);
+  return data;
+}
+
+function renderTestWorkbook(
+  model: Model,
+  actions: RefObject<WorkbookActions | null>,
+) {
+  return (
+    <div className="ic-widget" style={{ height: 480 }}>
+      <Workbook
+        ref={actions}
+        model={model}
+        workbookState={new WorkbookState()}
+      />
+    </div>
+  );
 }
 
 function readSelectedContents(readback: HTMLElement): string[] {
@@ -1656,53 +1704,212 @@ function readSelectedContents(readback: HTMLElement): string[] {
   return cells.map((cell) => cell.content);
 }
 
+async function toolbarPaste(
+  actions: RefObject<WorkbookActions | null>,
+  entries: Record<string, string>,
+  verify: () => void,
+) {
+  await withClipboard(
+    async () => clipboardItems(entries),
+    async () => {
+      actions.current?.paste();
+      await waitFor(verify);
+    },
+  );
+}
+
 export const ToolbarPasteUsesOnlyItsOwnClipboard: Story = {
-  args: { direction: "undo", hostControls: true },
+  args: { direction: "undo" },
   globals: { locale: "en-US" },
-  play: async ({ canvas, canvasElement }) => {
-    const screen = within(canvasElement.ownerDocument.body);
-    const addFormula = await canvas.findByRole("button", {
-      name: "Add a formula from host",
-    });
-    const paste = canvas.getByRole("button", { name: "Paste from host" });
-    const switchWorkbook = canvas.getByRole("button", {
-      name: "Switch workbook",
-    });
-    const readCells = canvas.getByRole("button", {
-      name: "Read selected cells",
-    });
-    const readback = canvas.getByLabelText("Selected cell values");
-    let clipboardText = "";
-    const pasteText = async (text: string) => {
-      clipboardText = text;
-      await userEvent.click(paste);
-      await afterClipboardCompletion();
-      await userEvent.click(readCells);
-      return readSelectedContents(readback);
-    };
+  play: async ({ mount, canvasElement }) => {
+    const model = new Model("Clipboard", "en", "UTC", "en");
+    const actions = createRef<WorkbookActions>();
+    model.setUserInput(0, 1, 1, "=1+1");
+    await mount(renderTestWorkbook(model, actions));
+    const container = await waitFor(() => workbookContainer(canvasElement));
+    const contents = (row: number) => model.getCellContent(0, row, 1);
 
-    await withClipboard(
-      async () => clipboardItems({ "text/plain": clipboardText }),
-      async () => {
-        // Text copied in another application after a cut in the workbook.
-        await userEvent.click(addFormula);
-        copyFromWorkbook("cut", canvasElement);
-        await expect((await pasteText("hello"))[0]).toBe("hello");
+    const cut = dispatchClipboard(container, "cut");
+    const text = cut.getData("text/plain");
+    await expect(text).toBe("2");
+    model.setSelectedCell(2, 1);
+    await toolbarPaste(actions, { "text/plain": text }, () => {
+      expect([contents(1), contents(2)]).toEqual(["=1+1", "2"]);
+    });
 
-        // While the clipboard holds the workbook's own copy, its cells are
-        // pasted: the formula, not the "2" of the plain text.
-        await userEvent.click(addFormula);
-        const copied = copyFromWorkbook("copy", canvasElement);
-        await expect(copied).toBe("2");
-        await expect((await pasteText(copied))[0]).toBe("=1+1");
+    model.setSelectedCell(1, 1);
+    const copy = dispatchClipboard(container, "copy");
+    model.setSelectedCell(3, 1);
+    await toolbarPaste(
+      actions,
+      { "text/plain": text, "text/html": copy.getData("text/html") },
+      () => expect([contents(1), contents(3)]).toEqual(["=1+1", "=1+1"]),
+    );
 
-        // Another workbook gets the plain text.
-        await userEvent.click(switchWorkbook);
-        await expect((await pasteText(copied))[1]).toBe("2");
-        await userEvent.click(switchWorkbook);
-        await expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    model.setSelectedCell(5, 1);
+    const blank = dispatchClipboard(container, "copy");
+    await expect(blank.getData("text/plain")).toBe('""');
+    model.setUserInput(0, 6, 1, "Occupied");
+    model.setSelectedCell(6, 1);
+    await toolbarPaste(
+      actions,
+      { "text/plain": blank.getData("text/plain") },
+      () => expect(contents(6)).toBe(""),
+    );
+  },
+};
+
+export const CutRemainsBoundToItsSourceWorksheet: Story = {
+  args: { direction: "undo" },
+  globals: { locale: "en-US" },
+  play: async ({ mount, canvasElement }) => {
+    const model = new Model("Clipboard sheets", "en", "UTC", "en");
+    const actions = createRef<WorkbookActions>();
+    model.setUserInput(0, 1, 1, "Other sheet data");
+    model.newSheet();
+    model.setUserInput(1, 1, 1, "=1+1");
+    await mount(renderTestWorkbook(model, actions));
+    const container = await waitFor(() => workbookContainer(canvasElement));
+
+    const cut = dispatchClipboard(container, "cut");
+    model.moveSheet(1, 0);
+    model.setSelectedCell(2, 1);
+    await toolbarPaste(
+      actions,
+      {
+        "text/plain": cut.getData("text/plain"),
+        "text/html": cut.getData("text/html"),
+      },
+      () => {
+        expect([
+          model.getCellContent(0, 1, 1),
+          model.getCellContent(0, 2, 1),
+          model.getCellContent(1, 1, 1),
+        ]).toEqual(["", "=1+1", "Other sheet data"]);
       },
     );
+
+    const stale = dispatchClipboard(container, "cut");
+    const oldSheetId = model.getWorksheetsProperties()[0].sheet_id;
+    model.deleteSheet(0);
+    model.newSheet();
+    await expect(model.getWorksheetsProperties()[1].sheet_id).toBe(oldSheetId);
+    model.setUserInput(1, 2, 1, "Replacement sheet data");
+    model.setSelectedCell(3, 1);
+    dispatchClipboard(container, "paste", stale);
+    await expect(model.getCellContent(1, 2, 1)).toBe("Replacement sheet data");
+    await expect(model.getCellContent(1, 3, 1)).toBe("2");
+  },
+};
+
+export const CutExpiresAcrossPastePaths: Story = {
+  args: { direction: "undo" },
+  globals: { locale: "en-US" },
+  play: async ({ mount, canvasElement }) => {
+    const model = new Model("Clipboard lifecycle", "en", "UTC", "en");
+    const actions = createRef<WorkbookActions>();
+    model.setUserInput(0, 1, 1, "=1+1");
+    await mount(renderTestWorkbook(model, actions));
+    const container = await waitFor(() => workbookContainer(canvasElement));
+    const contents = (row: number) => model.getCellContent(0, row, 1);
+
+    const cut = dispatchClipboard(container, "cut");
+    model.setSelectedCell(2, 1);
+    await toolbarPaste(
+      actions,
+      {
+        "text/plain": cut.getData("text/plain"),
+        "text/html": cut.getData("text/html"),
+      },
+      () => expect([contents(1), contents(2)]).toEqual(["", "=1+1"]),
+    );
+
+    model.setUserInput(0, 1, 1, "New source value");
+    for (const target of [3, 4]) {
+      model.setSelectedCell(target, 1);
+      dispatchClipboard(container, "paste", cut);
+      await expect([contents(1), contents(target)]).toEqual([
+        "New source value",
+        "2",
+      ]);
+    }
+
+    model.setSelectedCell(2, 1);
+    const cancelled = dispatchClipboard(container, "cut");
+    container.focus();
+    await userEvent.keyboard("{Escape}");
+    model.setSelectedCell(5, 1);
+    dispatchClipboard(container, "paste", cancelled);
+    await expect([contents(2), contents(5)]).toEqual(["=1+1", "2"]);
+
+    model.setSelectedCell(2, 1);
+    const edited = dispatchClipboard(container, "cut");
+    model.setUserInput(0, 2, 1, "Peer edit");
+    model.setSelectedCell(6, 1);
+    dispatchClipboard(container, "paste", edited);
+    await expect([contents(2), contents(6)]).toEqual(["Peer edit", "2"]);
+  },
+};
+
+export const RejectedCutCanBeRetried: Story = {
+  args: { direction: "undo" },
+  globals: { locale: "en-US" },
+  play: async ({ mount, canvasElement }) => {
+    const model = new Model("Clipboard retry", "en", "UTC", "en");
+    const actions = createRef<WorkbookActions>();
+    const merged = { sheet: 0, row: 2, column: 2, width: 3, height: 1 };
+    model.setUserInput(0, 1, 1, "=1+1");
+    model.setUserInput(0, 1, 2, "Second source cell");
+    model.setSelectedRange(1, 1, 1, 2);
+    model.mergeCells(merged);
+    await mount(renderTestWorkbook(model, actions));
+    const container = await waitFor(() => workbookContainer(canvasElement));
+    const screen = within(canvasElement.ownerDocument.body);
+
+    const cut = dispatchClipboard(container, "cut");
+    model.setSelectedCell(2, 2);
+    dispatchClipboard(container, "paste", cut);
+    const error = await screen.findByRole("dialog", { name: "Cannot paste" });
+    await expect(model.getCellContent(0, 1, 1)).toBe("=1+1");
+    await expect(model.getCellContent(0, 1, 2)).toBe("Second source cell");
+    await userEvent.click(within(error).getByRole("button", { name: "OK" }));
+
+    model.unmergeCells(merged);
+    dispatchClipboard(container, "paste", cut);
+    await expect(model.getCellContent(0, 1, 1)).toBe("");
+    await expect(model.getCellContent(0, 2, 2)).toBe("=1+1");
+    await expect(model.getCellContent(0, 2, 3)).toBe("Second source cell");
+  },
+};
+
+export const SheetDeleteConfirmClosesWhenIdIsReused: Story = {
+  args: { direction: "undo" },
+  globals: { locale: "en-US" },
+  play: async ({ mount, canvasElement, canvas }) => {
+    const model = new Model("Worksheet replacement", "en", "UTC", "en");
+    const actions = createRef<WorkbookActions>();
+    model.newSheet();
+    await mount(renderTestWorkbook(model, actions));
+    const screen = within(canvasElement.ownerDocument.body);
+    const sheet2 = await canvas.findByRole("tab", { name: /^Sheet2/ });
+    await userEvent.click(
+      within(sheet2).getByRole("button", { name: "Open sheet menu" }),
+    );
+    await userEvent.click(
+      await screen.findByRole("menuitem", { name: "Delete" }),
+    );
+    const dialog = await screen.findByRole("dialog", { name: "Are you sure?" });
+
+    const original = model.getWorksheetsProperties()[1];
+    model.deleteSheet(1);
+    model.newSheet();
+    model.setUserInput(1, 1, 1, "Replacement data");
+    actions.current?.refresh();
+    await waitFor(() => expect(dialog).not.toBeInTheDocument());
+    await expect(model.getWorksheetsProperties()[1].sheet_id).toBe(
+      original.sheet_id,
+    );
+    await expect(model.getCellContent(1, 1, 1)).toBe("Replacement data");
   },
 };
 
@@ -1722,7 +1929,8 @@ export const ForeignJsonPasteFallsBackToText: Story = {
     await withClipboard(
       async () =>
         clipboardItems({
-          "application/json": '{"foo":1}',
+          "application/json":
+            '{"type":"copy","sheet":0,"area":[1,1,1,1],"sheetData":{"1":{"1":{}}}}',
           "text/plain": "From another app",
         }),
       async () => {

@@ -6,7 +6,6 @@ import { useTranslation } from "react-i18next";
 import { Button } from "../Button/Button";
 import { createAnchoredPortal } from "../createAnchoredPortal";
 import "./advanced-color-picker.css";
-import { useExclusiveModal } from "../Modal/useExclusiveModal";
 import { getFocusableElements } from "../util";
 import { useKeyDown } from "./useKeyDown";
 
@@ -14,7 +13,6 @@ type AdvancedColorPickerProps = {
   color: string;
   onAccept: (color: string) => void;
   onCancel: () => void;
-  onDismiss: () => void;
   anchorEl: RefObject<HTMLElement | null>;
   open: boolean;
 };
@@ -30,7 +28,6 @@ const AdvancedColorPicker = ({
   color,
   onAccept,
   onCancel,
-  onDismiss,
   anchorEl,
   open,
 }: AdvancedColorPickerProps) => {
@@ -115,11 +112,6 @@ const AdvancedColorPicker = ({
       window.removeEventListener("scroll", updatePosition, true);
     };
   }, [open, anchorEl]);
-
-  useExclusiveModal(
-    open ? anchorEl.current?.closest(".ic-root") : null,
-    onDismiss,
-  );
 
   const { onKeyDown } = useKeyDown({
     onEscape: onCancel,

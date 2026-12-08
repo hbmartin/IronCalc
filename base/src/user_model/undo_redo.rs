@@ -347,10 +347,7 @@ impl<'a> UserModel<'a> {
                     old_value,
                 } => self.model.set_frozen_columns(*sheet, *old_value)?,
                 Diff::NewSheet { index, name: _ } => {
-                    self.model.delete_sheet(*index)?;
-                    if *index > 0 {
-                        self.set_selected_sheet(*index - 1)?;
-                    }
+                    self.delete_sheet_and_update_view(*index)?;
                 }
                 Diff::DuplicateSheet {
                     source_index,
@@ -365,8 +362,11 @@ impl<'a> UserModel<'a> {
                         .workbook
                         .defined_names
                         .retain(|dn| dn.sheet_id != Some(new_sheet_id));
-                    self.model.delete_sheet(*new_index)?;
-                    self.set_selected_sheet(*source_index)?;
+                    let was_selected = self.get_selected_sheet() == *new_index;
+                    self.delete_sheet_and_update_view(*new_index)?;
+                    if was_selected && !external {
+                        self.set_selected_sheet(*source_index)?;
+                    }
                 }
                 Diff::RenameSheet {
                     index,
@@ -964,10 +964,7 @@ impl<'a> UserModel<'a> {
                     old_value: _,
                 } => self.model.set_frozen_columns(*sheet, *new_value)?,
                 Diff::DeleteSheet { sheet, .. } => {
-                    self.model.delete_sheet(*sheet)?;
-                    if *sheet > 0 {
-                        self.set_selected_sheet(*sheet - 1)?;
-                    }
+                    self.delete_sheet_and_update_view(*sheet)?;
                 }
                 Diff::NewSheet { index, name } => {
                     self.model.insert_sheet(name, *index, None)?;

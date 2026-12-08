@@ -2786,12 +2786,12 @@ export default class WorksheetCanvas {
   }
 
   private drawCutRange(): void {
-    const range = this.workbookState.getCutRange() || null;
-    if (!range) {
-      return;
-    }
-    const selectedSheet = this.selectedSheet();
-    if (range.sheet !== selectedSheet) {
+    const range = this.workbookState.getCutRange();
+    if (
+      range?.model !== this.model ||
+      this.model.getWorksheetsProperties()[this.selectedSheet()]
+        ?.instance_id !== range.sheetInstanceId
+    ) {
       return;
     }
     const ctx = this.ctx;

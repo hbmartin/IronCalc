@@ -14,7 +14,7 @@
 // * The active ranges can technically be computed from the text.
 //   Those are the ranges or cells that appear in the formula
 
-import type { CellStyle } from "@ironcalc/wasm";
+import type { CellStyle, Model } from "@ironcalc/wasm";
 
 export interface SheetRange {
   sheet: number;
@@ -24,7 +24,10 @@ export interface SheetRange {
   columnEnd: number;
 }
 
-export type CutRange = SheetRange;
+export type CutRange = Omit<SheetRange, "sheet"> & {
+  model: Model;
+  sheetInstanceId: string;
+};
 
 export enum AreaType {
   rowsDown = 0,

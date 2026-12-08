@@ -160,7 +160,7 @@ test("Add sheets", (t) => {
     const model = new Model('Workbook1', 'en', 'UTC', 'en');
     model.newSheet();
     model.renameSheet(1, "NewName");
-    let props = model.getWorksheetsProperties();
+    const props = model.getWorksheetsProperties().map(({ instance_id, ...sheet }) => sheet);
     assert.deepEqual(props, [{
         name: 'Sheet1',
         sheet_id: 1,
@@ -587,4 +587,29 @@ test('focus on open', () => {
     assert.strictEqual(model.getFocusOnOpen(), undefined);
     model = Model.fromBytes(model.toBytes(), 'en');
     assert.deepStrictEqual(Array.from(model.getSelectedCell()), [0, 1, 1]);
+});
+
+test('worksheet identities survive moves and selection follows the surviving tab', () => {
+    const model = new Model('worksheet identity', 'en', 'UTC', 'en');
+    model.newSheet();
+    model.newSheet();
+    const original = model.getWorksheetsProperties().map(sheet => sheet.instance_id);
+    assert.ok(original.every(id => typeof id === 'string'));
+    assert.equal(new Set(original).size, 3);
+
+    model.moveSheet(2, 0);
+    assert.deepEqual(model.getWorksheetsProperties().map(sheet => sheet.instance_id), [
+        original[2], original[0], original[1],
+    ]);
+    model.setSelectedSheet(2);
+    model.deleteSheet(1);
+    assert.equal(model.getSelectedSheet(), 1);
+    assert.equal(model.getWorksheetsProperties()[1].instance_id, original[1]);
+
+    const deleted = model.getWorksheetsProperties()[0];
+    model.deleteSheet(0);
+    model.newSheet();
+    const replacement = model.getWorksheetsProperties()[1];
+    assert.equal(replacement.sheet_id, deleted.sheet_id);
+    assert.notEqual(replacement.instance_id, deleted.instance_id);
 });

@@ -274,6 +274,8 @@ impl<'a> Model<'a> {
         // Now we need a sheet_id
         let sheet_id = self.get_new_sheet_id();
         let worksheet = Model::new_empty_worksheet(&sheet_name, sheet_id);
+        self.worksheet_instances
+            .insert(self.workbook.worksheets.len());
         self.workbook.worksheets.push(worksheet);
         self.register_display_sheet(self.workbook.worksheets.len() as u32 - 1, true);
         self.reset_parsed_structures();
@@ -323,6 +325,7 @@ impl<'a> Model<'a> {
         self.workbook
             .worksheets
             .insert(sheet_index as usize, worksheet);
+        self.worksheet_instances.insert(sheet_index as usize);
         self.register_display_sheet(sheet_index, true);
         self.reset_parsed_structures();
         Ok(())
@@ -443,6 +446,7 @@ impl<'a> Model<'a> {
         // Insert the copy right after the source sheet.
         let new_index = source_index as usize + 1;
         self.workbook.worksheets.insert(new_index, new_worksheet);
+        self.worksheet_instances.insert(new_index);
         self.register_display_sheet(new_index as u32, true);
 
         // Duplicate the relevant defined names as sheet-local names on the copy.
@@ -682,6 +686,7 @@ impl<'a> Model<'a> {
         let sheet_id = worksheets[sheet_index as usize].sheet_id;
         self.record_display_sheet_removal(sheet_index);
         self.workbook.worksheets.remove(sheet_index as usize);
+        self.worksheet_instances.remove(sheet_index as usize);
         // The named functions local to the sheet go with it
         self.workbook
             .named_functions
@@ -725,6 +730,8 @@ impl<'a> Model<'a> {
         self.workbook
             .worksheets
             .insert(new_index as usize, worksheet);
+        self.worksheet_instances
+            .move_sheet(sheet_index as usize, new_index as usize);
         self.reset_parsed_structures();
         Ok(())
     }
@@ -828,6 +835,7 @@ impl<'a> Model<'a> {
         let parser = Parser::new(worksheet_names, vec![], HashMap::new(), locale, language);
 
         let mut model = Model {
+            worksheet_instances: crate::model::WorksheetInstances::new(workbook.worksheets.len()),
             workbook,
             shared_strings: HashMap::new(),
             parsed_formulas,

@@ -178,10 +178,7 @@ const FormatMenu = (properties: FormatMenuProperties) => {
 
       <FormatPicker
         numFmt={properties.numFmt}
-        onChange={(s) => {
-          properties.onChange(s);
-          requestAnimationFrame(() => previousFocusedElement.current?.focus());
-        }}
+        onChange={properties.onChange}
         open={picker !== null}
         onClose={() => closePicker(picker?.id)}
       />
