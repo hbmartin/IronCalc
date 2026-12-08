@@ -172,6 +172,7 @@ impl Model {
                 HistoryConflict::MergeRestore => "merge-restore",
                 HistoryConflict::Autofill => "autofill",
                 HistoryConflict::Clipboard => "clipboard",
+                HistoryConflict::SheetVisibility => "sheet-visibility",
             };
             js_sys::Reflect::set(&js_error, &"conflictKind".into(), &kind.into())?;
             self.blocked_history = Some((direction, js_error.clone()));
@@ -1338,13 +1339,17 @@ impl Model {
             .map_err(to_js_error)
     }
 
+    /// Pastes a copy from another workbook. Returns false, changing nothing,
+    /// when the copy cannot be read (for example one written by a build with
+    /// a different cell format), so the host can paste its plain text instead.
     #[wasm_bindgen(js_name = "pastePortableClipboard")]
     pub fn paste_portable_clipboard(
         &mut self,
         #[wasm_bindgen(unchecked_param_type = "PortableClipboard")] copy: JsValue,
-    ) -> Result<(), JsError> {
-        let copy: PortableClipboard =
-            serde_wasm_bindgen::from_value(copy).map_err(|error| to_js_error(error.to_string()))?;
+    ) -> Result<bool, JsError> {
+        let Ok(copy) = serde_wasm_bindgen::from_value::<PortableClipboard>(copy) else {
+            return Ok(false);
+        };
         self.model
             .paste_portable_clipboard(copy)
             .map_err(to_js_error)

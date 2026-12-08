@@ -226,6 +226,7 @@
     "mergeRestoreMessage": "An intervening edit prevents this merge from restoring the saved cells beneath a fixed-size array. Resolve the conflict before retrying.",
     "mergeResyncMessage": "The saved cells beneath a fixed-size array are missing. Resync if you need to recover them. If you can discard the array, clear it and retry.",
     "redoMessage": "Discarding pending redos removes this entry and every later redo entry.",
+    "sheetVisibilityMessage": "This change would leave the workbook without a visible sheet. Unhide another sheet before retrying.",
     "skipRedo": "Discard pending redos",
     "skipUndo": "Skip undo",
     "title": "A conflict blocks history replay",

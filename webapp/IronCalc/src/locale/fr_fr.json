@@ -226,6 +226,7 @@
     "mergeRestoreMessage": "Une modification intervenue entre-temps empêche cette fusion de restaurer les cellules sauvegardées sous une matrice de taille fixe. Résolvez le conflit avant de réessayer.",
     "mergeResyncMessage": "Les cellules sauvegardées sous une matrice de taille fixe sont manquantes. Resynchronisez le classeur si vous devez les récupérer. Si vous pouvez supprimer la matrice, effacez-la et réessayez.",
     "redoMessage": "Si vous abandonnez les rétablissements en attente, cette entrée et toutes les suivantes seront supprimées.",
+    "sheetVisibilityMessage": "Cette modification laisserait le classeur sans feuille visible. Affichez une autre feuille avant de réessayer.",
     "skipRedo": "Abandonner les rétablissements en attente",
     "skipUndo": "Ignorer l’annulation",
     "title": "Un conflit bloque l’historique",

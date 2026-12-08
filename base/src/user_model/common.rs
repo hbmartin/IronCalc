@@ -69,7 +69,13 @@ pub enum HistoryConflict {
     Autofill,
     /// A merge-changing paste is blocked by a conflicting edit.
     Clipboard,
+    /// A peer's sheet change means the entry would remove or hide the last
+    /// visible sheet (or remove the only sheet).
+    SheetVisibility,
 }
+
+const SHEET_VISIBILITY_CONFLICT: &str =
+    "History replay would leave the workbook without a visible sheet.";
 
 impl HistoryConflict {
     fn from_message(message: &str) -> Option<Self> {
@@ -78,6 +84,7 @@ impl HistoryConflict {
             MERGE_RESTORE_CONFLICT => Some(Self::MergeRestore),
             AUTOFILL_CONFLICT => Some(Self::Autofill),
             CLIPBOARD_CONFLICT => Some(Self::Clipboard),
+            SHEET_VISIBILITY_CONFLICT => Some(Self::SheetVisibility),
             _ => None,
         }
     }
@@ -86,8 +93,9 @@ impl HistoryConflict {
 /// A local history failure, including a merge-changing edit that can be skipped explicitly.
 #[derive(Debug, PartialEq, Eq)]
 pub enum LocalReplayError {
-    /// A conflicting edit blocks replay of a merge, or of a merge-changing paste or
-    /// autofill. The model is unchanged and the entry can be skipped.
+    /// A conflicting edit blocks replay of a merge, of a merge-changing paste or
+    /// autofill, or of a sheet change that would leave no visible sheet. The
+    /// model is unchanged and the entry can be skipped.
     SkippableConflict(HistoryConflict),
     /// Another error occurred while replaying the history entry.
     Other(String),
@@ -108,6 +116,9 @@ impl std::fmt::Display for LocalReplayError {
                 }
                 HistoryConflict::Clipboard => {
                     "Clipboard replay is blocked by a conflicting edit. Clear the conflict or skip this history entry."
+                }
+                HistoryConflict::SheetVisibility => {
+                    "Sheet replay would leave the workbook without a visible sheet. Unhide another sheet or skip this history entry."
                 }
             }),
             Self::Other(message) => f.write_str(message),
@@ -454,23 +465,23 @@ impl<'a> UserModel<'a> {
         self.redo_classified().map_err(|error| error.to_string())
     }
 
-    /// Undoes the last edit and identifies a skippable merge, paste or autofill conflict.
+    /// Undoes the last edit and identifies a skippable merge, paste, autofill or sheet conflict.
     pub fn undo_classified(&mut self) -> Result<(), LocalReplayError> {
         self.replay_history_classified(DiffType::Undo)
     }
 
-    /// Redoes the last edit and identifies a skippable merge, paste or autofill conflict.
+    /// Redoes the last edit and identifies a skippable merge, paste, autofill or sheet conflict.
     pub fn redo_classified(&mut self) -> Result<(), LocalReplayError> {
         self.replay_history_classified(DiffType::Redo)
     }
 
-    /// Discards the same undo entry after a merge, paste or autofill conflict, if still blocked.
+    /// Discards the same undo entry after a merge, paste, autofill or sheet conflict, if still blocked.
     /// It acts on the latest blocked attempt, so a newer blocked undo replaces the entry it skips.
     pub fn skip_blocked_undo(&mut self) -> bool {
         self.skip_blocked_history(DiffType::Undo)
     }
 
-    /// Discards the same redo entry after a merge, paste or autofill conflict, if still
+    /// Discards the same redo entry after a merge, paste, autofill or sheet conflict, if still
     /// blocked, along with the later redo entries recorded on top of it.
     /// It acts on the latest blocked attempt, so a newer blocked redo replaces the entry it skips.
     pub fn skip_blocked_redo(&mut self) -> bool {
@@ -500,27 +511,66 @@ impl<'a> UserModel<'a> {
             return false;
         };
         let undo = matches!(direction, DiffType::Undo);
-        let mut staged = self.model.stage_replay();
-        if !matches!(ArrayReplay::prepare(&mut staged, &entry.diffs, undo), Err(message) if HistoryConflict::from_message(&message).is_some())
-        {
-            return false;
+        if !self.sheet_visibility_conflict(&entry.diffs, undo) {
+            let mut staged = self.model.stage_replay();
+            if !matches!(ArrayReplay::prepare(&mut staged, &entry.diffs, undo), Err(message) if HistoryConflict::from_message(&message).is_some())
+            {
+                return false;
+            }
         }
         self.history.discard_top(&direction);
         true
     }
 
+    /// Whether replaying `diffs` locally would remove or hide the last visible
+    /// sheet, or remove the only sheet. A peer's sheet change can bring this
+    /// about; a peer's own replay is not checked (see `delete_sheet_and_update_view`).
+    fn sheet_visibility_conflict(&self, diffs: &[Diff], undo: bool) -> bool {
+        let worksheets = &self.model.workbook.worksheets;
+        diffs.iter().any(|diff| {
+            let (sheet, removed) = match (undo, diff) {
+                (true, Diff::NewSheet { index, .. }) => (*index, true),
+                (true, Diff::DuplicateSheet { new_index, .. }) => (*new_index, true),
+                (false, Diff::DeleteSheet { sheet, .. }) => (*sheet, true),
+                // Replaying a hide (a redo, or the undo of an unhide).
+                (
+                    true,
+                    Diff::SetSheetState {
+                        index,
+                        old_value: state,
+                        ..
+                    },
+                )
+                | (
+                    false,
+                    Diff::SetSheetState {
+                        index,
+                        new_value: state,
+                        ..
+                    },
+                ) if *state != SheetState::Visible => (*index, false),
+                _ => return false,
+            };
+            // A missing sheet is left for the replay itself to report.
+            let Some(worksheet) = worksheets.get(sheet as usize) else {
+                return false;
+            };
+            (removed && worksheets.len() == 1)
+                || (worksheet.state == SheetState::Visible
+                    && !worksheets.iter().enumerate().any(|(index, ws)| {
+                        index != sheet as usize && ws.state == SheetState::Visible
+                    }))
+        })
+    }
+
     fn replay_history(&mut self, direction: DiffType) -> Result<(), String> {
         let undo = matches!(direction, DiffType::Undo);
-        if let Some(entry) = self.history.peek(&direction) {
-            for diff in &entry.diffs {
-                let removed = match (undo, diff) {
-                    (true, Diff::NewSheet { index, .. }) => *index,
-                    (true, Diff::DuplicateSheet { new_index, .. }) => *new_index,
-                    (false, Diff::DeleteSheet { sheet, .. }) => *sheet,
-                    _ => continue,
-                };
-                self.check_local_sheet_removal(removed)?;
-            }
+        if self
+            .history
+            .peek(&direction)
+            .is_some_and(|entry| self.sheet_visibility_conflict(&entry.diffs, undo))
+        {
+            return Err(SHEET_VISIBILITY_CONFLICT.to_string());
         }
         if let Some(entry) = self
             .history

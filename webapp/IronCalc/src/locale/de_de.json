@@ -226,6 +226,7 @@
     "mergeRestoreMessage": "Eine zwischenzeitliche Bearbeitung verhindert, dass beim Verbinden die gespeicherten Zellen unter einer Matrix fester Größe wiederhergestellt werden. Beheben Sie den Konflikt und versuchen Sie es erneut.",
     "mergeResyncMessage": "Die gespeicherten Zellen unter einer Matrix fester Größe fehlen. Synchronisieren Sie die Arbeitsmappe erneut, wenn Sie die Zellen wiederherstellen müssen. Wenn Sie die Matrix verwerfen können, löschen Sie sie und versuchen Sie es erneut.",
     "redoMessage": "Beim Verwerfen werden dieser und alle späteren Wiederholungseinträge entfernt.",
+    "sheetVisibilityMessage": "Diese Änderung würde die Arbeitsmappe ohne sichtbares Blatt lassen. Blenden Sie ein anderes Blatt ein und versuchen Sie es erneut.",
     "skipRedo": "Ausstehende Wiederholungen verwerfen",
     "skipUndo": "Rückgängig überspringen",
     "title": "Ein Konflikt blockiert den Bearbeitungsverlauf",

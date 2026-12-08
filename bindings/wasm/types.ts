@@ -553,7 +553,8 @@ export type HistoryConflictKind =
   | "merge-resync"
   | "merge-restore"
   | "autofill"
-  | "clipboard";
+  | "clipboard"
+  | "sheet-visibility";
 
 export interface HistoryConflictError extends Error {
   readonly name: "IronCalcMergeHistoryConflict";
