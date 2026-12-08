@@ -29,9 +29,10 @@ export function useModalFocus(open: boolean) {
       return;
     }
 
-    previousFocusRef.current = scope
-      ? scope.getFocusTarget()
-      : (document.activeElement as HTMLElement | null);
+    // A workbook dialog gets the focus target of its open request. A dialog
+    // with no request takes the focused element, as outside a workbook.
+    previousFocusRef.current =
+      scope?.getFocusTarget() ?? (document.activeElement as HTMLElement | null);
 
     const frame = requestAnimationFrame(() => {
       if (!modalRef.current?.contains(document.activeElement)) {

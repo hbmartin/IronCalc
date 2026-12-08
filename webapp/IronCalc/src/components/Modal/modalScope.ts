@@ -6,28 +6,52 @@ type ModalRequest = {
   focusTarget: HTMLElement | null;
 };
 
+export type ModalRequestOptions = {
+  /**
+   * Keep the focus target of the dialog this one replaces, when the focus is
+   * still inside that dialog.
+   */
+  keepPreviousFocus?: boolean;
+  /**
+   * The element that gets the focus back when the dialog closes, instead of
+   * the one focused at the time of the request.
+   */
+  focusTarget?: HTMLElement | null;
+};
+
 export function createModalScope(getWorkbook: () => HTMLElement | null) {
   let active: ModalRequest | null = null;
   let nextId = 0;
+
+  const focusTargetFor = (
+    previous: ModalRequest | null,
+    { keepPreviousFocus = false, focusTarget }: ModalRequestOptions,
+  ): HTMLElement | null => {
+    if (focusTarget !== undefined) {
+      return focusTarget;
+    }
+    const focused = getWorkbook()?.ownerDocument.activeElement;
+    const target = focused instanceof HTMLElement ? focused : null;
+    if (
+      previous &&
+      keepPreviousFocus &&
+      target?.closest('[aria-modal="true"]')
+    ) {
+      return previous.focusTarget;
+    }
+    return target;
+  };
 
   return {
     getWorkbook,
     getFocusTarget: () => active?.focusTarget ?? null,
     request(
       dismiss: ModalRequest["dismiss"],
-      keepPreviousFocus: boolean,
+      options: ModalRequestOptions = {},
     ): number {
       const previous = active;
       const id = ++nextId;
-      const focused = getWorkbook()?.ownerDocument.activeElement;
-      let focusTarget = focused instanceof HTMLElement ? focused : null;
-      if (
-        previous &&
-        keepPreviousFocus &&
-        focusTarget?.closest('[aria-modal="true"]')
-      ) {
-        focusTarget = previous.focusTarget;
-      }
+      const focusTarget = focusTargetFor(previous, options);
       // Replace the request before dismissing the old one. Its close can only
       // release its own request, even when React batches the two updates.
       active = { id, dismiss, focusTarget };
@@ -49,5 +73,5 @@ export function createModalScope(getWorkbook: () => HTMLElement | null) {
   };
 }
 
-type ModalScope = ReturnType<typeof createModalScope>;
+export type ModalScope = ReturnType<typeof createModalScope>;
 export const ModalScopeContext = createContext<ModalScope | null>(null);

@@ -1,9 +1,10 @@
 import type { FmtSettings } from "@ironcalc/wasm";
-import { type ReactNode, useRef, useState } from "react";
+import { type ReactNode, useRef } from "react";
 import { useTranslation } from "react-i18next";
-import { Menu } from "../Menu/Menu";
+import { focusableSelector, Menu } from "../Menu/Menu";
 import { MenuDivider } from "../Menu/MenuDivider";
 import { MenuItem } from "../Menu/MenuItem";
+import { useModalState } from "../Modal/useModalState";
 import FormatPicker from "./FormatPicker";
 import { NumberFormats } from "./formatUtil";
 import "./format-menu.css";
@@ -134,11 +135,16 @@ function FormatMenuItems({
 }
 
 const FormatMenu = (properties: FormatMenuProperties) => {
-  const [isPickerOpen, setPickerOpen] = useState(false);
+  const {
+    entry: picker,
+    open: openPicker,
+    close: closePicker,
+  } = useModalState<true>();
   const previousFocusedElement = useRef<HTMLElement | null>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
 
   return (
-    <div className="ic-format-menu-root">
+    <div ref={rootRef} className="ic-format-menu-root">
       <Menu
         trigger={
           <div
@@ -156,7 +162,16 @@ const FormatMenu = (properties: FormatMenuProperties) => {
           numFmt={properties.numFmt}
           onChange={properties.onChange}
           formatOptions={properties.formatOptions}
-          onOpenPicker={() => setPickerOpen(true)}
+          onOpenPicker={() =>
+            // The menu item that opens the picker goes away with the menu:
+            // closing the picker focuses the menu's trigger instead.
+            openPicker(true, {
+              focusTarget:
+                rootRef.current?.querySelector<HTMLElement>(
+                  focusableSelector,
+                ) ?? null,
+            })
+          }
           previousFocusedElementRef={previousFocusedElement}
         />
       </Menu>
@@ -167,8 +182,8 @@ const FormatMenu = (properties: FormatMenuProperties) => {
           properties.onChange(s);
           requestAnimationFrame(() => previousFocusedElement.current?.focus());
         }}
-        open={isPickerOpen}
-        onClose={() => setPickerOpen(false)}
+        open={picker !== null}
+        onClose={() => closePicker(picker?.id)}
       />
     </div>
   );
