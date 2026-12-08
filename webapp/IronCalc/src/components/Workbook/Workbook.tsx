@@ -23,7 +23,6 @@ import {
   type ClipboardInput,
   readNativeClipboard,
   readToolbarClipboard,
-  sameClipboardText,
   type WorkbookClipboard,
   writeWorkbookClipboard,
 } from "../clipboard";
@@ -273,10 +272,19 @@ const Workbook = (
     if (canEdit || !cell) {
       return;
     }
-    try {
-      model.setSelectedSheet(cell.sheet);
-    } catch {
-      // The sheet no longer exists: keep the current view.
+    const sheets = model.getWorksheetsProperties();
+    const selectedSheet = model.getSelectedSheet();
+    let restoreSheet = sheets.findIndex(
+      (sheet) =>
+        cell.sheetInstanceId !== undefined &&
+        sheet.instance_id === cell.sheetInstanceId &&
+        sheet.state === "visible",
+    );
+    if (restoreSheet === -1 && sheets[selectedSheet]?.state !== "visible") {
+      restoreSheet = sheets.findIndex((sheet) => sheet.state === "visible");
+    }
+    if (restoreSheet !== -1 && restoreSheet !== selectedSheet) {
+      model.setSelectedSheet(restoreSheet);
     }
     workbookState.clearEditingCell();
     const root = rootRef.current;
@@ -527,11 +535,7 @@ const Workbook = (
         }
 
         // A copy this build cannot read (false) pastes as text.
-        if (
-          copy &&
-          typeof model.pastePortableClipboard === "function" &&
-          model.pastePortableClipboard(copy)
-        ) {
+        if (copy && model.pastePortableClipboard(copy) !== false) {
           clearPendingCut();
           setRedrawId((id) => id + 1);
           return true;
@@ -630,20 +634,9 @@ const Workbook = (
         return;
       }
       try {
-        const text = await navigator.clipboard.readText();
-        // Only the text can be read here. If it is the text of this
-        // workbook's own copy, paste that copy with its formulas and styles.
-        // A cut never matches on text alone: it would move cells.
-        const operation = lastClipboard.current;
         data = {
-          text,
-          marker:
-            operation &&
-            !operation.cut &&
-            operation.model === model &&
-            sameClipboardText(text, operation.data.csv)
-              ? operation.marker
-              : null,
+          text: await navigator.clipboard.readText(),
+          marker: null,
           copy: null,
         };
       } catch {
@@ -974,7 +967,7 @@ const Workbook = (
         row,
         column,
       );
-      workbookState.setEditingCell({
+      workbookState.startEditingCell(model, {
         sheet,
         row,
         column,
@@ -1000,7 +993,7 @@ const Workbook = (
         row,
         column,
       );
-      workbookState.setEditingCell({
+      workbookState.startEditingCell(model, {
         sheet,
         row,
         column,

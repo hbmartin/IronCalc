@@ -9,7 +9,10 @@ import {
   within,
 } from "storybook/test";
 import { IronCalc, init, Model } from "../../index";
-import { writeWorkbookClipboard } from "../clipboard";
+import {
+  workbookClipboardMimeType,
+  writeWorkbookClipboard,
+} from "../clipboard";
 import { Confirm } from "../Modal";
 import { WorkbookState } from "../workbookState";
 import Workbook from "./Workbook";
@@ -1787,6 +1790,44 @@ export const TextOnlyToolbarPasteDoesNotMoveACut: Story = {
   },
 };
 
+export const TextOnlyToolbarPasteUsesCurrentText: Story = {
+  args: { direction: "undo" },
+  globals: { locale: "en-US" },
+  play: async ({ mount, canvasElement }) => {
+    const model = new Model("Text-only clipboard", "en", "UTC", "en");
+    const actions = createRef<WorkbookActions>();
+    model.setUserInput(0, 1, 1, "=1+1");
+    const pasteCsvText = fn(model.pasteCsvText.bind(model));
+    Object.defineProperty(model, "pasteCsvText", { value: pasteCsvText });
+    await mount(renderTestWorkbook(model, actions));
+    const container = await waitFor(() => workbookContainer(canvasElement));
+    dispatchClipboard(container, "copy");
+
+    for (const [index, text] of ["2", "2 ", "2\t"].entries()) {
+      const row = index + 2;
+      model.setSelectedCell(row, 1);
+      await withClipboard(
+        async () => {
+          throw new Error("Rich clipboard unavailable");
+        },
+        async () => {
+          actions.current?.paste();
+          await waitFor(() =>
+            expect(pasteCsvText).toHaveBeenCalledTimes(index + 1),
+          );
+          await expect(pasteCsvText).toHaveBeenLastCalledWith(
+            { sheet: 0, row, column: 1, width: 1, height: 1 },
+            text,
+          );
+          await expect(model.getCellContent(0, row, 1)).not.toBe("=1+1");
+        },
+        async () => text,
+      );
+    }
+    await expect(model.getCellContent(0, 1, 1)).toBe("=1+1");
+  },
+};
+
 export const OlderWasmPastesPendingCutAsText: Story = {
   args: { direction: "undo" },
   globals: { locale: "en-US" },
@@ -1814,11 +1855,25 @@ export const OlderWasmPastesPendingCutAsText: Story = {
   },
 };
 
-function ReadOnlyEditorHarness({ model }: { model: Model }) {
+function ReadOnlyEditorHarness({
+  model,
+  beforeReadOnly,
+}: {
+  model: Model;
+  beforeReadOnly?: () => void;
+}) {
   const [canEdit, setCanEdit] = useState(true);
   return (
     <>
-      <button type="button" onClick={() => setCanEdit((value) => !value)}>
+      <button
+        type="button"
+        onClick={() => {
+          if (canEdit) {
+            beforeReadOnly?.();
+          }
+          setCanEdit(!canEdit);
+        }}
+      >
         Toggle read-only from host
       </button>
       <div style={{ height: 480, position: "relative" }}>
@@ -1875,6 +1930,113 @@ export const HostReadOnlyTransitionDiscardsBothDrafts: Story = {
     });
   },
 };
+
+function readOnlyAfterSheetChange(
+  editor: "formula-bar" | "cell",
+  change: "move" | "hide" | "delete",
+): Story {
+  return {
+    args: { direction: "undo" },
+    globals: { locale: "en-US" },
+    play: async ({ mount, canvasElement, canvas }) => {
+      const model = new Model("Read-only sheet identity", "en", "UTC", "en");
+      model.newSheet();
+      model.setUserInput(1, 1, 1, "Saved");
+      model.newSheet();
+      model.setUserInput(2, 1, 1, "Other sheet");
+      model.setSelectedSheet(1);
+      const sourceId = model.getWorksheetsProperties()[1].instance_id;
+      model.flushSendQueue();
+      const emptyQueue = model.flushSendQueue();
+      let sourceBeforeChange = "";
+
+      await mount(
+        <ReadOnlyEditorHarness
+          model={model}
+          beforeReadOnly={() => {
+            sourceBeforeChange = model.getCellContent(1, 1, 1);
+            model.setSelectedSheet(0);
+            if (change === "move") {
+              model.moveSheet(1, 2);
+            } else if (change === "hide") {
+              model.hideSheet(1);
+              // Cover both keeping a visible tab and recovering a hidden view.
+              model.setSelectedSheet(editor === "cell" ? 1 : 0);
+            } else {
+              model.deleteSheet(1);
+            }
+            model.flushSendQueue();
+          }}
+        />,
+      );
+      const container = await waitFor(() => workbookContainer(canvasElement));
+      const selector =
+        editor === "formula-bar"
+          ? ".ic-formula-bar-editor-wrapper textarea"
+          : ".ic-worksheet-editor-wrapper textarea";
+      const textarea = container.querySelector<HTMLTextAreaElement>(selector);
+      if (!textarea) {
+        throw new Error("Expected the workbook editor");
+      }
+      if (editor === "formula-bar") {
+        await userEvent.click(textarea);
+        await userEvent.clear(textarea);
+        await userEvent.type(textarea, "Draft");
+      } else {
+        container.focus();
+        await userEvent.keyboard("Draft");
+      }
+      await expect(textarea).toHaveValue("Draft");
+      await expect(textarea).toHaveFocus();
+
+      fireEvent.click(
+        canvas.getByRole("button", { name: "Toggle read-only from host" }),
+      );
+      await waitFor(() => expect(textarea).toBeDisabled());
+      await expect(container).toHaveFocus();
+      await expect(sourceBeforeChange).toBe("Saved");
+      const sheets = model.getWorksheetsProperties();
+      const selected = model.getSelectedSheet();
+      const source = sheets.findIndex(
+        (sheet) => sheet.instance_id === sourceId,
+      );
+      await expect(selected).toBe(change === "move" ? 2 : 0);
+      await expect(sheets[selected].state).toBe("visible");
+      if (source >= 0) {
+        await expect(model.getCellContent(source, 1, 1)).toBe("Saved");
+      }
+      await expect(model.getCellContent(change === "hide" ? 2 : 1, 1, 1)).toBe(
+        "Other sheet",
+      );
+      await expect(model.flushSendQueue()).toEqual(emptyQueue);
+    },
+  };
+}
+
+export const ReadOnlyAfterMovingFormulaBarSheet = readOnlyAfterSheetChange(
+  "formula-bar",
+  "move",
+);
+export const ReadOnlyAfterHidingFormulaBarSheet = readOnlyAfterSheetChange(
+  "formula-bar",
+  "hide",
+);
+export const ReadOnlyAfterDeletingFormulaBarSheet = readOnlyAfterSheetChange(
+  "formula-bar",
+  "delete",
+);
+export const ReadOnlyAfterMovingCellEditorSheet = readOnlyAfterSheetChange(
+  "cell",
+  "move",
+);
+export const ReadOnlyAfterHidingCellEditorSheet = readOnlyAfterSheetChange(
+  "cell",
+  "hide",
+);
+export const ReadOnlyAfterDeletingCellEditorSheet = readOnlyAfterSheetChange(
+  "cell",
+  "delete",
+);
 
 export const CutRemainsBoundToItsSourceWorksheet: Story = {
   args: { direction: "undo" },
@@ -2006,7 +2168,10 @@ export const AnotherInstanceCopyKeepsFormulas: Story = {
   globals: { locale: "en-US" },
   play: async ({ mount, canvasElement }) => {
     const source = new Model("Other workbook", "en", "UTC", "en");
+    const merged = { sheet: 0, row: 1, column: 1, width: 2, height: 1 };
     source.setUserInput(0, 1, 1, "=1+1");
+    source.mergeCells(merged);
+    source.updateRangeStyle(merged, "font.b", "true");
     const model = new Model("Clipboard target", "en", "UTC", "en");
     const actions = createRef<WorkbookActions>();
     await mount(renderTestWorkbook(model, actions));
@@ -2017,6 +2182,15 @@ export const AnotherInstanceCopyKeepsFormulas: Story = {
     model.setSelectedCell(2, 1);
     dispatchClipboard(container, "paste", copy);
     await expect(model.getCellContent(0, 2, 1)).toBe("=1+1");
+    await expect(model.getCellStyle(0, 2, 1).style.font.b).toBe(true);
+    await expect(model.getMergedCells(0)).toEqual([
+      { row: 2, column: 1, width: 2, height: 1 },
+    ]);
+    model.undo();
+    await expect(model.getCellContent(0, 2, 1)).toBe("");
+    await expect(model.getMergedCells(0)).toEqual([]);
+    await expect(model.canUndo()).toBe(false);
+    model.redo();
 
     const cut = new DataTransfer();
     writeWorkbookClipboard(cut, source, true);
@@ -2024,6 +2198,46 @@ export const AnotherInstanceCopyKeepsFormulas: Story = {
     dispatchClipboard(container, "paste", cut);
     await expect(model.getCellContent(0, 3, 1)).toBe("2");
     await expect(source.getCellContent(0, 1, 1)).toBe("=1+1");
+  },
+};
+
+export const PortablePasteDistinguishesSourceAndDestinationErrors: Story = {
+  args: { direction: "undo" },
+  globals: { locale: "en-US" },
+  play: async ({ mount, canvasElement }) => {
+    const source = new Model("Other workbook", "en", "UTC", "en");
+    source.setUserInput(0, 1, 1, "=1+1");
+    source.mergeCells({ sheet: 0, row: 1, column: 1, width: 2, height: 1 });
+    const copy = new DataTransfer();
+    writeWorkbookClipboard(copy, source, false);
+
+    const model = new Model("Clipboard target", "en", "UTC", "en");
+    const actions = createRef<WorkbookActions>();
+    await mount(renderTestWorkbook(model, actions));
+    const container = await waitFor(() => workbookContainer(canvasElement));
+    const screen = within(canvasElement.ownerDocument.body);
+    const badCopy = new DataTransfer();
+    const payload = JSON.parse(copy.getData(workbookClipboardMimeType));
+    payload.copy.merges[0].width = 1;
+    badCopy.setData(workbookClipboardMimeType, JSON.stringify(payload));
+    badCopy.setData("text/plain", copy.getData("text/plain"));
+
+    dispatchClipboard(container, "paste", badCopy);
+    await expect(model.getCellContent(0, 1, 1)).toBe("2");
+    await expect(model.getMergedCells(0)).toEqual([]);
+    await expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    model.undo();
+    await expect(model.getCellContent(0, 1, 1)).toBe("");
+    await expect(model.canUndo()).toBe(false);
+
+    model.setSelectedCell(1, 16384);
+    const before = model.toBytes();
+    dispatchClipboard(container, "paste", copy);
+    await expect(
+      await screen.findByRole("dialog", { name: "Cannot paste" }),
+    ).toBeVisible();
+    await expect(model.toBytes()).toEqual(before);
+    await expect(model.canUndo()).toBe(false);
   },
 };
 

@@ -1002,3 +1002,57 @@ fn unusable_portable_copies_paste_nothing() {
     assert_eq!(target.get_cell_content(0, 3, 3).unwrap(), "1");
     assert_eq!(target.get_cell_content(0, 3, 4).unwrap(), "=C3+1");
 }
+
+#[test]
+fn malformed_portable_merges_paste_nothing() {
+    let mut source = new_empty_user_model();
+    source.set_user_input(0, 1, 1, "Anchor").unwrap();
+    source
+        .merge_cells(&Area {
+            sheet: 0,
+            row: 1,
+            column: 1,
+            width: 3,
+            height: 1,
+        })
+        .unwrap();
+    let copy = portable_copy(&source);
+    let merge = copy["merges"][0].clone();
+    let mut singleton = copy.clone();
+    singleton["merges"][0]["width"] = json!(1);
+    let mut duplicate = copy.clone();
+    duplicate["merges"] = json!([merge, merge]);
+    let mut overlap = copy.clone();
+    overlap["merges"] = json!([merge, {"row": 1, "column": 2, "width": 2, "height": 1}]);
+
+    let mut covered_value = copy.clone();
+    let mut covered_link = copy.clone();
+    for cell in covered_value["cells"].as_array_mut().unwrap() {
+        if cell["column"] == 2 {
+            cell["value"] = json!({"Text": "Covered content"});
+        }
+    }
+    for cell in covered_link["cells"].as_array_mut().unwrap() {
+        if cell["column"] == 2 {
+            cell["link"] =
+                json!({"type": "External", "target": "https://example.com", "tooltip": null});
+        }
+    }
+
+    let mut target = new_empty_user_model();
+    target.set_selected_cell(3, 3).unwrap();
+    let before = target.to_bytes();
+    let empty_queue = target.flush_send_queue();
+    for case in [singleton, duplicate, overlap, covered_value, covered_link] {
+        let case: PortableClipboard = serde_json::from_value(case).unwrap();
+        assert_eq!(target.paste_portable_clipboard(case), Ok(false));
+        assert_eq!(target.to_bytes(), before);
+        assert_eq!(target.flush_send_queue(), empty_queue);
+        assert!(!target.can_undo());
+    }
+
+    let copy: PortableClipboard = serde_json::from_value(copy).unwrap();
+    assert_eq!(target.paste_portable_clipboard(copy), Ok(true));
+    assert_eq!(target.get_cell_content(0, 3, 3).unwrap(), "Anchor");
+    assert_eq!(target.get_merged_cells(0).unwrap().len(), 1);
+}

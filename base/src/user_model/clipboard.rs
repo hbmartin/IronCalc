@@ -24,6 +24,7 @@ use crate::{
 use crate::user_model::history::{CseMove, Diff};
 
 use super::common::CellArrayStructure;
+use super::rect_index::{Rectangle, RectangleIndex};
 
 const PARTIAL_MERGE_PASTE_ERROR: &str =
     "Cannot paste: a merged cell partially overlaps the paste area";
@@ -510,8 +511,8 @@ impl<'a> UserModel<'a> {
     }
 
     /// The local clipboard data for a portable copy, or `None` if the copy is
-    /// malformed: out of bounds, with merges outside its range, a non-finite
-    /// number, a repeated cell, or cells that do not cover its range.
+    /// malformed: invalid bounds or merges, non-finite numbers, repeated cells,
+    /// or cells that do not cover its range.
     fn portable_clipboard_data(
         &self,
         range: ClipboardTuple,
@@ -523,6 +524,7 @@ impl<'a> UserModel<'a> {
             || merges.iter().any(|m| {
                 m.width <= 0
                     || m.height <= 0
+                    || (m.width == 1 && m.height == 1)
                     || m.row < r1
                     || m.column < c1
                     || i64::from(m.row) + i64::from(m.height) - 1 > i64::from(r2)
@@ -532,8 +534,48 @@ impl<'a> UserModel<'a> {
             return None;
         }
 
+        let merge_rectangles: Vec<_> = merges
+            .iter()
+            .enumerate()
+            .map(|(index, merge)| {
+                let area = Area {
+                    sheet: 0,
+                    row: merge.row,
+                    column: merge.column,
+                    width: merge.width,
+                    height: merge.height,
+                };
+                (Rectangle::of(&area), index)
+            })
+            .collect();
+        let merge_index = RectangleIndex::build(merge_rectangles.clone());
+        if let Some(merge_index) = &merge_index {
+            for (rectangle, index) in merge_rectangles {
+                if merge_index.any_intersection(rectangle, &mut |&other| index != other) {
+                    return None;
+                }
+            }
+        }
+
         let mut clipboard = ClipboardData::new();
         for cell in cells {
+            if !matches!(cell.value, PortableValue::Empty) || cell.link.is_some() {
+                if let Some(merge_index) = &merge_index {
+                    let area = Area {
+                        sheet: 0,
+                        row: cell.row,
+                        column: cell.column,
+                        width: 1,
+                        height: 1,
+                    };
+                    if merge_index.any_intersection(Rectangle::of(&area), &mut |&index| {
+                        let merge = &merges[index];
+                        (cell.row, cell.column) != (merge.row, merge.column)
+                    }) {
+                        return None;
+                    }
+                }
+            }
             let is_spill = matches!(cell.value, PortableValue::Spill);
             let text = match cell.value {
                 PortableValue::Empty | PortableValue::Spill => String::new(),
