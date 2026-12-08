@@ -15,7 +15,7 @@ import { useMenuPosition } from "../utils/useMenuPosition";
 import { useAnchorPosition } from "./useAnchorPosition";
 import { useMenuKeyDown } from "./useMenuKeyDown";
 
-const focusableSelector =
+export const focusableSelector =
   'a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
 
 export const MenuContext = createContext<{

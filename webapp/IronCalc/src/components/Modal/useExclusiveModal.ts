@@ -1,14 +1,20 @@
 import { useContext, useLayoutEffect, useRef } from "react";
-import { ModalScopeContext } from "./modalScope";
+import { type ModalScope, ModalScopeContext } from "./modalScope";
 
-// Standalone dialogs still coordinate within their portal root. Workbooks
-// claim their own dialogs at the time of the open request.
-const openModals = new WeakMap<Element, Set<() => void>>();
+type OpenModal = { scope: ModalScope | null; dismiss: () => void };
+
+// The open modal dialogs of each portal root (`.ic-root`), with the workbook
+// scope they belong to, if any.
+const openModals = new WeakMap<Element, Set<OpenModal>>();
 
 /**
- * Keeps standalone dialogs exclusive within their portal root. Workbook
- * dialogs use their instance's modal scope to coordinate open requests.
- * Pass `null` while the dialog is closed.
+ * Keeps one modal dialog open per portal root, so two `aria-modal` dialogs
+ * never overlap. Pass `null` while the dialog is closed.
+ *
+ * A dialog outside any workbook, such as a host application's `Confirm`,
+ * dismisses every other dialog in its root. A workbook dialog dismisses only
+ * those outside any workbook: its workbook's modal scope already orders its
+ * own dialogs by open request, and workbooks sharing a root keep theirs.
  *
  * `onDismiss` must close the dialog without moving the focus: the newer
  * dialog takes it, and a dialog that closes with the focus inside it puts the
@@ -25,7 +31,7 @@ export function useExclusiveModal(
   });
 
   useLayoutEffect(() => {
-    if (scope || !root) {
+    if (!root) {
       return;
     }
     let modals = openModals.get(root);
@@ -33,13 +39,15 @@ export function useExclusiveModal(
       modals = new Set();
       openModals.set(root, modals);
     }
-    for (const dismissOther of [...modals]) {
-      dismissOther();
+    for (const other of [...modals]) {
+      if (!scope || !other.scope) {
+        other.dismiss();
+      }
     }
-    const dismiss = () => dismissRef.current();
-    modals.add(dismiss);
+    const modal = { scope, dismiss: () => dismissRef.current() };
+    modals.add(modal);
     return () => {
-      modals.delete(dismiss);
+      modals.delete(modal);
     };
   }, [root, scope]);
 }

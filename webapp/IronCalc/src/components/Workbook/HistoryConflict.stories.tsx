@@ -9,6 +9,7 @@ import {
   within,
 } from "storybook/test";
 import { init, Model } from "../../index";
+import { Confirm } from "../Modal";
 import { WorkbookState } from "../workbookState";
 import Workbook from "./Workbook";
 import type { WorkbookActions } from "./workbookActions";
@@ -142,6 +143,7 @@ function HistoryConflictHarness({
   const [useReplacement, setUseReplacement] = useState(false);
   const [canEdit, setCanEdit] = useState(true);
   const [mounted, setMounted] = useState(true);
+  const [hostConfirmOpen, setHostConfirmOpen] = useState(false);
   const [cellReadback, setCellReadback] = useState("");
   const actions = useRef<WorkbookActions>(null);
   const model = useReplacement ? replacement : original;
@@ -228,6 +230,29 @@ function HistoryConflictHarness({
           </button>
           <button type="button" onClick={() => actions.current?.paste()}>
             Paste from host
+          </button>
+          <button type="button" onClick={() => setHostConfirmOpen(true)}>
+            Open host confirm
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              model.setSelectedSheet(0);
+              actions.current?.refresh();
+            }}
+          >
+            Select first sheet from host
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              // Copies as its value, "2", in plain text.
+              model.setUserInput(0, 20, 1, "=1+1");
+              model.setSelectedCell(20, 1);
+              actions.current?.refresh();
+            }}
+          >
+            Add a formula from host
           </button>
           <button type="button" onClick={() => setMounted((value) => !value)}>
             Toggle workbook mount
@@ -320,6 +345,14 @@ function HistoryConflictHarness({
           />
         </div>
       )}
+      {/* A dialog of the host application, in the workbook's portal root. */}
+      <Confirm
+        open={hostConfirmOpen}
+        onClose={() => setHostConfirmOpen(false)}
+        onConfirm={() => {}}
+        title="Host confirm"
+        message="A dialog of the host application."
+      />
     </>
   );
 }
@@ -1391,5 +1424,316 @@ export const PendingPasteStaysWithItsEditableContext: Story = {
         Reflect.deleteProperty(navigator, "clipboard");
       }
     }
+  },
+};
+
+export const ToolbarFormatPickerYieldsToWorkbookDialogs: Story = {
+  args: { direction: "undo", scenario: "paste-undo", hostControls: true },
+  globals: { locale: "en-US" },
+  play: async ({ canvas, canvasElement }) => {
+    const screen = within(canvasElement.ownerDocument.body);
+    const formatButton = await canvas.findByRole("button", { name: "123" });
+    const openToolbarPicker = async () => {
+      await userEvent.click(formatButton);
+      await userEvent.click(
+        await screen.findByRole("menuitemradio", { name: "Custom" }),
+      );
+      const picker = await screen.findByRole("dialog", {
+        name: "Custom number format",
+      });
+      await waitFor(() =>
+        expect(within(picker).getByRole("textbox")).toHaveFocus(),
+      );
+      return picker;
+    };
+
+    // A blocked replay from the host replaces the toolbar's own picker.
+    const picker = await openToolbarPicker();
+    await fireEvent.click(
+      canvas.getByRole("button", { name: "Replay from host" }),
+    );
+    await waitFor(() => expect(picker).not.toBeInTheDocument());
+    const conflict = await screen.findByRole("dialog", {
+      name: "A conflict blocks history replay",
+    });
+    await expect(screen.getAllByRole("dialog")).toEqual([conflict]);
+    await userEvent.keyboard("{Escape}");
+    await expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    // Closing the picker puts the focus back on the toolbar button.
+    await openToolbarPicker();
+    await userEvent.keyboard("{Escape}");
+    await expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    await waitFor(() => expect(formatButton).toHaveFocus());
+
+    // A change of workbook closes it, so it cannot format the other one.
+    const switchWorkbook = canvas.getByRole("button", {
+      name: "Switch workbook",
+    });
+    const stale = await openToolbarPicker();
+    await fireEvent.click(switchWorkbook);
+    await expect(stale).not.toBeInTheDocument();
+    await fireEvent.click(switchWorkbook);
+    await expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  },
+};
+
+export const HostAndWorkbookDialogsAreExclusive: Story = {
+  args: { direction: "undo", scenario: "paste-undo", hostControls: true },
+  globals: { locale: "en-US" },
+  play: async ({ canvas, canvasElement }) => {
+    const screen = within(canvasElement.ownerDocument.body);
+    const openHostConfirm = await canvas.findByRole("button", {
+      name: "Open host confirm",
+    });
+    const replay = canvas.getByRole("button", { name: "Replay from host" });
+
+    // A workbook dialog closes the host's dialog in the same portal root.
+    await userEvent.click(openHostConfirm);
+    const host = await screen.findByRole("dialog", { name: "Host confirm" });
+    await fireEvent.click(replay);
+    const conflict = await screen.findByRole("dialog", {
+      name: "A conflict blocks history replay",
+    });
+    await waitFor(() => expect(host).not.toBeInTheDocument());
+    await expect(screen.getAllByRole("dialog")).toEqual([conflict]);
+
+    // And the host's dialog closes the workbook's.
+    await fireEvent.click(openHostConfirm);
+    const replacement = await screen.findByRole("dialog", {
+      name: "Host confirm",
+    });
+    await waitFor(() => expect(conflict).not.toBeInTheDocument());
+    await expect(screen.getAllByRole("dialog")).toEqual([replacement]);
+    await userEvent.click(
+      within(replacement).getByRole("button", { name: "Cancel" }),
+    );
+    await expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    // The closed conflict prompt released the workbook: its next dialog puts
+    // the focus back where it was when it opened.
+    const openFormat = canvas.getByRole("button", {
+      name: "Open number format from host",
+    });
+    await userEvent.click(openFormat);
+    const format = await screen.findByRole("dialog", {
+      name: "Custom number format",
+    });
+    await waitFor(() =>
+      expect(within(format).getByRole("textbox")).toHaveFocus(),
+    );
+    await userEvent.keyboard("{Escape}");
+    await expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    await waitFor(() => expect(openFormat).toHaveFocus());
+  },
+};
+
+export const ColorSwatchesCloseForWorkbookDialogs: Story = {
+  args: { direction: "undo", scenario: "paste-undo", hostControls: true },
+  globals: { locale: "en-US" },
+  play: async ({ canvas, canvasElement }) => {
+    const screen = within(canvasElement.ownerDocument.body);
+    const fontColor = await canvas.findByRole("button", { name: "Font color" });
+
+    // A blocked replay from the host closes the swatches.
+    await userEvent.click(fontColor);
+    const swatches = await screen.findByRole("dialog", {
+      name: "Add new color",
+    });
+    await fireEvent.click(
+      canvas.getByRole("button", { name: "Replay from host" }),
+    );
+    const conflict = await screen.findByRole("dialog", {
+      name: "A conflict blocks history replay",
+    });
+    await waitFor(() => expect(swatches).not.toBeInTheDocument());
+    await expect(screen.getAllByRole("dialog")).toEqual([conflict]);
+    await userEvent.keyboard("{Escape}");
+    await expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    // So does a change of workbook.
+    const switchWorkbook = canvas.getByRole("button", {
+      name: "Switch workbook",
+    });
+    await userEvent.click(fontColor);
+    const stale = await screen.findByRole("dialog", { name: "Add new color" });
+    await fireEvent.click(switchWorkbook);
+    await expect(stale).not.toBeInTheDocument();
+    await fireEvent.click(switchWorkbook);
+    await expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  },
+};
+
+export const SheetDeleteConfirmDeletesItsOwnSheet: Story = {
+  args: { direction: "undo", hostControls: true },
+  globals: { locale: "en-US" },
+  play: async ({ canvas, canvasElement }) => {
+    const screen = within(canvasElement.ownerDocument.body);
+    await userEvent.click(
+      await canvas.findByRole("button", { name: "Add sheet" }),
+    );
+    const sheet2 = await canvas.findByRole("tab", { name: /^Sheet2/ });
+    await userEvent.click(sheet2);
+    await userEvent.click(
+      within(sheet2).getByRole("button", { name: "Open sheet menu" }),
+    );
+    await userEvent.click(
+      await screen.findByRole("menuitem", { name: "Delete" }),
+    );
+    const confirm = await screen.findByRole("dialog", {
+      name: "Are you sure?",
+    });
+    await expect(confirm).toHaveTextContent("Sheet2");
+
+    // The host moves the selection while the confirmation is open.
+    await fireEvent.click(
+      canvas.getByRole("button", { name: "Select first sheet from host" }),
+    );
+    await userEvent.click(
+      within(confirm).getByRole("button", { name: "Yes, delete sheet" }),
+    );
+    await waitFor(() =>
+      expect(
+        canvas.queryByRole("tab", { name: /^Sheet2/ }),
+      ).not.toBeInTheDocument(),
+    );
+    await expect(canvas.getByRole("tab", { name: /^Sheet1/ })).toBeVisible();
+  },
+};
+
+function clipboardItems(entries: Record<string, string>): ClipboardItem[] {
+  return [
+    {
+      presentationStyle: "unspecified",
+      types: Object.keys(entries),
+      getType: async (type: string) => new Blob([entries[type] ?? ""]),
+    },
+  ];
+}
+
+// Serves `read` as the system clipboard while `run` goes.
+async function withClipboard(
+  read: () => Promise<ClipboardItem[]>,
+  run: () => Promise<void>,
+) {
+  const clipboardProperty = Object.getOwnPropertyDescriptor(
+    navigator,
+    "clipboard",
+  );
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { read, readText: async () => "" },
+  });
+  try {
+    await run();
+  } finally {
+    if (clipboardProperty) {
+      Object.defineProperty(navigator, "clipboard", clipboardProperty);
+    } else {
+      Reflect.deleteProperty(navigator, "clipboard");
+    }
+  }
+}
+
+// Copies or cuts the workbook's selection and returns the plain text it
+// wrote to the clipboard.
+function copyFromWorkbook(kind: "copy" | "cut", canvasElement: HTMLElement) {
+  const container = canvasElement.querySelector(".ic-workbook-container");
+  if (!container) {
+    throw new Error("Expected a workbook");
+  }
+  const written = new Map<string, string>();
+  fireEvent[kind](container, {
+    clipboardData: {
+      setData: (type: string, value: string) => written.set(type, value),
+    },
+  });
+  return written.get("text/plain") ?? "";
+}
+
+function readSelectedContents(readback: HTMLElement): string[] {
+  const cells: { content: string }[] = JSON.parse(readback.textContent ?? "");
+  return cells.map((cell) => cell.content);
+}
+
+export const ToolbarPasteUsesOnlyItsOwnClipboard: Story = {
+  args: { direction: "undo", hostControls: true },
+  globals: { locale: "en-US" },
+  play: async ({ canvas, canvasElement }) => {
+    const screen = within(canvasElement.ownerDocument.body);
+    const addFormula = await canvas.findByRole("button", {
+      name: "Add a formula from host",
+    });
+    const paste = canvas.getByRole("button", { name: "Paste from host" });
+    const switchWorkbook = canvas.getByRole("button", {
+      name: "Switch workbook",
+    });
+    const readCells = canvas.getByRole("button", {
+      name: "Read selected cells",
+    });
+    const readback = canvas.getByLabelText("Selected cell values");
+    let clipboardText = "";
+    const pasteText = async (text: string) => {
+      clipboardText = text;
+      await userEvent.click(paste);
+      await afterClipboardCompletion();
+      await userEvent.click(readCells);
+      return readSelectedContents(readback);
+    };
+
+    await withClipboard(
+      async () => clipboardItems({ "text/plain": clipboardText }),
+      async () => {
+        // Text copied in another application after a cut in the workbook.
+        await userEvent.click(addFormula);
+        copyFromWorkbook("cut", canvasElement);
+        await expect((await pasteText("hello"))[0]).toBe("hello");
+
+        // While the clipboard holds the workbook's own copy, its cells are
+        // pasted: the formula, not the "2" of the plain text.
+        await userEvent.click(addFormula);
+        const copied = copyFromWorkbook("copy", canvasElement);
+        await expect(copied).toBe("2");
+        await expect((await pasteText(copied))[0]).toBe("=1+1");
+
+        // Another workbook gets the plain text.
+        await userEvent.click(switchWorkbook);
+        await expect((await pasteText(copied))[1]).toBe("2");
+        await userEvent.click(switchWorkbook);
+        await expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      },
+    );
+  },
+};
+
+export const ForeignJsonPasteFallsBackToText: Story = {
+  args: { direction: "undo", hostControls: true },
+  globals: { locale: "en-US" },
+  play: async ({ canvas, canvasElement }) => {
+    const screen = within(canvasElement.ownerDocument.body);
+    const paste = await canvas.findByRole("button", {
+      name: "Paste from host",
+    });
+    const readCells = canvas.getByRole("button", {
+      name: "Read selected cells",
+    });
+    const readback = canvas.getByLabelText("Selected cell values");
+
+    await withClipboard(
+      async () =>
+        clipboardItems({
+          "application/json": '{"foo":1}',
+          "text/plain": "From another app",
+        }),
+      async () => {
+        await userEvent.click(paste);
+        await afterClipboardCompletion();
+        await userEvent.click(readCells);
+        await expect(readSelectedContents(readback)[0]).toBe(
+          "From another app",
+        );
+        await expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      },
+    );
   },
 };

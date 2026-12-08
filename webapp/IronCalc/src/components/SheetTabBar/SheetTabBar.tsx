@@ -18,7 +18,8 @@ export interface SheetTabBarProps {
   onAddBlankSheet: () => void;
   onSheetColorChanged: (color: Color) => void;
   onSheetRenamed: (name: string) => void;
-  onSheetDeleted: () => void;
+  /** Deletes the sheet with this id, the one whose tab asked for it. */
+  onSheetDeleted: (sheetId: number) => void;
   onSheetDuplicated: () => void;
   onHideSheet: () => void;
   onMoveSheet: (fromIndex: number, toIndex: number) => void;
@@ -91,7 +92,7 @@ function SheetTabBar(props: SheetTabBarProps) {
               }}
               canDelete={nonHiddenSheets.length > 1}
               onDeleted={(): void => {
-                props.onSheetDeleted();
+                props.onSheetDeleted(tab.sheetId);
               }}
               onDuplicateSheet={(): void => {
                 props.onSheetDuplicated();
