@@ -1026,16 +1026,9 @@ fn malformed_portable_merges_paste_nothing() {
     overlap["merges"] = json!([merge, {"row": 1, "column": 2, "width": 2, "height": 1}]);
 
     let mut covered_value = copy.clone();
-    let mut covered_link = copy.clone();
     for cell in covered_value["cells"].as_array_mut().unwrap() {
         if cell["column"] == 2 {
             cell["value"] = json!({"Text": "Covered content"});
-        }
-    }
-    for cell in covered_link["cells"].as_array_mut().unwrap() {
-        if cell["column"] == 2 {
-            cell["link"] =
-                json!({"type": "External", "target": "https://example.com", "tooltip": null});
         }
     }
 
@@ -1043,7 +1036,7 @@ fn malformed_portable_merges_paste_nothing() {
     target.set_selected_cell(3, 3).unwrap();
     let before = target.to_bytes();
     let empty_queue = target.flush_send_queue();
-    for case in [singleton, duplicate, overlap, covered_value, covered_link] {
+    for case in [singleton, duplicate, overlap, covered_value] {
         let case: PortableClipboard = serde_json::from_value(case).unwrap();
         assert_eq!(target.paste_portable_clipboard(case), Ok(false));
         assert_eq!(target.to_bytes(), before);
@@ -1055,4 +1048,56 @@ fn malformed_portable_merges_paste_nothing() {
     assert_eq!(target.paste_portable_clipboard(copy), Ok(true));
     assert_eq!(target.get_cell_content(0, 3, 3).unwrap(), "Anchor");
     assert_eq!(target.get_merged_cells(0).unwrap().len(), 1);
+}
+
+#[test]
+fn portable_copy_drops_links_on_covered_cells() {
+    let link = |target: &str| crate::types::Link::External {
+        target: target.to_string(),
+        tooltip: None,
+    };
+    let mut source = new_empty_user_model();
+    source.set_user_input(0, 1, 1, "Anchor").unwrap();
+    source
+        .merge_cells(&Area {
+            sheet: 0,
+            row: 1,
+            column: 1,
+            width: 3,
+            height: 1,
+        })
+        .unwrap();
+    source
+        .set_cell_link(0, 1, 1, link("https://example.com/anchor"), None)
+        .unwrap();
+    let mut copy = portable_copy(&source);
+    // A ranged hyperlink read from an xlsx file also covers B1 and C1
+    for cell in copy["cells"].as_array_mut().unwrap() {
+        if cell["column"] != 1 {
+            cell["link"] = json!({
+                "type": "External",
+                "target": "https://example.com/covered",
+                "tooltip": null
+            });
+        }
+    }
+
+    let mut target = new_empty_user_model();
+    target.set_selected_cell(3, 3).unwrap();
+    let copy: PortableClipboard = serde_json::from_value(copy).unwrap();
+    assert_eq!(target.paste_portable_clipboard(copy), Ok(true));
+    assert_eq!(target.get_cell_content(0, 3, 3).unwrap(), "Anchor");
+    assert_eq!(target.get_merged_cells(0).unwrap().len(), 1);
+    assert_eq!(
+        target.get_cell_link(0, 3, 3).unwrap(),
+        Some(link("https://example.com/anchor"))
+    );
+    assert_eq!(target.get_cell_link(0, 3, 4).unwrap(), None);
+    assert_eq!(target.get_cell_link(0, 3, 5).unwrap(), None);
+
+    target.undo().unwrap();
+    assert_eq!(target.get_cell_content(0, 3, 3).unwrap(), "");
+    assert_eq!(target.get_cell_link(0, 3, 3).unwrap(), None);
+    assert!(target.get_merged_cells(0).unwrap().is_empty());
+    assert!(!target.can_undo());
 }

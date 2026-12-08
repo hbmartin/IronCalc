@@ -14,10 +14,15 @@ const markerPattern =
 
 type ClipboardArea = [number, number, number, number];
 
-/** What a paste reads from the clipboard. */
+/**
+ * What a paste reads from the clipboard. `marker` comes from IronCalc's own
+ * representation, `htmlMarker` from its HTML table, which other applications
+ * can keep after the table was edited there.
+ */
 export type ClipboardInput = {
   text: string;
   marker: string | null;
+  htmlMarker: string | null;
   copy: PortableClipboard | null;
 };
 
@@ -141,19 +146,52 @@ function clipboardMarkerFromHtml(
     : null;
 }
 
+function normalizeClipboardText(text: string): string {
+  return text.replace(/\r\n?/g, "\n").trimEnd();
+}
+
+/**
+ * Whether the clipboard's plain text is the text of IronCalc's own copy. The
+ * system clipboard can change line endings and drop a final newline. Empty
+ * text never matches: it says nothing about where it came from.
+ */
+export function sameClipboardText(clipboard: string, own: string): boolean {
+  const text = normalizeClipboardText(clipboard);
+  return text !== "" && text === normalizeClipboardText(own);
+}
+
+/**
+ * Whether a paste is of `operation`, this workbook's own copy or cut. The HTML
+ * marker alone is not enough: a table edited in another application can keep
+ * it, so its text must also still be the text that was copied.
+ */
+export function isOwnClipboard(
+  input: ClipboardInput,
+  operation: Pick<WorkbookClipboard, "data" | "marker">,
+): boolean {
+  return (
+    input.marker === operation.marker ||
+    (input.htmlMarker === operation.marker &&
+      sameClipboardText(input.text, operation.data.csv))
+  );
+}
+
 export function readNativeClipboard(
   data: DataTransfer | null,
   document: Document,
 ): ClipboardInput {
   if (!data) {
-    return { text: "", marker: null, copy: null };
+    return { text: "", marker: null, htmlMarker: null, copy: null };
   }
   const payload = parseJson(data.getData(workbookClipboardMimeType));
+  const marker = markerFromPayload(payload);
   return {
     text: data.getData("text/plain"),
-    marker:
-      markerFromPayload(payload) ??
-      clipboardMarkerFromHtml(data.getData("text/html"), document),
+    marker,
+    // The same copy writes both markers: the HTML is only parsed without one
+    htmlMarker: marker
+      ? null
+      : clipboardMarkerFromHtml(data.getData("text/html"), document),
     copy: copyFromPayload(payload),
   };
 }
@@ -166,21 +204,21 @@ export async function readToolbarClipboard(
     ({ types }) => types.includes("text/plain") || types.includes("text/html"),
   );
   if (!item) {
-    return { text: "", marker: null, copy: null };
+    return { text: "", marker: null, htmlMarker: null, copy: null };
   }
   const text = item.types.includes("text/plain")
     ? await (await item.getType("text/plain")).text()
     : "";
-  let marker: string | null = null;
+  let htmlMarker: string | null = null;
   if (item.types.includes("text/html")) {
     try {
       const html = await (await item.getType("text/html")).text();
-      marker = clipboardMarkerFromHtml(html, document);
+      htmlMarker = clipboardMarkerFromHtml(html, document);
     } catch {
       // Keep the text from this item if its HTML representation is unavailable.
     }
   }
-  return { text, marker, copy: null };
+  return { text, marker: null, htmlMarker, copy: null };
 }
 
 function escapeHtml(text: string): string {
