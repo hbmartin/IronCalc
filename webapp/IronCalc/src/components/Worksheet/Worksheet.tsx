@@ -56,6 +56,9 @@ const Worksheet = forwardRef(
       workbookState: WorkbookState;
       refresh: () => void;
       canEdit: boolean;
+      // Whether the selected cell can be edited (false for array formulas and
+      // on WASM builds that cannot keep a draft on its cell)
+      canEditCell: boolean;
       // Shared with the toolbar, the keyboard and the host application
       actions: WorkbookActions;
       onEditLink?: (row: number, column: number) => void;
@@ -278,7 +281,8 @@ const Worksheet = forwardRef(
       }, 300);
     };
 
-    const { model, workbookState, refresh, canEdit, actions } = props;
+    const { model, workbookState, refresh, canEdit, canEditCell, actions } =
+      props;
     const { t } = useTranslation();
     // Re-renders (and so re-creates the canvas, below) on window resizes
     useWindowSize();
@@ -543,7 +547,7 @@ const Worksheet = forwardRef(
     } = usePointer({
       model,
       workbookState,
-      canEdit,
+      canEdit: canEditCell,
       refresh,
       onColumnSelected: (column: number, shift: boolean) => {
         let firstColumn = column;
@@ -787,8 +791,9 @@ const Worksheet = forwardRef(
             setCellContextMenuOpen(true);
           }}
           onDoubleClick={(event) => {
-            // Starts editing cell
-            if (!canEdit) {
+            // Starts editing cell, unless a draft is open: the clicks may
+            // have just picked a reference for it
+            if (!canEditCell || workbookState.syncEditingCell(model)) {
               return;
             }
             const { sheet, row, column } = model.getSelectedView();
@@ -835,7 +840,7 @@ const Worksheet = forwardRef(
               model={model}
               workbookState={workbookState}
               type={"cell"}
-              canEdit={canEdit}
+              canEdit={canEditCell}
             />
           </div>
           <div className="ic-worksheet-area-outline" ref={areaOutline} />

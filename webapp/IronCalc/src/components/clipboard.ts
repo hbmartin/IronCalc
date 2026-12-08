@@ -169,6 +169,14 @@ function normalizeLineEndings(text: string): string {
   return text.replace(/\r\n?/g, "\n");
 }
 
+// Browsers rewrite whitespace in the HTML they read back from the system
+// clipboard (Chrome's `clipboard.read()` sanitizes it): runs of spaces become
+// non-breaking spaces, spaces at the ends of a cell are dropped and line
+// breaks change. Table cells are compared without it.
+function normalizeTableCell(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
 function normalizeClipboardText(text: string): string {
   // Allow the browser to add or drop one record terminator. Tabs and spaces
   // can distinguish cells even at the very end of the clipboard.
@@ -178,7 +186,8 @@ function normalizeClipboardText(text: string): string {
 /**
  * Whether a paste is of `operation`, this workbook's own copy or cut. The HTML
  * marker alone is not enough: a table edited in another application can keep
- * it, so its text must also still be the text that was copied.
+ * it, so its text must also still be the text that was copied. The plain
+ * text is compared exactly, the table cells without whitespace differences.
  */
 export function isOwnClipboard(
   input: ClipboardInput,
@@ -201,8 +210,7 @@ export function isOwnClipboard(
         row.length === pastedRow.length &&
         row.every(
           (cell, column) =>
-            normalizeLineEndings(cell) ===
-            normalizeLineEndings(pastedRow[column]),
+            normalizeTableCell(cell) === normalizeTableCell(pastedRow[column]),
         )
       );
     }) &&

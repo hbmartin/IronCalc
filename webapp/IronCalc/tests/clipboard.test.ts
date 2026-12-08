@@ -284,6 +284,44 @@ describe("isOwnClipboard", () => {
     },
   );
 
+  describe("with HTML whose whitespace the browser rewrote", () => {
+    const text = "a  b\t x\nline\tlast ";
+    const spaced = {
+      ...operation,
+      cells: [
+        ["a  b", " x"],
+        ["line\nbreak", "last "],
+      ],
+      data: { ...operation.data, csv: text },
+    };
+
+    test("accepts non-breaking, trimmed and rewrapped spaces in cells", () => {
+      const sanitized = [
+        ["a  b", "x"],
+        ["line break", "last"],
+      ];
+      expect(
+        isOwnClipboard(
+          input({ text, table: { marker, cells: sanitized } }),
+          spaced,
+        ),
+      ).toBe(true);
+    });
+
+    test("still rejects other changes to a cell", () => {
+      const edited = [
+        ["a  c", " x"],
+        ["line\nbreak", "last "],
+      ];
+      expect(
+        isOwnClipboard(
+          input({ text, table: { marker, cells: edited } }),
+          spaced,
+        ),
+      ).toBe(false);
+    });
+  });
+
   test("ignores another operation's markers and plain text alone", () => {
     const other = "ffffffff-ffff-4fff-bfff-ffffffffffff";
     expect(isOwnClipboard(input({ marker: other }), operation)).toBe(false);

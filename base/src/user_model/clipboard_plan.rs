@@ -360,6 +360,7 @@ impl<'a> Model<'a> {
         let mut model = Model {
             workbook,
             worksheet_instances: self.worksheet_instances.clone(),
+            range_anchors: Default::default(),
             parsed_formulas: self.parsed_formulas.clone(),
             parsed_defined_names: self.parsed_defined_names.clone(),
             parsed_named_functions: self.parsed_named_functions.clone(),

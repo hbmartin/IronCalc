@@ -44,6 +44,8 @@ interface Options {
   onZoomReset: () => void;
   /** When false, editing/mutation keys are ignored (navigation still works). */
   canEdit: boolean;
+  /** When false, keys that start editing a cell (typing, F2) are ignored. */
+  canEditCell: boolean;
   root: RefObject<HTMLDivElement | null>;
 }
 
@@ -285,7 +287,7 @@ const useKeyboardNavigation = (
         return;
       }
 
-      if (options.canEdit && (isEditingKey(key) || key === "Backspace")) {
+      if (options.canEditCell && (isEditingKey(key) || key === "Backspace")) {
         const initText = key === "Backspace" ? "" : key;
         options.onEditKeyPressStart(initText);
         event.stopPropagation();
@@ -296,7 +298,7 @@ const useKeyboardNavigation = (
         // Other combinations with Shift are not handled
         return;
       }
-      if (key === "F2" && options.canEdit) {
+      if (key === "F2" && options.canEditCell) {
         options.onCellEditStart();
         event.stopPropagation();
         event.preventDefault();

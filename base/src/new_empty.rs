@@ -836,6 +836,7 @@ impl<'a> Model<'a> {
 
         let mut model = Model {
             worksheet_instances: crate::model::WorksheetInstances::new(workbook.worksheets.len()),
+            range_anchors: Default::default(),
             workbook,
             shared_strings: HashMap::new(),
             parsed_formulas,
