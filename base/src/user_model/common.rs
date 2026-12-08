@@ -995,30 +995,49 @@ impl<'a> UserModel<'a> {
 
     fn delete_sheet_in_display_edit(&mut self, sheet: u32) -> Result<(), String> {
         let worksheet = self.model.workbook.worksheet(sheet)?;
-        let sheet_id = worksheet.sheet_id;
+        let old_data = Box::new(worksheet.clone());
         let named_functions = self
             .model
             .workbook
             .named_functions
             .iter()
-            .filter(|nf| nf.sheet_id == Some(sheet_id))
+            .filter(|nf| nf.sheet_id == Some(old_data.sheet_id))
             .cloned()
             .collect();
 
+        self.delete_sheet_and_update_view(sheet)?;
         self.push_diff_list(vec![Diff::DeleteSheet {
             sheet,
-            old_data: Box::new(worksheet.clone()),
+            old_data,
             named_functions,
         }]);
+        Ok(())
+    }
 
-        let sheet_count = self.model.workbook.worksheets.len() as u32;
-        // If we are deleting the last sheet we need to change the selected sheet
-        if sheet == sheet_count - 1 && sheet_count > 1 {
-            self.view.sheet = sheet_count - 2;
-        }
-
+    pub(super) fn delete_sheet_and_update_view(&mut self, sheet: u32) -> Result<(), String> {
+        let sheet_id = self.model.workbook.worksheet(sheet)?.sheet_id;
+        let selected = self.view.sheet;
         self.model.delete_sheet(sheet)?;
         self.view.sheets.remove(&sheet_id);
+        self.view.sheet = match selected.cmp(&sheet) {
+            std::cmp::Ordering::Less => selected,
+            std::cmp::Ordering::Greater => selected - 1,
+            std::cmp::Ordering::Equal => {
+                let worksheets = &self.model.workbook.worksheets;
+                let (before, after) = worksheets.split_at(sheet as usize);
+                after
+                    .iter()
+                    .position(|sheet| sheet.state == SheetState::Visible)
+                    .map(|index| sheet + index as u32)
+                    .or_else(|| {
+                        before
+                            .iter()
+                            .rposition(|sheet| sheet.state == SheetState::Visible)
+                            .map(|index| index as u32)
+                    })
+                    .unwrap_or_else(|| sheet.min(worksheets.len() as u32 - 1))
+            }
+        };
         Ok(())
     }
 
@@ -2555,6 +2574,11 @@ impl<'a> UserModel<'a> {
     #[inline]
     pub fn get_worksheets_properties(&self) -> Vec<SheetProperties> {
         self.model.get_worksheets_properties()
+    }
+
+    /// Identifies a worksheet for the lifetime of this model instance.
+    pub fn get_worksheet_instance_id(&self, index: usize) -> Option<u64> {
+        self.model.worksheet_instances.get(index)
     }
 
     /// Sets the workbook theme.

@@ -4,6 +4,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import AdvancedColorPicker from "../AdvancedColorPicker.tsx/AdvancedColorPicker";
 import { createAnchoredPortal } from "../createAnchoredPortal";
+import { useExclusiveModal } from "../Modal/useExclusiveModal";
 import { useModalState } from "../Modal/useModalState";
 import { getFocusableElements } from "../util";
 import "./color-picker.css";
@@ -70,6 +71,11 @@ const ColorPicker = ({
     setPickerOpen(false);
     onClose();
   };
+  useExclusiveModal(
+    open ? anchorEl.current?.closest(".ic-root") : null,
+    dismissPicker,
+    isPickerOpen ? "modal" : "popover",
+  );
 
   // One request covers the swatches and the advanced picker for as long as
   // the picker is open, so a newer workbook dialog or a change of workbook
@@ -207,7 +213,6 @@ const ColorPicker = ({
         color={resolveColorToHex(selectedColor, theme) || FALLBACK_COLOR}
         onAccept={(hex) => handleColorSelect(hex, hex)}
         onCancel={() => setPickerOpen(false)}
-        onDismiss={dismissPicker}
         anchorEl={anchorEl}
         open={true}
       />

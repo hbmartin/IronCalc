@@ -107,3 +107,90 @@ fn new_sheet_selects_it() {
     model.new_sheet().unwrap();
     assert_eq!(model.get_selected_sheet(), 1);
 }
+
+#[test]
+fn deleting_an_earlier_sheet_preserves_the_selected_tab() {
+    let mut model = new_empty_user_model();
+    model.new_sheet().unwrap();
+    model.new_sheet().unwrap();
+    model.set_selected_cell(4, 7).unwrap();
+    let selected = model.get_worksheet_instance_id(2);
+
+    model.delete_sheet(1).unwrap();
+    assert_eq!(model.get_selected_sheet(), 1);
+    assert_eq!(model.get_worksheet_instance_id(1), selected);
+    assert_eq!(model.get_selected_cell(), (1, 4, 7));
+
+    model.undo().unwrap();
+    model.set_selected_sheet(2).unwrap();
+    model.redo().unwrap();
+    assert_eq!(model.get_selected_sheet(), 1);
+    assert_eq!(model.get_worksheet_instance_id(1), selected);
+}
+
+#[test]
+fn deleting_the_selected_sheet_chooses_a_visible_tab() {
+    let mut model = new_empty_user_model();
+    model.new_sheet().unwrap();
+    model.new_sheet().unwrap();
+    model.new_sheet().unwrap();
+    model.hide_sheet(2).unwrap();
+    model.set_selected_sheet(1).unwrap();
+    let next_visible = model.get_worksheet_instance_id(3);
+
+    model.delete_sheet(1).unwrap();
+    assert_eq!(model.get_selected_sheet(), 2);
+    assert_eq!(model.get_worksheet_instance_id(2), next_visible);
+
+    model.delete_sheet(2).unwrap();
+    assert_eq!(model.get_selected_sheet(), 0);
+}
+
+#[test]
+fn replacement_identities_survive_moves_and_peer_replay() {
+    let mut model = new_empty_user_model();
+    let mut peer = new_empty_user_model();
+    model.new_sheet().unwrap();
+    peer.apply_external_diffs(&model.flush_send_queue())
+        .unwrap();
+    let original = peer.get_worksheet_instance_id(1);
+    let sheet_id = peer.get_worksheets_properties()[1].sheet_id;
+
+    model.move_sheet(1, 0).unwrap();
+    peer.apply_external_diffs(&model.flush_send_queue())
+        .unwrap();
+    assert!(original.is_some());
+    assert_eq!(peer.get_worksheet_instance_id(0), original);
+
+    model.delete_sheet(0).unwrap();
+    model.new_sheet().unwrap();
+    peer.apply_external_diffs(&model.flush_send_queue())
+        .unwrap();
+    let replacement = peer.get_worksheet_instance_id(1);
+    assert_eq!(peer.get_worksheets_properties()[1].sheet_id, sheet_id);
+    assert!(replacement.is_some());
+    assert_ne!(replacement, original);
+
+    model.undo().unwrap();
+    model.undo().unwrap();
+    peer.apply_external_diffs(&model.flush_send_queue())
+        .unwrap();
+    let restored = peer.get_worksheet_instance_id(0);
+    assert!(restored.is_some());
+    assert_ne!(restored, original);
+    assert_ne!(restored, replacement);
+}
+
+#[test]
+fn failed_delete_keeps_selection_identity_and_history() {
+    let mut model = new_empty_user_model();
+    let original = model.get_worksheet_instance_id(0);
+    assert!(model.delete_sheet(0).is_err());
+    assert_eq!(model.get_selected_sheet(), 0);
+    assert_eq!(model.get_worksheet_instance_id(0), original);
+    assert!(!model.can_undo());
+    let mut peer = new_empty_user_model();
+    peer.apply_external_diffs(&model.flush_send_queue())
+        .unwrap();
+    assert_eq!(peer.get_worksheets_properties().len(), 1);
+}

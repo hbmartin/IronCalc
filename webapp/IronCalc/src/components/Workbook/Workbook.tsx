@@ -1,6 +1,5 @@
 import type {
   BorderOptions,
-  ClipboardCell,
   IronCalcTheme,
   Link,
   Model,
@@ -21,10 +20,12 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import {
-  CLIPBOARD_ID_SESSION_STORAGE_KEY,
-  getNewClipboardId,
-  parseClipboardJson,
-  sameClipboardText,
+  type ClipboardInput,
+  cutSourceMatches,
+  readNativeClipboard,
+  readToolbarClipboard,
+  type WorkbookClipboard,
+  writeWorkbookClipboard,
 } from "../clipboard";
 import FormulaBar from "../FormulaBar/FormulaBar";
 import type { SaveError } from "../RightDrawer/NamedStyles/EditNamedStyle";
@@ -127,10 +128,13 @@ const Workbook = (
   const worksheetRef = useRef<{
     getCanvas: () => WorksheetCanvas | null;
   }>(null);
-  // The last copy or cut made in this workbook, with the plain text it put on
-  // the clipboard. `navigator.clipboard.read()` never returns IronCalc's JSON,
-  // so the toolbar's Paste adds it while the clipboard still holds that text.
-  const lastClipboard = useRef<{ json: string; text: string } | null>(null);
+  const lastClipboard = useRef<WorkbookClipboard | null>(null);
+  const clearPendingCut = useCallback(() => {
+    if (lastClipboard.current?.cut) {
+      lastClipboard.current = null;
+      workbookState.clearCutRange();
+    }
+  }, [workbookState]);
 
   // Calling `setRedrawId((id) => id + 1);` forces a redraw
   // This is needed because `model` or `workbookState` can change without React being aware of it
@@ -152,15 +156,19 @@ const Workbook = (
       modalScope?.dismissActive();
     }
     if (previous && previous.model !== model) {
-      // The last copy's sheet and area refer to cells of the previous model.
       lastClipboard.current = null;
+      workbookState.clearCutRange();
+    } else if (!canEdit) {
+      clearPendingCut();
     }
-  }, [canEdit, model, modalScope]);
+  }, [canEdit, clearPendingCut, model, modalScope, workbookState]);
   useLayoutEffect(
     () => () => {
       editContext.current = null;
+      lastClipboard.current = null;
+      workbookState.clearCutRange();
     },
-    [],
+    [workbookState],
   );
 
   const openWorkbookDialog = useCallback(
@@ -209,11 +217,12 @@ const Workbook = (
 
   const worksheets = model.getWorksheetsProperties();
   const info = worksheets.map(
-    ({ name, color, sheet_id, state }: WorksheetProperties) => {
+    ({ name, color, sheet_id, instance_id, state }: WorksheetProperties) => {
       return {
         name,
         color: model.resolveColor(color) || "var(--palette-common-white)",
         sheetId: sheet_id,
+        instanceId: instance_id,
         state,
       };
     },
@@ -433,68 +442,62 @@ const Workbook = (
   );
 
   const pasteClipboardData = useCallback(
-    (clipboardData: DataTransfer | null): boolean => {
-      workbookState.clearCutRange();
-      if (!clipboardData?.items) {
-        return false;
-      }
-
-      for (const mimeType of [
-        "application/json",
-        "text/plain",
-        "text/csv",
-        "text/html",
-      ]) {
-        const value = clipboardData.getData(mimeType);
-        if (!value) {
-          continue;
-        }
-
-        const isJson = mimeType === "application/json";
-        const source = isJson ? parseClipboardJson(value) : null;
-        if (isJson && !source) {
-          // Another application's JSON: paste the plain text instead.
-          continue;
-        }
-        try {
-          if (source) {
+    ({ text, marker }: ClipboardInput): boolean => {
+      const operation = lastClipboard.current;
+      try {
+        if (operation && marker === operation.marker) {
+          const sourceSheet = model
+            .getWorksheetsProperties()
+            .findIndex(
+              (sheet) => sheet.instance_id === operation.sheetInstanceId,
+            );
+          if (
+            sourceSheet >= 0 &&
+            (!operation.cut ||
+              cutSourceMatches(model, sourceSheet, operation.data))
+          ) {
             model.pasteFromClipboard(
-              source.sheet,
-              source.area,
-              source.data,
-              source.cut,
+              sourceSheet,
+              operation.data.range,
+              operation.data.data,
+              operation.cut,
             );
-            if (source.cut && lastClipboard.current?.json === value) {
-              // A cut moves its cells once: the toolbar's Paste must not
-              // move them again.
-              lastClipboard.current = null;
-            }
+            clearPendingCut();
             setRedrawId((id) => id + 1);
-          } else if (mimeType === "text/plain") {
-            const {
-              sheet,
-              range: [rowStart, columnStart, rowEnd, columnEnd],
-            } = model.getSelectedView();
-            model.pasteCsvText(
-              {
-                sheet,
-                row: Math.min(rowStart, rowEnd),
-                column: Math.min(columnStart, columnEnd),
-                width: Math.abs(columnEnd - columnStart) + 1,
-                height: Math.abs(rowEnd - rowStart) + 1,
-              },
-              value,
-            );
-            setRedrawId((id) => id + 1);
+            return true;
           }
-        } catch (error) {
-          showPasteError(error);
+
+          // The clipboard still holds this operation, but its source changed.
+          clearPendingCut();
+          lastClipboard.current = null;
+          setRedrawId((id) => id + 1);
         }
-        return true;
+
+        if (!text) {
+          return false;
+        }
+        const {
+          sheet,
+          range: [rowStart, columnStart, rowEnd, columnEnd],
+        } = model.getSelectedView();
+        model.pasteCsvText(
+          {
+            sheet,
+            row: Math.min(rowStart, rowEnd),
+            column: Math.min(columnStart, columnEnd),
+            width: Math.abs(columnEnd - columnStart) + 1,
+            height: Math.abs(rowEnd - rowStart) + 1,
+          },
+          text,
+        );
+        clearPendingCut();
+        setRedrawId((id) => id + 1);
+      } catch (error) {
+        showPasteError(error);
       }
-      return false;
+      return true;
     },
-    [model, showPasteError, workbookState],
+    [clearPendingCut, model, showPasteError],
   );
   const pasteClipboardDataRef = useRef(pasteClipboardData);
   useLayoutEffect(() => {
@@ -546,31 +549,24 @@ const Workbook = (
 
   const handlePaste = useCallback(async (): Promise<void> => {
     const context = editContext.current;
-    if (!context?.canEdit || context.model !== model) {
+    const document = rootRef.current?.ownerDocument;
+    if (!context?.canEdit || context.model !== model || !document) {
       return;
     }
     focusWorkbook();
-    let data: DataTransfer;
+    let data: ClipboardInput;
     try {
       const items = await navigator.clipboard.read();
       if (editContext.current !== context) {
         return;
       }
-      data = new DataTransfer();
-      for (const item of items) {
-        for (const type of item.types) {
-          data.setData(type, await (await item.getType(type)).text());
-        }
-      }
+      data = await readToolbarClipboard(items, document);
     } catch {
       if (editContext.current !== context) {
         return;
       }
-      // fall back to text-only if clipboard.read() is unavailable
       try {
-        const text = await navigator.clipboard.readText();
-        data = new DataTransfer();
-        data.setData("text/plain", text);
+        data = { text: await navigator.clipboard.readText(), marker: null };
       } catch {
         if (editContext.current === context) {
           showAlert(
@@ -581,21 +577,41 @@ const Workbook = (
         return;
       }
     }
-    if (editContext.current !== context) {
+    if (editContext.current === context) {
+      pasteClipboardDataRef.current(data);
+    }
+  }, [focusWorkbook, model, rootRef, showAlert, t]);
+
+  const handleCopy = (
+    event: React.ClipboardEvent<HTMLDivElement>,
+    cut: boolean,
+  ): void => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (cut && !canEdit) {
       return;
     }
-    const internal = lastClipboard.current;
-    if (
-      internal &&
-      !data.getData("application/json") &&
-      sameClipboardText(data.getData("text/plain"), internal.text)
-    ) {
-      data.setData("application/json", internal.json);
+    clearPendingCut();
+    const operation = writeWorkbookClipboard(
+      event.clipboardData,
+      model,
+      event.currentTarget.ownerDocument,
+      cut,
+    );
+    lastClipboard.current = operation;
+    if (operation?.cut) {
+      const [rowStart, columnStart, rowEnd, columnEnd] = operation.data.range;
+      workbookState.setCutRange({
+        model,
+        sheetInstanceId: operation.sheetInstanceId,
+        rowStart,
+        columnStart,
+        rowEnd,
+        columnEnd,
+      });
     }
-    // Firefox drops the payload of a synthetic ClipboardEvent. Use the
-    // same data handler as the native paste event.
-    pasteClipboardDataRef.current(data);
-  }, [focusWorkbook, model, showAlert, t]);
+    setRedrawId((id) => id + 1);
+  };
 
   const onCopyStyles = () => {
     const {
@@ -986,7 +1002,7 @@ const Workbook = (
       }
     },
     onEscape: (): void => {
-      workbookState.clearCutRange();
+      clearPendingCut();
       workbookState.setCopyStyles(null);
       const el = rootRef.current?.getElementsByClassName(
         "ic-worksheet-sheet-container",
@@ -1012,19 +1028,16 @@ const Workbook = (
     root: rootRef,
   });
 
-  // Keeps the keyboard focus on the workbook after a render, so the shortcuts
-  // keep working after a click on the toolbar or a closed dialog. It must not
-  // take the focus from somewhere else though: a render caused from the
-  // outside (the host re-rendering or repainting after an external change)
-  // would otherwise interrupt whatever the user is doing there, for instance
-  // typing in another widget or in the host's own inputs.
+  // Restore grid focus if it was lost during rendering. Keep focus on an
+  // active control, including the trigger a closing dialog just restored.
   useEffect(() => {
     const root = rootRef.current;
     if (!root || workbookState.getEditingCell()) {
       return;
     }
+    const document = root.ownerDocument;
     const active = document.activeElement;
-    if (active && active !== document.body && !root.contains(active)) {
+    if (active && active !== document.body && active !== root) {
       return;
     }
     focusWorkbook();
@@ -1132,106 +1145,22 @@ const Workbook = (
           event.stopPropagation();
         }
       }}
-      onPaste={(event: React.ClipboardEvent) => {
-        if (!canEdit || pasteClipboardData(event.clipboardData)) {
+      onPaste={(event) => {
+        if (
+          !canEdit ||
+          pasteClipboardData(
+            readNativeClipboard(
+              event.clipboardData,
+              event.currentTarget.ownerDocument,
+            ),
+          )
+        ) {
           event.preventDefault();
           event.stopPropagation();
         }
       }}
-      onCopy={(event: React.ClipboardEvent) => {
-        const data = model.copyToClipboard();
-        const sheet = model.getSelectedSheet();
-        // '2024-10-18T14:07:37.599Z'
-
-        let clipboardId = sessionStorage.getItem(
-          CLIPBOARD_ID_SESSION_STORAGE_KEY,
-        );
-        if (!clipboardId) {
-          clipboardId = getNewClipboardId();
-          sessionStorage.setItem(CLIPBOARD_ID_SESSION_STORAGE_KEY, clipboardId);
-        }
-        const sheetData: {
-          [row: number]: {
-            [column: number]: ClipboardCell;
-          };
-        } = {};
-        data.data.forEach((value, row) => {
-          const rowData: {
-            [column: number]: ClipboardCell;
-          } = {};
-          value.forEach((val, column) => {
-            rowData[column] = val;
-          });
-          sheetData[row] = rowData;
-        });
-        const clipboardJsonStr = JSON.stringify({
-          type: "copy",
-          area: data.range,
-          sheetData,
-          sheet,
-          clipboardId,
-        });
-        lastClipboard.current = {
-          json: clipboardJsonStr,
-          text: data.csv.trim(),
-        };
-        event.clipboardData.setData("text/plain", data.csv.trim());
-        event.clipboardData.setData("application/json", clipboardJsonStr);
-        event.preventDefault();
-        event.stopPropagation();
-      }}
-      onCut={(event: React.ClipboardEvent) => {
-        if (!canEdit) {
-          event.preventDefault();
-          event.stopPropagation();
-          return;
-        }
-        const data = model.copyToClipboard();
-        const sheet = model.getSelectedSheet();
-        // '2024-10-18T14:07:37.599Z'
-
-        let clipboardId = sessionStorage.getItem(
-          CLIPBOARD_ID_SESSION_STORAGE_KEY,
-        );
-        if (!clipboardId) {
-          clipboardId = getNewClipboardId();
-          sessionStorage.setItem(CLIPBOARD_ID_SESSION_STORAGE_KEY, clipboardId);
-        }
-        const sheetData: {
-          [row: number]: {
-            [column: number]: ClipboardCell;
-          };
-        } = {};
-        data.data.forEach((value, row) => {
-          const rowData: {
-            [column: number]: ClipboardCell;
-          } = {};
-          value.forEach((val, column) => {
-            rowData[column] = val;
-          });
-          sheetData[row] = rowData;
-        });
-        const clipboardJsonStr = JSON.stringify({
-          type: "cut",
-          area: data.range,
-          sheetData,
-          sheet,
-          clipboardId,
-        });
-        lastClipboard.current = { json: clipboardJsonStr, text: data.csv };
-        event.clipboardData.setData("text/plain", data.csv);
-        event.clipboardData.setData("application/json", clipboardJsonStr);
-        workbookState.setCutRange({
-          sheet: model.getSelectedSheet(),
-          rowStart: data.range[0],
-          rowEnd: data.range[2],
-          columnStart: data.range[1],
-          columnEnd: data.range[3],
-        });
-        event.preventDefault();
-        event.stopPropagation();
-        setRedrawId((id) => id + 1);
-      }}
+      onCopy={(event) => handleCopy(event, false)}
+      onCut={(event) => handleCopy(event, true)}
     >
       {canEdit && (
         <Toolbar
@@ -1403,13 +1332,24 @@ const Workbook = (
               alert(`${e}`);
             }
           }}
-          onSheetDeleted={(sheetId: number): void => {
-            // The selected sheet can change while the confirmation is open,
-            // for instance when the host undoes: delete the sheet it names.
-            const index = model
-              .getWorksheetsProperties()
-              .findIndex((sheet) => sheet.sheet_id === sheetId);
-            if (index === -1) {
+          onSheetDeleted={(instanceId): void => {
+            if (
+              !editContext.current?.canEdit ||
+              editContext.current.model !== model
+            ) {
+              return;
+            }
+            const sheets = model.getWorksheetsProperties();
+            const index = sheets.findIndex(
+              (sheet) =>
+                sheet.instance_id === instanceId && sheet.state === "visible",
+            );
+            if (
+              index === -1 ||
+              !sheets.some(
+                (sheet, i) => i !== index && sheet.state === "visible",
+              )
+            ) {
               return;
             }
             model.deleteSheet(index);

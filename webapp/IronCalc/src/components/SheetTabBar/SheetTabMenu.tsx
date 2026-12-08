@@ -13,6 +13,7 @@ import { MenuItem } from "../Menu/MenuItem";
 
 interface SheetTabMenuProps {
   canDelete: boolean;
+  canHide: boolean;
   onMoveLeft: () => void;
   onMoveRight: () => void;
   onStartEditing: () => void;
@@ -24,6 +25,7 @@ interface SheetTabMenuProps {
 
 export function SheetTabMenu({
   canDelete,
+  canHide,
   onMoveLeft,
   onMoveRight,
   onStartEditing,
@@ -51,7 +53,7 @@ export function SheetTabMenu({
       <MenuItem icon={<Copy />} onClick={onDuplicateSheet}>
         {t("sheet_tab.duplicate")}
       </MenuItem>
-      <MenuItem icon={<EyeOff />} disabled={!canDelete} onClick={onHideSheet}>
+      <MenuItem icon={<EyeOff />} disabled={!canHide} onClick={onHideSheet}>
         {t("sheet_tab.hide_sheet")}
       </MenuItem>
       <MenuDivider />

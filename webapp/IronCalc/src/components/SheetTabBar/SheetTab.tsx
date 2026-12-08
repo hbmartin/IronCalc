@@ -19,8 +19,9 @@ interface SheetTabProps {
   canEdit: boolean;
   onColorChanged: (color: Color) => void;
   onRenamed: (name: string) => void;
-  canDelete: boolean;
-  onDeleted: () => void;
+  instanceId?: string;
+  canHide: boolean;
+  onDeleted: (instanceId: string) => void;
   onDuplicateSheet: () => void;
   onHideSheet: () => void;
   workbookState: WorkbookState;
@@ -49,7 +50,14 @@ function SheetTab(props: SheetTabProps) {
     entry: deleteDialog,
     open: openDeleteDialog,
     close: closeDeleteDialog,
-  } = useModalState<true>();
+  } = useModalState<{ instanceId: string; name: string; model: Model }>();
+  const canDelete = props.canHide && props.instanceId !== undefined;
+
+  useLayoutEffect(() => {
+    if (deleteDialog && (!canDelete || deleteDialog.value.model !== model)) {
+      closeDeleteDialog(deleteDialog.id);
+    }
+  }, [canDelete, closeDeleteDialog, deleteDialog, model]);
 
   const [isEditing, setIsEditing] = useState(false);
   const [editingName, setEditingName] = useState(name);
@@ -242,12 +250,17 @@ function SheetTab(props: SheetTabProps) {
         anchorPosition={menuAnchorPosition}
       >
         <SheetTabMenu
-          canDelete={props.canDelete}
+          canHide={props.canHide}
+          canDelete={canDelete}
           onStartEditing={handleStartEditing}
           onOpenColorPicker={() => setColorPickerOpen(true)}
           onDuplicateSheet={props.onDuplicateSheet}
           onHideSheet={props.onHideSheet}
-          onDeleteSheet={() => openDeleteDialog(true)}
+          onDeleteSheet={() => {
+            if (canDelete && props.instanceId !== undefined) {
+              openDeleteDialog({ instanceId: props.instanceId, name, model });
+            }
+          }}
           onMoveLeft={() => {
             const selectedIndex = model.getSelectedSheet();
             if (selectedIndex > 0) {
@@ -284,10 +297,14 @@ function SheetTab(props: SheetTabProps) {
       />
 
       <SheetDeleteModal
-        open={deleteDialog !== null}
+        open={deleteDialog?.value.model === model && canDelete}
         onClose={() => closeDeleteDialog(deleteDialog?.id)}
-        onDelete={props.onDeleted}
-        sheetName={name}
+        onDelete={() => {
+          if (deleteDialog?.value.model === model && canDelete) {
+            props.onDeleted(deleteDialog.value.instanceId);
+          }
+        }}
+        sheetName={deleteDialog?.value.name ?? name}
       />
     </>
   );

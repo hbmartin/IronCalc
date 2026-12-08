@@ -18,8 +18,7 @@ export interface SheetTabBarProps {
   onAddBlankSheet: () => void;
   onSheetColorChanged: (color: Color) => void;
   onSheetRenamed: (name: string) => void;
-  /** Deletes the sheet with this id, the one whose tab asked for it. */
-  onSheetDeleted: (sheetId: number) => void;
+  onSheetDeleted: (instanceId: string) => void;
   onSheetDuplicated: () => void;
   onHideSheet: () => void;
   onMoveSheet: (fromIndex: number, toIndex: number) => void;
@@ -40,6 +39,7 @@ function SheetTabBar(props: SheetTabBarProps) {
         name: s.name,
         color: s.color,
         sheetId: s.sheetId,
+        instanceId: s.instanceId,
       };
     })
     .filter((s) => s.state === "visible");
@@ -78,7 +78,7 @@ function SheetTabBar(props: SheetTabBarProps) {
         <div className="ic-sheet-tab-bar-sheet-inner">
           {nonHiddenSheets.map((tab) => (
             <SheetTab
-              key={tab.sheetId}
+              key={tab.instanceId ?? tab.sheetId}
               canEdit={props.canEdit}
               name={tab.name}
               color={tab.color}
@@ -90,10 +90,9 @@ function SheetTabBar(props: SheetTabBarProps) {
               onRenamed={(name: string): void => {
                 props.onSheetRenamed(name);
               }}
-              canDelete={nonHiddenSheets.length > 1}
-              onDeleted={(): void => {
-                props.onSheetDeleted(tab.sheetId);
-              }}
+              instanceId={tab.instanceId}
+              canHide={nonHiddenSheets.length > 1}
+              onDeleted={props.onSheetDeleted}
               onDuplicateSheet={(): void => {
                 props.onSheetDuplicated();
               }}
