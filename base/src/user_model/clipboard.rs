@@ -12,13 +12,18 @@ use serde::{Deserialize, Serialize};
 use crate::{
     cf_types::{CfRule, ConditionalFormatting},
     constants::{LAST_COLUMN, LAST_ROW},
-    expressions::types::{Area, CellReferenceIndex},
+    expressions::{
+        token::Error,
+        types::{Area, CellReferenceIndex},
+    },
     model::{CellStructure, DefinedNameEntry},
     types::{ArrayKind, Cell, Link, MergedCell, Style},
     UserModel,
 };
 
 use crate::user_model::history::{CseMove, Diff};
+
+use super::common::CellArrayStructure;
 
 const PARTIAL_MERGE_PASTE_ERROR: &str =
     "Cannot paste: a merged cell partially overlaps the paste area";
@@ -39,12 +44,59 @@ pub struct ClipboardCell {
     link: Option<Link>,
 }
 
+/// The selected range, its local cell data, and its plain-text representation.
 #[derive(Serialize, Deserialize)]
 pub struct Clipboard {
     pub(crate) csv: String,
     pub(crate) data: ClipboardData,
     pub(crate) sheet: u32,
     pub(crate) range: (i32, i32, i32, i32),
+}
+
+/// Clipboard data and the metadata for the copy or cut that produced it.
+#[derive(Serialize)]
+pub struct ClipboardCapture {
+    clipboard: Clipboard,
+    portable: Option<PortableClipboard>,
+    cut_source: Option<ClipboardCutSource>,
+}
+
+/// Contents and geometry of a copy that can travel between workbooks.
+#[derive(Serialize, Deserialize)]
+pub struct PortableClipboard {
+    range: ClipboardTuple,
+    cells: Vec<PortableCell>,
+    merges: Vec<MergedCell>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PortableCell {
+    row: i32,
+    column: i32,
+    value: PortableValue,
+    style: Style,
+    #[serde(default)]
+    link: Option<Link>,
+}
+
+#[derive(Serialize, Deserialize)]
+enum PortableValue {
+    Empty,
+    Spill,
+    Formula(String),
+    Number(f64),
+    Boolean(bool),
+    Text(String),
+    Error(Error),
+}
+
+/// Source geometry retained alongside the clipboard contents for a pending cut.
+#[derive(Serialize, Deserialize)]
+pub struct ClipboardCutSource {
+    sheet_instance_id: String,
+    range: ClipboardTuple,
+    merges: Vec<MergedCell>,
+    arrays: Vec<(i32, i32, CellArrayStructure)>,
 }
 
 type FormulaUpdate = (u32, i32, i32, String);
@@ -59,6 +111,8 @@ pub(super) struct ClipboardPastePlan {
     pub(super) formula_updates: Vec<FormulaUpdate>,
     name_updates: Vec<NameUpdate>,
     formatting_updates: Vec<FormattingUpdate>,
+    pub(super) source_merges: Vec<MergedCell>,
+    pub(super) portable: bool,
 }
 
 /// Encoded ordinary array edits omit transient children; clipboard history
@@ -66,6 +120,22 @@ pub(super) struct ClipboardPastePlan {
 pub(super) enum SpillCapture {
     OmitDynamic,
     Preserve,
+}
+
+fn validate_clipboard_bounds(r1: i32, c1: i32, r2: i32, c2: i32) -> Result<(), String> {
+    if r1 < 1 || c1 < 1 || r2 < r1 || c2 < c1 || r2 > LAST_ROW || c2 > LAST_COLUMN {
+        return Err("Clipboard range out of boundaries".into());
+    }
+    Ok(())
+}
+
+fn clipboard_is_dense(clipboard: &ClipboardData, (r1, c1, r2, c2): ClipboardTuple) -> bool {
+    clipboard.len() == (r2 - r1 + 1) as usize
+        && clipboard.iter().all(|(&row, cells)| {
+            (r1..=r2).contains(&row)
+                && cells.len() == (c2 - c1 + 1) as usize
+                && cells.keys().all(|column| (c1..=c2).contains(column))
+        })
 }
 
 impl<'a> UserModel<'a> {
@@ -192,15 +262,32 @@ impl<'a> UserModel<'a> {
 
     /// Returns a copy of the selected area
     pub fn copy_to_clipboard(&self) -> Result<Clipboard, String> {
-        let selected_area = self.get_selected_view();
-        let sheet = selected_area.sheet;
-        let mut wtr = WriterBuilder::new().delimiter(b'\t').from_writer(vec![]);
+        let (sheet, range) = self.clipboard_range()?;
+        self.copy_clipboard_range(sheet, range)
+    }
 
+    fn clipboard_range(&self) -> Result<(u32, ClipboardTuple), String> {
+        let selected = self.get_selected_view();
+        let [row_start, column_start, row_end, column_end] = selected.range;
+        let dimension = self.model.workbook.worksheet(selected.sheet)?.dimension();
+        Ok((
+            selected.sheet,
+            (
+                row_start,
+                column_start,
+                row_end.min(dimension.max_row).max(row_start),
+                column_end.min(dimension.max_column).max(column_start),
+            ),
+        ))
+    }
+
+    fn copy_clipboard_range(
+        &self,
+        sheet: u32,
+        (row_start, column_start, row_end, column_end): ClipboardTuple,
+    ) -> Result<Clipboard, String> {
+        let mut wtr = WriterBuilder::new().delimiter(b'\t').from_writer(vec![]);
         let mut data = HashMap::new();
-        let [row_start, column_start, row_end, column_end] = selected_area.range;
-        let dimension = self.model.workbook.worksheet(sheet)?.dimension();
-        let row_end = row_end.min(dimension.max_row).max(row_start);
-        let column_end = column_end.min(dimension.max_column).max(column_start);
         for row in row_start..=row_end {
             let mut data_row = HashMap::new();
             let mut text_row = Vec::new();
@@ -243,6 +330,201 @@ impl<'a> UserModel<'a> {
         })
     }
 
+    /// Captures the current selection and the metadata for a workbook copy or cut.
+    pub fn capture_workbook_clipboard(&self, cut: bool) -> Result<ClipboardCapture, String> {
+        let (sheet, (r1, c1, r2, c2)) = self.clipboard_range()?;
+        let [r1, c1, r2, c2] = self.grow_range_over_merged_cells(sheet, [r1, c1, r2, c2])?;
+        let range = (r1, c1, r2, c2);
+        let clipboard = self.copy_clipboard_range(sheet, range)?;
+        let merges = self.clipboard_merges(sheet, range)?;
+        let (portable, cut_source) = if cut {
+            let sheet_instance_id = self
+                .get_worksheet_instance_id(sheet as usize)
+                .ok_or("Cut source sheet does not exist")?
+                .to_string();
+            let arrays = self.clipboard_array_geometry(sheet, range)?;
+            (
+                None,
+                Some(ClipboardCutSource {
+                    sheet_instance_id,
+                    range,
+                    merges,
+                    arrays,
+                }),
+            )
+        } else {
+            let worksheet = self.model.workbook.worksheet(sheet)?;
+            let mut cells = Vec::new();
+            for (&row, columns) in &clipboard.data {
+                for (&column, data) in columns {
+                    let value = match worksheet.cell(row, column).as_deref() {
+                        None | Some(Cell::EmptyCell { .. }) => PortableValue::Empty,
+                        Some(Cell::NumberCell { v, .. }) => PortableValue::Number(*v),
+                        Some(Cell::BooleanCell { v, .. }) => PortableValue::Boolean(*v),
+                        Some(Cell::ErrorCell { ei, .. }) => PortableValue::Error(ei.clone()),
+                        Some(Cell::SharedString { si, .. }) => PortableValue::Text(
+                            self.model.workbook.shared_strings[*si as usize].clone(),
+                        ),
+                        Some(Cell::SpillCell { .. }) => PortableValue::Spill,
+                        Some(Cell::CellFormula { .. } | Cell::ArrayFormula { .. }) => {
+                            PortableValue::Formula(
+                                self.model
+                                    .get_canonical_a1_formula(sheet, row, column)?
+                                    .ok_or("Copied cell is missing its formula")?,
+                            )
+                        }
+                    };
+                    cells.push(PortableCell {
+                        row,
+                        column,
+                        value,
+                        style: data.style.clone(),
+                        link: data.link.clone(),
+                    });
+                }
+            }
+            (
+                Some(PortableClipboard {
+                    range,
+                    cells,
+                    merges,
+                }),
+                None,
+            )
+        };
+        Ok(ClipboardCapture {
+            clipboard,
+            portable,
+            cut_source,
+        })
+    }
+
+    fn clipboard_merges(
+        &self,
+        sheet: u32,
+        range: ClipboardTuple,
+    ) -> Result<Vec<MergedCell>, String> {
+        let (r1, c1, r2, c2) = range;
+        Ok(self
+            .model
+            .get_merged_cells(sheet)?
+            .iter()
+            .filter(|m| m.intersects(r1, c1, c2 - c1 + 1, r2 - r1 + 1))
+            .copied()
+            .collect())
+    }
+
+    fn clipboard_array_geometry(
+        &self,
+        sheet: u32,
+        (r1, c1, r2, c2): ClipboardTuple,
+    ) -> Result<Vec<(i32, i32, CellArrayStructure)>, String> {
+        let worksheet = self.model.workbook.worksheet(sheet)?;
+        let mut arrays = Vec::new();
+        for row in r1..=r2 {
+            for (column, cell) in worksheet.sheet_data.cells_in_row_between(row, c1, c2) {
+                if cell.array_anchor_at(row, column).is_some() {
+                    arrays.push((
+                        row,
+                        column,
+                        self.get_cell_array_structure(sheet, row, column)?,
+                    ));
+                }
+            }
+        }
+        Ok(arrays)
+    }
+
+    /// Moves a cut only if the source contents and geometry still match the capture.
+    ///
+    /// Returns false for a stale source and an error for a rejected destination.
+    pub fn paste_cut_from_clipboard_if_current(
+        &mut self,
+        sheet: u32,
+        clipboard: &Clipboard,
+        source: &ClipboardCutSource,
+    ) -> Result<bool, String> {
+        if self
+            .get_worksheet_instance_id(sheet as usize)
+            .map(|id| id.to_string())
+            .as_deref()
+            != Some(source.sheet_instance_id.as_str())
+            || clipboard.range != source.range
+        {
+            return Ok(false);
+        }
+        let (r1, c1, r2, c2) = source.range;
+        validate_clipboard_bounds(r1, c1, r2, c2)?;
+        if !clipboard_is_dense(&clipboard.data, source.range)
+            || !self.clipboard_source_matches(sheet, &clipboard.data)?
+            || self.clipboard_merges(sheet, source.range)? != source.merges
+            || self.clipboard_array_geometry(sheet, source.range)? != source.arrays
+        {
+            return Ok(false);
+        }
+        self.paste_from_clipboard(sheet, source.range, &clipboard.data, true)?;
+        Ok(true)
+    }
+
+    /// Pastes data from another workbook without consulting any source cells in this workbook.
+    pub fn paste_portable_clipboard(&mut self, copy: PortableClipboard) -> Result<(), String> {
+        let (r1, c1, r2, c2) = copy.range;
+        validate_clipboard_bounds(r1, c1, r2, c2)?;
+        for m in &copy.merges {
+            if m.width <= 0
+                || m.height <= 0
+                || m.row < r1
+                || m.column < c1
+                || i64::from(m.row) + i64::from(m.height) - 1 > i64::from(r2)
+                || i64::from(m.column) + i64::from(m.width) - 1 > i64::from(c2)
+            {
+                return Err(PARTIAL_MERGE_PASTE_ERROR.to_string());
+            }
+        }
+
+        let mut clipboard = ClipboardData::new();
+        for cell in copy.cells {
+            let is_spill = matches!(cell.value, PortableValue::Spill);
+            let text = match cell.value {
+                PortableValue::Empty | PortableValue::Spill => String::new(),
+                PortableValue::Formula(formula) => formula,
+                PortableValue::Number(value) if value.is_finite() => value
+                    .to_string()
+                    .replace('.', &self.model.locale.numbers.symbols.decimal),
+                PortableValue::Number(_) => return Err("Invalid clipboard number".into()),
+                PortableValue::Boolean(value) => value.to_string(),
+                PortableValue::Text(value) => format!("'{value}"),
+                PortableValue::Error(error) => error.to_localized_error_string(self.model.language),
+            };
+            if clipboard
+                .entry(cell.row)
+                .or_default()
+                .insert(
+                    cell.column,
+                    ClipboardCell {
+                        text,
+                        is_spill,
+                        style: cell.style,
+                        link: cell.link,
+                    },
+                )
+                .is_some()
+            {
+                return Err("Duplicate clipboard cell".into());
+            }
+        }
+        if !clipboard_is_dense(&clipboard, copy.range) {
+            return Err("Clipboard cells do not cover the copied area".into());
+        }
+        self.paste_clipboard_data(
+            self.get_selected_sheet(),
+            copy.range,
+            &clipboard,
+            false,
+            Some(copy.merges),
+        )
+    }
+
     /// Paste text that we copied
     pub fn paste_from_clipboard(
         &mut self,
@@ -251,7 +533,24 @@ impl<'a> UserModel<'a> {
         clipboard: &ClipboardData,
         is_cut: bool,
     ) -> Result<(), String> {
-        let plan = self.plan_clipboard_paste(source_sheet, source_range, clipboard, is_cut)?;
+        self.paste_clipboard_data(source_sheet, source_range, clipboard, is_cut, None)
+    }
+
+    fn paste_clipboard_data(
+        &mut self,
+        source_sheet: u32,
+        source_range: ClipboardTuple,
+        clipboard: &ClipboardData,
+        is_cut: bool,
+        portable_merges: Option<Vec<MergedCell>>,
+    ) -> Result<(), String> {
+        let plan = self.plan_clipboard_paste(
+            source_sheet,
+            source_range,
+            clipboard,
+            is_cut,
+            portable_merges,
+        )?;
         let prepared =
             self.prepare_clipboard_commit(source_sheet, source_range, clipboard, is_cut, plan)?;
         self.with_user_display_edit(true, |this| {
@@ -266,7 +565,9 @@ impl<'a> UserModel<'a> {
         source_range: ClipboardTuple,
         clipboard: &ClipboardData,
         is_cut: bool,
+        portable_merges: Option<Vec<MergedCell>>,
     ) -> Result<ClipboardPastePlan, String> {
+        let portable = portable_merges.is_some();
         let (r1, c1, r2, c2) = source_range;
         let view = self.get_selected_view();
         let source = Area {
@@ -300,6 +601,10 @@ impl<'a> UserModel<'a> {
         {
             return Err("Cannot clear the range because it contains array formulas".into());
         }
+        let source_merges = match portable_merges {
+            Some(merges) => merges,
+            None => self.clipboard_merges(source_sheet, source_range)?,
+        };
         let mut values = HashMap::new();
         for (&row, data) in clipboard {
             for (&column, cell) in data {
@@ -322,6 +627,9 @@ impl<'a> UserModel<'a> {
                 let value = if is_cut {
                     self.model
                         .move_cell_value_to_area(&cell.text, &from, &to, &source)?
+                } else if portable {
+                    self.model
+                        .rebase_portable_clipboard_input(&cell.text, &from, &to)?
                 } else {
                     self.model.extend_copied_value(&cell.text, &from, &to)?
                 };
@@ -372,6 +680,8 @@ impl<'a> UserModel<'a> {
             formula_updates,
             name_updates,
             formatting_updates,
+            source_merges,
+            portable,
         })
     }
 
@@ -444,24 +754,7 @@ impl<'a> UserModel<'a> {
         let (selected_row, selected_column) = (view.row, view.column);
         let mut max_row = selected_row;
         let mut max_column = selected_column;
-        // The merges of the copied area, captured before the containment
-        // step below can remove target merges: when the paste overlaps its
-        // own source, a source merge can also be a replaced target merge and
-        // must still be recreated.
-        let source_merges: Vec<MergedCell> = self
-            .model
-            .get_merged_cells(source_sheet)?
-            .iter()
-            .filter(|m| {
-                m.intersects(
-                    source_first_row,
-                    source_first_column,
-                    source_last_column - source_first_column + 1,
-                    source_last_row - source_first_row + 1,
-                )
-            })
-            .copied()
-            .collect();
+        let source_merges = std::mem::take(&mut plan.source_merges);
 
         // Merged cells in the target are replaced by the paste (or reject it)
         let pasted_merges: Vec<MergedCell> = source_merges
@@ -947,8 +1240,10 @@ impl<'a> UserModel<'a> {
                     // the merged style pattern of the source; stamping the
                     // anchor's style would drop the perimeter borders of
                     // non-anchor cells
-                    if self.model.merge_cells_keep_styles(&merge_area).is_ok() {
-                        diff_list.append(&mut merge_diffs);
+                    match self.model.merge_cells_keep_styles(&merge_area) {
+                        Ok(()) => diff_list.append(&mut merge_diffs),
+                        Err(error) if plan.portable => return Err(error),
+                        Err(_) => {}
                     }
                 }
                 let new_merged_cells = self.model.get_merged_cells(sheet)?.to_vec();
@@ -960,7 +1255,8 @@ impl<'a> UserModel<'a> {
                     });
                 }
             }
-
+        }
+        if !is_cut && !plan.portable {
             // Copy-paste: duplicate CF rules from the source area to the target.
             let cf_copies = self.model.get_cf_rules_to_copy(
                 source_sheet,

@@ -117,7 +117,7 @@ impl std::fmt::Display for LocalReplayError {
 
 impl std::error::Error for LocalReplayError {}
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq)]
 pub enum CellArrayStructure {
     // It's just a single cell
     SingleCell,
@@ -501,6 +501,17 @@ impl<'a> UserModel<'a> {
 
     fn replay_history(&mut self, direction: DiffType) -> Result<(), String> {
         let undo = matches!(direction, DiffType::Undo);
+        if let Some(entry) = self.history.peek(&direction) {
+            for diff in &entry.diffs {
+                let removed = match (undo, diff) {
+                    (true, Diff::NewSheet { index, .. }) => *index,
+                    (true, Diff::DuplicateSheet { new_index, .. }) => *new_index,
+                    (false, Diff::DeleteSheet { sheet, .. }) => *sheet,
+                    _ => continue,
+                };
+                self.check_local_sheet_removal(removed)?;
+            }
+        }
         if let Some(entry) = self
             .history
             .peek(&direction)
@@ -994,19 +1005,8 @@ impl<'a> UserModel<'a> {
     }
 
     fn delete_sheet_in_display_edit(&mut self, sheet: u32) -> Result<(), String> {
-        let worksheet = self.model.workbook.worksheet(sheet)?;
-        // A workbook needs a visible tab to select. The only sheet is refused
-        // by `Model::delete_sheet`, and a peer's replay of a delete is not
-        // refused here (see `delete_sheet_and_update_view`).
-        let worksheets = &self.model.workbook.worksheets;
-        let others_visible = worksheets
-            .iter()
-            .enumerate()
-            .any(|(index, ws)| index as u32 != sheet && ws.state == SheetState::Visible);
-        if worksheets.len() > 1 && !others_visible {
-            return Err("Cannot delete the last visible sheet".to_string());
-        }
-        let old_data = Box::new(worksheet.clone());
+        self.check_local_sheet_removal(sheet)?;
+        let old_data = Box::new(self.model.workbook.worksheet(sheet)?.clone());
         let named_functions = self
             .model
             .workbook
@@ -1022,6 +1022,23 @@ impl<'a> UserModel<'a> {
             old_data,
             named_functions,
         }]);
+        Ok(())
+    }
+
+    fn check_local_sheet_removal(&self, sheet: u32) -> Result<(), String> {
+        let worksheet = self.model.workbook.worksheet(sheet)?;
+        let worksheets = &self.model.workbook.worksheets;
+        if worksheets.len() == 1 {
+            return Err("Cannot delete only sheet".to_string());
+        }
+        if worksheet.state == SheetState::Visible
+            && !worksheets
+                .iter()
+                .enumerate()
+                .any(|(index, ws)| index != sheet as usize && ws.state == SheetState::Visible)
+        {
+            return Err("Cannot delete the last visible sheet".to_string());
+        }
         Ok(())
     }
 

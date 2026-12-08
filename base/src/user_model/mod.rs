@@ -24,7 +24,9 @@ pub use common::{ExternalReplayError, HistoryConflict, LocalReplayError, UserMod
 pub use ui::SelectedView;
 
 pub use cells_block::{CellText, CellsBlock, FillRun};
-pub use clipboard::ClipboardData;
+pub use clipboard::{
+    Clipboard, ClipboardCapture, ClipboardCutSource, ClipboardData, PortableClipboard,
+};
 pub use common::BorderArea;
 
 #[cfg(test)]

@@ -8,7 +8,7 @@ import {
   waitFor,
   within,
 } from "storybook/test";
-import { init, Model } from "../../index";
+import { IronCalc, init, Model } from "../../index";
 import { writeWorkbookClipboard } from "../clipboard";
 import { Confirm } from "../Modal";
 import { WorkbookState } from "../workbookState";
@@ -1642,10 +1642,11 @@ function clipboardItems(entries: Record<string, string>): ClipboardItem[] {
   ];
 }
 
-// Serves `read` as the system clipboard while `run` goes.
+// Serves the supplied clipboard reads until the scenario finishes.
 async function withClipboard(
   read: () => Promise<ClipboardItem[]>,
   run: () => Promise<void>,
+  readText: () => Promise<string> = async () => "",
 ) {
   const clipboardProperty = Object.getOwnPropertyDescriptor(
     navigator,
@@ -1653,7 +1654,7 @@ async function withClipboard(
   );
   Object.defineProperty(navigator, "clipboard", {
     configurable: true,
-    value: { read, readText: async () => "" },
+    value: { read, readText },
   });
   try {
     await run();
@@ -1757,6 +1758,121 @@ export const ToolbarPasteUsesOnlyItsOwnClipboard: Story = {
       { "text/plain": blank.getData("text/plain") },
       () => expect(contents(6)).toBe(""),
     );
+  },
+};
+
+export const TextOnlyToolbarPasteDoesNotMoveACut: Story = {
+  args: { direction: "undo" },
+  globals: { locale: "en-US" },
+  play: async ({ mount, canvasElement }) => {
+    const model = new Model("Text-only clipboard", "en", "UTC", "en");
+    const actions = createRef<WorkbookActions>();
+    model.setUserInput(0, 1, 1, "=1+1");
+    await mount(renderTestWorkbook(model, actions));
+    const container = await waitFor(() => workbookContainer(canvasElement));
+    const cut = dispatchClipboard(container, "cut");
+    model.setSelectedCell(2, 1);
+
+    await withClipboard(
+      async () => {
+        throw new Error("Rich clipboard unavailable");
+      },
+      async () => {
+        actions.current?.paste();
+        await waitFor(() => expect(model.getCellContent(0, 2, 1)).toBe("2"));
+        await expect(model.getCellContent(0, 1, 1)).toBe("=1+1");
+      },
+      async () => cut.getData("text/plain"),
+    );
+  },
+};
+
+export const OlderWasmPastesPendingCutAsText: Story = {
+  args: { direction: "undo" },
+  globals: { locale: "en-US" },
+  play: async ({ mount, canvasElement }) => {
+    const model = new Model("Older clipboard WASM", "en", "UTC", "en");
+    const actions = createRef<WorkbookActions>();
+    Object.defineProperty(model, "captureWorkbookClipboard", {
+      value: undefined,
+    });
+    Object.defineProperty(model, "pasteCutFromClipboardIfCurrent", {
+      value: undefined,
+    });
+    model.setUserInput(0, 1, 1, "=SEQUENCE(2)");
+    model.setSelectedRange(1, 1, 2, 1);
+    await mount(renderTestWorkbook(model, actions));
+    const container = await waitFor(() => workbookContainer(canvasElement));
+    const cut = dispatchClipboard(container, "cut");
+    model.setUserInput(0, 2, 1, "Peer edit");
+    model.setSelectedCell(1, 3);
+
+    dispatchClipboard(container, "paste", cut);
+    await expect(model.getCellContent(0, 1, 3)).toBe("1");
+    await expect(model.getCellContent(0, 2, 3)).toBe("2");
+    await expect(model.getCellContent(0, 2, 1)).toBe("Peer edit");
+  },
+};
+
+function ReadOnlyEditorHarness({ model }: { model: Model }) {
+  const [canEdit, setCanEdit] = useState(true);
+  return (
+    <>
+      <button type="button" onClick={() => setCanEdit((value) => !value)}>
+        Toggle read-only from host
+      </button>
+      <div style={{ height: 480, position: "relative" }}>
+        <IronCalc model={model} canEdit={canEdit} />
+      </div>
+    </>
+  );
+}
+
+export const HostReadOnlyTransitionDiscardsBothDrafts: Story = {
+  args: { direction: "undo" },
+  globals: { locale: "en-US" },
+  play: async ({ mount, canvasElement, canvas }) => {
+    const model = new Model("Read-only editor", "en", "UTC", "en");
+    model.setUserInput(0, 1, 1, "Saved");
+    model.flushSendQueue();
+    const emptyQueue = model.flushSendQueue();
+    await mount(<ReadOnlyEditorHarness model={model} />);
+    const toggle = await canvas.findByRole("button", {
+      name: "Toggle read-only from host",
+    });
+    const container = await waitFor(() => workbookContainer(canvasElement));
+    const formula = container.querySelector<HTMLTextAreaElement>(
+      ".ic-formula-bar-editor-wrapper textarea",
+    );
+    const cell = container.querySelector<HTMLTextAreaElement>(
+      ".ic-worksheet-editor-wrapper textarea",
+    );
+    if (!formula || !cell) {
+      throw new Error("Expected both workbook editors");
+    }
+
+    await userEvent.click(formula);
+    await userEvent.clear(formula);
+    await userEvent.type(formula, "Formula bar draft");
+    await expect(formula).toHaveValue("Formula bar draft");
+    fireEvent.click(toggle);
+    await waitFor(() => expect(formula).toBeDisabled());
+    await expect(model.getCellContent(0, 1, 1)).toBe("Saved");
+
+    fireEvent.click(toggle);
+    await waitFor(() => expect(formula).toBeEnabled());
+    container.focus();
+    await userEvent.keyboard("Cell draft");
+    await expect(cell).toHaveValue("Cell draft");
+    fireEvent.click(toggle);
+    await waitFor(() => expect(cell).toBeDisabled());
+    await expect(model.getCellContent(0, 1, 1)).toBe("Saved");
+    await expect(model.flushSendQueue()).toEqual(emptyQueue);
+    await expect(model.getSelectedView()).toMatchObject({
+      sheet: 0,
+      row: 1,
+      column: 1,
+    });
   },
 };
 
