@@ -52,7 +52,7 @@ use crate::merged_cells::MergeIndex;
 use crate::model::Model;
 use crate::types::{
     ArrayKind, CalculationFailure, CalculationOutcome, CalculationPath, CalculationReport, Cell,
-    DateSystem, FormulaValue, IterativeCalculation, WorkbookSettings, Worksheet,
+    DateSystem, FormulaValue, IterativeCalculation, SheetData, WorkbookSettings, Worksheet,
 };
 
 /// The workbook settings that formula evaluation reads directly from
@@ -568,6 +568,9 @@ pub(crate) struct Evaluation {
     /// evaluation completes; incremental evaluation requires a match.
     pub(crate) settings_fingerprint: Option<SettingsFingerprint>,
     pub(crate) spill_changed: bool,
+    /// Copy-on-write sheet contents before the first spill write on each sheet
+    /// during an incremental pass. Full evaluation handles its own restarts.
+    pub(crate) incremental_spill_snapshots: Option<Vec<(u32, SheetData)>>,
     pub(crate) runtime_reads: HashMap<CellKey, HashSet<CellKey, KeyBuild>, KeyBuild>,
     pub(crate) random_cells: HashSet<CellKey, KeyBuild>,
     /// What recent edit sets made dirty under the current dependency index.
@@ -697,6 +700,7 @@ impl Default for Evaluation {
             scalar_only: None,
             settings_fingerprint: None,
             spill_changed: false,
+            incremental_spill_snapshots: None,
             runtime_reads: HashMap::default(),
             random_cells: HashSet::default(),
             plans: crate::incremental::PlanCache::default(),

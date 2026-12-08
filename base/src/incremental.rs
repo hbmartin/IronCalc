@@ -30,6 +30,32 @@ struct IncrementalPass {
     index_rebuilt: bool,
 }
 
+/// Keeps speculative spill writes out of a subsequent full evaluation.
+struct IncrementalSpillScope<'s, 'a> {
+    model: &'s mut Model<'a>,
+}
+
+impl<'s, 'a> IncrementalSpillScope<'s, 'a> {
+    fn new(model: &'s mut Model<'a>) -> Self {
+        model.evaluation.incremental_spill_snapshots = Some(Vec::new());
+        Self { model }
+    }
+
+    fn restore(&mut self) {
+        if let Some(snapshots) = self.model.evaluation.incremental_spill_snapshots.take() {
+            for (sheet, data) in snapshots {
+                self.model.workbook.worksheets[sheet as usize].sheet_data = data;
+            }
+        }
+    }
+}
+
+impl Drop for IncrementalSpillScope<'_, '_> {
+    fn drop(&mut self) {
+        self.model.evaluation.incremental_spill_snapshots = None;
+    }
+}
+
 /// How many recalculation plans a model keeps.
 const PLAN_CACHE_CAPACITY: usize = 4;
 
@@ -747,6 +773,18 @@ impl Model<'_> {
         Some(reason)
     }
 
+    /// Captures sheet contents lazily, only when a spill may write children.
+    pub(crate) fn snapshot_before_spill_write(&mut self, sheet: u32) {
+        if let Some(snapshots) = &mut self.evaluation.incremental_spill_snapshots {
+            if !snapshots.iter().any(|(saved, _)| *saved == sheet) {
+                snapshots.push((
+                    sheet,
+                    self.workbook.worksheets[sheet as usize].sheet_data.clone(),
+                ));
+            }
+        }
+    }
+
     /// Why the results of an incremental pass cannot stand, if they cannot.
     fn pass_fallback(&self, dirty: &[Key]) -> Option<IncrementalFallback> {
         let evaluation = &self.evaluation;
@@ -862,18 +900,27 @@ impl Model<'_> {
         let roots = plan.order.as_deref().unwrap_or(dirty);
         self.evaluation.completion =
             (plan.order.is_none()).then(|| Vec::with_capacity(dirty.len()));
-        for &(sheet, row, column) in roots {
-            let cell = CellReferenceIndex { sheet, row, column };
-            self.evaluation.root = Some(cell);
-            self.evaluate_cell(cell);
-            if self.evaluation.restart.is_some() || !self.evaluation.circular.is_empty() {
-                break;
+        let fallback = {
+            let mut spill_scope = IncrementalSpillScope::new(self);
+            let model = &mut *spill_scope.model;
+            for &(sheet, row, column) in roots {
+                let cell = CellReferenceIndex { sheet, row, column };
+                model.evaluation.root = Some(cell);
+                model.evaluate_cell(cell);
+                if model.evaluation.restart.is_some() || !model.evaluation.circular.is_empty() {
+                    break;
+                }
             }
-        }
-        self.evaluation.in_pass = false;
-        self.evaluation.root = None;
+            model.evaluation.in_pass = false;
+            model.evaluation.root = None;
+            let fallback = model.pass_fallback(dirty);
+            if fallback.is_some() {
+                spill_scope.restore();
+            }
+            fallback
+        };
         let completion = self.evaluation.completion.take();
-        if let Some(reason) = self.pass_fallback(dirty) {
+        if let Some(reason) = fallback {
             return Err(self.fall_back(reason, Some(index)));
         }
         if let Some(order) = completion.filter(|order| plan.completes(order)) {

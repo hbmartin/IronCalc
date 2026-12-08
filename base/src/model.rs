@@ -1710,6 +1710,9 @@ impl<'a> Model<'a> {
         if self.spill_contradicts_a_read(anchor, &writes, &clears) {
             return Ok(None);
         }
+        if !writes.is_empty() || !clears.is_empty() {
+            self.snapshot_before_spill_write(sheet);
+        }
 
         let worksheet = self.workbook.worksheet_mut(sheet)?;
         for r in row..row + height {
@@ -1753,6 +1756,10 @@ impl<'a> Model<'a> {
         let clears = self.own_spill_cells_outside(anchor, old_area, keep_area)?;
         if self.spill_contradicts_a_read(anchor, &[], &clears) {
             return Ok(false);
+        }
+        if !clears.is_empty() {
+            self.snapshot_before_spill_write(anchor.sheet);
+            self.evaluation.spill_changed = true;
         }
         let worksheet = self.workbook.worksheet_mut(anchor.sheet)?;
         for (_, r, c) in clears {
