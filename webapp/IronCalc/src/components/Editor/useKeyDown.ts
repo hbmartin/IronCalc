@@ -3,6 +3,7 @@ import { type KeyboardEvent, type RefObject, useCallback } from "react";
 import { growRangeOverMergedCells, mergedCellContaining } from "../util";
 import { LAST_COLUMN, LAST_ROW } from "../WorksheetCanvas/constants";
 import type { EditingCell, SheetRange, WorkbookState } from "../workbookState";
+import type { TextSelection } from "./rebaseInput";
 import { isInReferenceMode } from "./util";
 
 interface Options {
@@ -11,6 +12,7 @@ interface Options {
   onTextUpdated: () => void;
   workbookState: WorkbookState;
   textareaRef: RefObject<HTMLTextAreaElement | null>;
+  onUserInput: (value: string, selection: TextSelection) => void;
 }
 
 function isValidRange(range: SheetRange): boolean {
@@ -32,8 +34,14 @@ function isValidRange(range: SheetRange): boolean {
 }
 
 export const useKeyDown = (options: Options) => {
-  const { model, onEditEnd, onTextUpdated, workbookState, textareaRef } =
-    options;
+  const {
+    model,
+    onEditEnd,
+    onTextUpdated,
+    workbookState,
+    textareaRef,
+    onUserInput,
+  } = options;
   const onKeyDown = useCallback(
     (event: KeyboardEvent, cell: EditingCell) => {
       const { key, shiftKey, altKey, ctrlKey } = event;
@@ -42,7 +50,7 @@ export const useKeyDown = (options: Options) => {
         return;
       }
       if (
-        cell.needsReplacementReference &&
+        cell.missingReferenceAt !== null &&
         (key === "Tab" || (key === "Enter" && !altKey))
       ) {
         event.stopPropagation();
@@ -57,18 +65,9 @@ export const useKeyDown = (options: Options) => {
             const end = textarea.selectionEnd;
             const value = textarea.value;
             const newText = `${value.slice(0, start)}\n${value.slice(end)}`;
-            cell.text = newText;
-            cell.cursorStart = start + 1;
-            cell.cursorEnd = start + 1;
-            cell.referencedRange = null;
-            cell.needsReplacementReference = false;
-            workbookState.setEditingCell(cell);
-            setTimeout(() => {
-              textarea.setSelectionRange(start + 1, start + 1);
-            }, 0);
             event.stopPropagation();
             event.preventDefault();
-            onTextUpdated();
+            onUserInput(newText, { start: start + 1, end: start + 1 });
             return;
           }
           event.stopPropagation();
@@ -146,7 +145,7 @@ export const useKeyDown = (options: Options) => {
           if (cell.referencedRange) {
             // There is already a reference range we move it to the right
             // (or expand if shift is pressed)
-            const range = cell.referencedRange.range;
+            const range = { ...cell.referencedRange.range };
             const mergedCells = model.getMergedCells(range.sheet);
             let { anchorRow, anchorColumn } = cell.referencedRange;
             if (shiftKey) {
@@ -203,7 +202,7 @@ export const useKeyDown = (options: Options) => {
             return;
           }
           if (
-            cell.needsReplacementReference ||
+            cell.missingReferenceAt !== null ||
             isInReferenceMode(model, cell.text, cell.cursorStart)
           ) {
             // there is not a referenced Range but we are in reference mode
@@ -270,7 +269,7 @@ export const useKeyDown = (options: Options) => {
           if (cell.referencedRange) {
             // There is already a reference range we move it to the left
             // (or expand if shift is pressed)
-            const range = cell.referencedRange.range;
+            const range = { ...cell.referencedRange.range };
             const mergedCells = model.getMergedCells(range.sheet);
             let { anchorRow, anchorColumn } = cell.referencedRange;
             if (shiftKey) {
@@ -325,7 +324,7 @@ export const useKeyDown = (options: Options) => {
             return;
           }
           if (
-            cell.needsReplacementReference ||
+            cell.missingReferenceAt !== null ||
             isInReferenceMode(model, cell.text, cell.cursorStart)
           ) {
             // there is not a referenced Range but we are in reference mode
@@ -390,7 +389,7 @@ export const useKeyDown = (options: Options) => {
           if (cell.referencedRange) {
             // There is already a reference range we move it up
             // (or expand if shift is pressed)
-            const range = cell.referencedRange.range;
+            const range = { ...cell.referencedRange.range };
             const mergedCells = model.getMergedCells(range.sheet);
             let { anchorRow, anchorColumn } = cell.referencedRange;
             if (shiftKey) {
@@ -443,7 +442,7 @@ export const useKeyDown = (options: Options) => {
             return;
           }
           if (
-            cell.needsReplacementReference ||
+            cell.missingReferenceAt !== null ||
             isInReferenceMode(model, cell.text, cell.cursorStart)
           ) {
             // there is not a referenced Range but we are in reference mode
@@ -508,7 +507,7 @@ export const useKeyDown = (options: Options) => {
           if (cell.referencedRange) {
             // There is already a reference range we move it down
             // (or expand if shift is pressed)
-            const range = cell.referencedRange.range;
+            const range = { ...cell.referencedRange.range };
             const mergedCells = model.getMergedCells(range.sheet);
             let { anchorRow, anchorColumn } = cell.referencedRange;
             if (shiftKey) {
@@ -561,7 +560,7 @@ export const useKeyDown = (options: Options) => {
             return;
           }
           if (
-            cell.needsReplacementReference ||
+            cell.missingReferenceAt !== null ||
             isInReferenceMode(model, cell.text, cell.cursorStart)
           ) {
             // there is not a referenced Range but we are in reference mode
@@ -651,20 +650,9 @@ export const useKeyDown = (options: Options) => {
           const selectionStart = newChars.slice(0, newStart).join("").length;
           const selectionEnd = newChars.slice(0, newEnd).join("").length;
 
-          if (newText !== value) {
-            cell.cursorStart = selectionStart;
-            cell.cursorEnd = selectionEnd;
-            cell.referencedRange = null;
-            cell.needsReplacementReference = false;
-            cell.text = newText;
-          }
-          workbookState.setEditingCell(cell);
-          setTimeout(() => {
-            textarea.setSelectionRange(selectionStart, selectionEnd);
-          }, 0);
           event.stopPropagation();
           event.preventDefault();
-          onTextUpdated();
+          onUserInput(newText, { start: selectionStart, end: selectionEnd });
           return;
         }
         default: {
@@ -672,7 +660,14 @@ export const useKeyDown = (options: Options) => {
         }
       }
     },
-    [model, onEditEnd, onTextUpdated, workbookState, textareaRef.current],
+    [
+      model,
+      onEditEnd,
+      onTextUpdated,
+      onUserInput,
+      workbookState,
+      textareaRef.current,
+    ],
   );
   return { onKeyDown };
 };

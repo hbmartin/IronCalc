@@ -1,47 +1,95 @@
 import { describe, expect, test } from "vitest";
-import { rebaseEditorInput } from "../src/components/Editor/rebaseInput";
+import {
+  type DraftInput,
+  displayDraft,
+  rebaseEditorInput,
+} from "../src/components/Editor/rebaseInput";
 
-// The editor showed "=1+Source!B1" (the reference at the end of "=1+"), then
-// the sheet was renamed to "Data" or deleted before the editor was redrawn.
-const text = "=1+";
-const slot = 3;
-const shown = "Source!B1";
+const draft = (
+  text: string,
+  at: number,
+  token: string,
+  missing = false,
+): DraftInput => ({
+  text,
+  reference: { at, text: token, missing },
+});
+const shown = draft("=1+", 3, "Source!B1");
+const renamed = draft("=1+", 3, "Data!B1");
+const missing = draft("=1+", 3, "#REF!", true);
+const caret = (position: number) => ({ start: position, end: position });
 
 describe("rebaseEditorInput", () => {
-  test("moves input after the reference onto the rebuilt reference", () => {
-    expect(
-      rebaseEditorInput(text, slot, shown, "Data!B1", "=1+Source!B1*2", 14),
-    ).toEqual({ text: "=1+Data!B1*2", caret: 12 });
+  test("uses the shown reference even after the model is already synchronized", () => {
+    const result = rebaseEditorInput(
+      shown,
+      renamed,
+      "=1+Source!B1*2",
+      caret(14),
+    );
+    expect(result.input).toEqual({ text: "=1+Data!B1*2", reference: null });
+    expect(result.selection).toEqual(caret(12));
   });
 
-  test("keeps input before the reference where it was", () => {
-    expect(
-      rebaseEditorInput(text, slot, shown, "Data!B1", "=10+Source!B1", 3),
-    ).toEqual({ text: "=10+Data!B1", caret: 3 });
+  test("preserves edits before the token and the selection in UTF-16 offsets", () => {
+    const result = rebaseEditorInput(
+      shown,
+      renamed,
+      "=😀1+Source!B1",
+      caret(3),
+      caret(1),
+    );
+    expect(result.input.text).toBe("=😀1+Data!B1");
+    expect(result.selection).toEqual(caret(3));
   });
 
-  test("keeps the text around a reference in the middle of the formula", () => {
-    expect(
-      rebaseEditorInput(
-        "=SUM(,C1)",
-        5,
-        shown,
-        "Data!B1",
-        "=SUM(Source!B1:B2,C1)",
-        17,
-      ),
-    ).toEqual({ text: "=SUM(Data!B1:B2,C1)", caret: 15 });
+  test("keeps editing a live reference as literal text", () => {
+    const result = rebaseEditorInput(shown, renamed, "=1+Sour", caret(7));
+    expect(result.input).toEqual({ text: "=1+Sour", reference: null });
   });
 
-  test("drops a deleted reference and keeps the input", () => {
-    expect(
-      rebaseEditorInput(text, slot, shown, "", "=1+Source!B1*2", 14),
-    ).toEqual({ text: "=1+*2", caret: 5 });
+  test("preserves input after a deleted reference without repairing it", () => {
+    const result = rebaseEditorInput(
+      shown,
+      missing,
+      "=1+Source!B1)",
+      caret(13),
+    );
+    expect(result.input).toEqual(draft("=1+)", 3, "#REF!", true));
+    expect(displayDraft(result.input)).toBe("=1+#REF!)");
+    expect(result.selection).toEqual(caret(9));
   });
 
-  test("keeps an input that changed the reference itself as typed", () => {
+  test("moves the missing position after an edit before it", () => {
+    const result = rebaseEditorInput(missing, missing, "=10+#REF!", caret(3));
+    expect(result.input).toEqual(draft("=10+", 4, "#REF!", true));
+  });
+
+  test("accepts a whole-placeholder replacement or deletion", () => {
+    const selection = { start: 3, end: 8 };
     expect(
-      rebaseEditorInput(text, slot, shown, "Data!B1", "=1+Sour", 7),
-    ).toEqual({ text: "=1+Sour", caret: 7 });
+      rebaseEditorInput(missing, missing, "=1+5", caret(4), selection).input,
+    ).toEqual({ text: "=1+5", reference: null });
+    expect(
+      rebaseEditorInput(missing, missing, "=1+", caret(3), selection).input,
+    ).toEqual({ text: "=1+", reference: null });
+  });
+
+  test("restores the placeholder after a partial edit", () => {
+    const result = rebaseEditorInput(missing, missing, "=1+#REF", caret(7));
+    expect(result).toEqual({ input: missing, selection: { start: 3, end: 8 } });
+  });
+
+  test("uses pre-input selection to distinguish identical text", () => {
+    const original = draft("=SUM(A1:)", 5, "A1");
+    const updated = draft("=SUM(A1:)", 5, "A2");
+    const result = rebaseEditorInput(
+      original,
+      updated,
+      "=SUM(A1A1A1:)",
+      caret(7),
+      caret(5),
+    );
+    expect(result.input.text).toBe("=SUM(A1A2A1:)");
   });
 });

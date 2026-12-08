@@ -42,6 +42,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
 } from "react";
@@ -55,8 +56,14 @@ import { Alert } from "../Modal";
 import { useModalState } from "../Modal/useModalState";
 import { errorMessage } from "../util";
 import { useMenuPosition } from "../utils/useMenuPosition";
-import type { WorkbookState } from "../workbookState";
-import { rebaseEditorInput } from "./rebaseInput";
+import type { EditingCell, WorkbookState } from "../workbookState";
+import {
+  type DraftInput,
+  displayDraft,
+  mapSelection,
+  rebaseEditorInput,
+  type TextSelection,
+} from "./rebaseInput";
 import useKeyDown from "./useKeyDown";
 import getFormulaHTML from "./util";
 import "./editor.css";
@@ -87,6 +94,52 @@ interface EditorOptions {
   canEdit: boolean;
 }
 
+type RenderedDraft = { cell: EditingCell; input: DraftInput };
+
+function readSelection(textarea: HTMLTextAreaElement): TextSelection {
+  return { start: textarea.selectionStart, end: textarea.selectionEnd };
+}
+
+function writeDraft(
+  textarea: HTMLTextAreaElement,
+  draft: RenderedDraft,
+  previous: RenderedDraft | null,
+) {
+  const value = displayDraft(draft.input);
+  const token = draft.input.reference;
+  const old = previous?.cell === draft.cell ? previous.input : null;
+  const oldToken = old?.reference;
+  const newlyMissing = token?.missing && !oldToken?.missing;
+  const selection = readSelection(textarea);
+  // Set the live value on a new draft even when React's defaultValue already
+  // matches. An untouched textarea can otherwise reset its caret on focus.
+  if (!old || textarea.value !== value) {
+    textarea.value = value;
+    if (
+      oldToken &&
+      token &&
+      oldToken.at === token.at &&
+      old?.text === draft.input.text
+    ) {
+      const mapped = mapSelection(
+        selection,
+        token.at,
+        oldToken.text.length,
+        token.text.length,
+      );
+      textarea.setSelectionRange(mapped.start, mapped.end);
+    } else if (!old && !token) {
+      textarea.setSelectionRange(draft.cell.cursorStart, draft.cell.cursorEnd);
+    } else {
+      const caret = token ? token.at + token.text.length : value.length;
+      textarea.setSelectionRange(caret, caret);
+    }
+  }
+  if (newlyMissing) {
+    textarea.setSelectionRange(token.at, token.at + token.text.length);
+  }
+}
+
 const Editor = (options: EditorOptions) => {
   const {
     canEdit,
@@ -99,61 +152,79 @@ const Editor = (options: EditorOptions) => {
   } = options;
 
   const { t } = useTranslation();
-  const [text, setText] = useState(originalText);
   const [cursor, setCursor] = useState(originalText.length);
   const {
     entry: formulaError,
     open: showFormulaError,
     close: closeFormulaError,
   } = useModalState<string>();
-  // Formula helper popup state: the highlighted row in list mode and the text
-  // on which the user dismissed it with Escape. Editing the text shows it
-  // again. The popup itself is rendered via a portal, to escape
-  // `overflow: hidden`.
   const [helperSelected, setHelperSelected] = useState(0);
-  const [helperDismissedText, setHelperDismissedText] = useState<string | null>(
-    null,
-  );
+  const [helperDismissal, setHelperDismissal] = useState<{
+    cell: EditingCell;
+    revision: number;
+  } | null>(null);
 
   const formulaRef = useRef<HTMLDivElement>(null);
   const maskRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const rendered = useRef<RenderedDraft | null>(null);
+  const beforeInput = useRef<TextSelection | undefined>(undefined);
+  const composing = useRef<EditingCell | null>(null);
 
-  useEffect(() => {
-    setText(originalText);
+  const cell = workbookState.getEditingCell();
+  const input = workbookState.getEditingInput();
+  const mtext = cell ? displayDraft(input) : originalText;
+
+  useLayoutEffect(() => {
     const textarea = textareaRef.current;
-    // Only rewrite the textarea (and snap the caret to the end) when the value
-    // changed from the OUTSIDE — a different cell selected, or a new edit
-    // session. While the user types, `originalText` is derived from the same
-    // text being edited and flows back in unchanged, so the DOM value already
-    // matches; rewriting here would yank the caret to the end on every
-    // keystroke (and break clicking in the middle).
-    if (textarea && textarea.value !== originalText) {
-      textarea.value = originalText;
-      // If the value changed because a reference is being inserted at the cursor
-      // (cruise mode: clicking/dragging cells in the grid), keep the caret right
-      // after the inserted reference. Snapping to the end is only correct when
-      // the reference sits at the end of the formula; in the middle it would
-      // strand the caret past the rest of the text.
-      const cell = workbookState.getEditingCell();
-      const referencedStr = cell?.referencedRange?.str;
-      if (cell && (referencedStr || cell.needsReplacementReference)) {
-        const caret = cell.cursorStart + (referencedStr?.length ?? 0);
-        textarea.setSelectionRange(caret, caret);
-        setCursor(caret);
-      } else {
-        setCursor(originalText.length);
+    if (composing.current && composing.current !== cell) {
+      composing.current = null;
+      beforeInput.current = undefined;
+    }
+    if (helperDismissal && helperDismissal.cell !== cell) {
+      setHelperDismissal(null);
+    }
+    if (!textarea || (cell && composing.current === cell)) {
+      return;
+    }
+    if (cell) {
+      const draft = { cell, input };
+      const previous = rendered.current;
+      writeDraft(textarea, draft, previous);
+      rendered.current = draft;
+      if (
+        canEdit &&
+        type === cell.focus &&
+        cell.missingReferenceAt === null &&
+        textarea.ownerDocument.activeElement !== textarea
+      ) {
+        textarea.focus({ preventScroll: true });
+        if (previous?.cell !== cell && !input.reference) {
+          textarea.setSelectionRange(cell.cursorStart, cell.cursorEnd);
+        }
+      }
+    } else {
+      rendered.current = null;
+      if (textarea.value !== originalText) {
+        textarea.value = originalText;
       }
     }
-  }, [originalText, workbookState]);
-
-  const { onKeyDown } = useKeyDown({
-    model,
-    onEditEnd,
-    onTextUpdated,
-    workbookState,
-    textareaRef,
+    setCursor(textarea.selectionStart);
   });
+
+  useLayoutEffect(() => {
+    const textarea = textareaRef.current;
+    if (!textarea) {
+      return;
+    }
+    const recordSelection = () => {
+      if (!composing.current) {
+        beforeInput.current = readSelection(textarea);
+      }
+    };
+    textarea.addEventListener("beforeinput", recordSelection);
+    return () => textarea.removeEventListener("beforeinput", recordSelection);
+  }, []);
 
   useEffect(() => {
     const cell = workbookState.getEditingCell();
@@ -171,68 +242,104 @@ const Editor = (options: EditorOptions) => {
         cell.editorHeight = scrollHeight;
       }
     }
-    if (type === cell.focus && !cell.needsReplacementReference) {
-      textareaRef.current?.focus({ preventScroll: true });
-    }
   });
+
+  const endLostDraft = useCallback(
+    (textarea: HTMLTextAreaElement) => {
+      if (textarea.ownerDocument.activeElement === textarea) {
+        textarea
+          .closest<HTMLElement>(".ic-workbook-container")
+          ?.focus({ preventScroll: true });
+      }
+      onEditEnd();
+    },
+    [onEditEnd],
+  );
 
   const onChange = useCallback(() => {
     const textarea = textareaRef.current;
     const editing = workbookState.getEditingCell();
-    if (!canEdit || !textarea || !editing) {
+    if (!canEdit || !textarea || !editing || composing.current === editing) {
       return;
     }
-    const shownReference = editing.referencedRange?.str ?? "";
+    const previousSelection = beforeInput.current;
+    beforeInput.current = undefined;
+    const shown =
+      rendered.current?.cell === editing ? rendered.current.input : null;
     const cell = workbookState.syncEditingCell(model);
     if (!cell) {
-      // The edited cell is gone: give the focus back to the workbook
-      onEditEnd();
+      endLostDraft(textarea);
       return;
     }
-    const reference = cell.referencedRange?.str ?? "";
-    if (reference !== shownReference) {
-      // A paste, drop or input method can change the text before a host
-      // redraw shows the rebuilt reference
-      const rebased = rebaseEditorInput(
-        cell.text,
-        cell.cursorStart,
-        shownReference,
-        reference,
-        textarea.value,
-        textarea.selectionStart,
-      );
-      textarea.value = rebased.text;
-      textarea.setSelectionRange(rebased.caret, rebased.caret);
+    const current = workbookState.getEditingInput();
+    if (!shown || textarea.value === displayDraft(shown)) {
+      // This includes an input event delivered again after compositionend.
+      writeDraft(textarea, { cell, input: current }, rendered.current);
+      rendered.current = { cell, input: current };
+      setCursor(textarea.selectionStart);
+      onTextUpdated();
+      return;
     }
-    const value = textarea.value;
-    if (value !== cell.text) {
-      cell.needsReplacementReference = false;
+    const rebased = rebaseEditorInput(
+      shown,
+      current,
+      textarea.value,
+      readSelection(textarea),
+      previousSelection,
+    );
+    const value = displayDraft(rebased.input);
+    workbookState.updateEditingText(
+      cell,
+      rebased.input.text,
+      rebased.selection.start,
+      rebased.selection.end,
+      rebased.input.reference?.at ?? null,
+    );
+    if (textarea.value !== value) {
+      textarea.value = value;
     }
-    cell.text = value;
-    cell.referencedRange = null;
-    cell.cursorStart = textarea.selectionStart;
-    cell.cursorEnd = textarea.selectionEnd;
+    textarea.setSelectionRange(rebased.selection.start, rebased.selection.end);
+    rendered.current = { cell, input: rebased.input };
     const styledFormula = getFormulaHTML(model, value);
     if (value === "" && type === "cell") {
       // When we delete the content of a cell we jump to accept mode
       cell.mode = "accept";
     }
-    workbookState.setEditingCell(cell);
-
     workbookState.setActiveRanges(styledFormula.activeRanges);
-    setText(cell.text);
     setCursor(textarea.selectionStart);
-
     onTextUpdated();
+  }, [canEdit, workbookState, model, endLostDraft, onTextUpdated, type]);
 
-    // Should we stop propagations?
-    // event.stopPropagation();
-    // event.preventDefault();
-  }, [canEdit, workbookState, model, onEditEnd, onTextUpdated, type]);
+  const applyUserInput = useCallback(
+    (value: string, selection: TextSelection) => {
+      const textarea = textareaRef.current;
+      if (!textarea) {
+        return;
+      }
+      beforeInput.current = readSelection(textarea);
+      textarea.value = value;
+      textarea.setSelectionRange(selection.start, selection.end);
+      onChange();
+    },
+    [onChange],
+  );
+
+  const { onKeyDown } = useKeyDown({
+    model,
+    onEditEnd,
+    onTextUpdated,
+    workbookState,
+    textareaRef,
+    onUserInput: applyUserInput,
+  });
 
   const onBlur = (event: React.FocusEvent<HTMLTextAreaElement>) => {
     // Disabling the focused textarea can blur it during the DOM commit.
-    if (!canEdit || event.currentTarget.disabled) {
+    if (
+      !canEdit ||
+      event.currentTarget.disabled ||
+      workbookState.getGridClipboardCommand() !== null
+    ) {
       return;
     }
     const cell = workbookState.getEditingCell();
@@ -244,7 +351,7 @@ const Editor = (options: EditorOptions) => {
     // This happens if the blur hasn't been taken care before by
     // onclick or onpointerdown events
     const synced = workbookState.syncEditingCell(model);
-    if (synced?.needsReplacementReference) {
+    if (synced && synced.missingReferenceAt !== null) {
       onTextUpdated();
       return;
     }
@@ -263,10 +370,7 @@ const Editor = (options: EditorOptions) => {
     onEditEnd();
   };
 
-  const cell = workbookState.getEditingCell();
-
   const showEditor = (canEdit && cell !== null) || type === "formula-bar";
-  const mtext = cell ? workbookState.getEditingText() : originalText;
   // In read-only mode the formula is rendered as plain grey text
   const styledFormula = canEdit
     ? getFormulaHTML(model, mtext, cursor).html
@@ -287,9 +391,23 @@ const Editor = (options: EditorOptions) => {
     helperAvailable &&
     cell !== null &&
     cell.focus === type &&
-    text.startsWith("=") &&
-    helperDismissedText !== text;
-  const completion = helperActive ? getCompletion(model, text, cursor) : null;
+    mtext.startsWith("=") &&
+    !(
+      helperDismissal?.cell === cell &&
+      helperDismissal.revision === cell.inputRevision
+    );
+  const missing = input.reference?.missing ? input.reference : null;
+  const atMissingToken =
+    missing &&
+    cursor >= missing.at &&
+    cursor <= missing.at + missing.text.length;
+  const completion = helperActive
+    ? getCompletion(
+        model,
+        atMissingToken ? input.text : mtext,
+        atMissingToken ? missing.at : cursor,
+      )
+    : null;
 
   const showHelper = helperAvailable && completion !== null;
 
@@ -299,7 +417,7 @@ const Editor = (options: EditorOptions) => {
   // biome-ignore lint/correctness/useExhaustiveDependencies: reset on edit/caret
   useEffect(() => {
     setHelperSelected(0);
-  }, [text, cursor]);
+  }, [mtext, cursor]);
 
   // Anchor the popup to the textarea, flipping above / right-aligning it when
   // it would overflow the viewport.
@@ -324,6 +442,7 @@ const Editor = (options: EditorOptions) => {
     );
     textarea.value = result.text;
     textarea.setSelectionRange(result.cursor, result.cursor);
+    beforeInput.current = undefined;
     onChange();
   };
 
@@ -336,8 +455,13 @@ const Editor = (options: EditorOptions) => {
       return false;
     }
     if (event.key === "Escape") {
-      // The text this key acts on, even if a sync just rewrote it
-      setHelperDismissedText(event.currentTarget.value);
+      const activeDraft = workbookState.getEditingCell();
+      if (activeDraft) {
+        setHelperDismissal({
+          cell: activeDraft,
+          revision: activeDraft.inputRevision,
+        });
+      }
       event.preventDefault();
       event.stopPropagation();
       return true;
@@ -420,34 +544,34 @@ const Editor = (options: EditorOptions) => {
             overflow: "hidden",
             alignContent: "baseline",
           }}
-          defaultValue={text}
+          defaultValue={originalText}
           spellCheck="false"
           onKeyDown={(event) => {
             const editing = workbookState.getEditingCell();
-            if (!canEdit || !editing) {
+            if (
+              !canEdit ||
+              !editing ||
+              composing.current === editing ||
+              event.nativeEvent.isComposing
+            ) {
               return;
             }
             try {
-              const previousReference = editing.referencedRange?.str;
               const synced = workbookState.syncEditingCell(model);
               if (!synced) {
                 event.stopPropagation();
                 event.preventDefault();
-                onEditEnd();
+                endLostDraft(event.currentTarget);
                 return;
               }
-              const reference = synced.referencedRange?.str;
-              const referenceChanged = reference !== previousReference;
+              const input = workbookState.getEditingInput();
+              const draft = { cell: synced, input };
+              const textarea = event.currentTarget;
+              const referenceChanged = textarea.value !== displayDraft(input);
+              writeDraft(textarea, draft, rendered.current);
+              rendered.current = draft;
               if (referenceChanged) {
-                // Use the resolved reference even if the host has not redrawn
-                // yet. Browser input methods use the textarea's current value.
-                const textarea = event.currentTarget;
-                const value = workbookState.getEditingText();
-                const caret = synced.cursorStart + (reference?.length ?? 0);
-                textarea.value = value;
-                textarea.setSelectionRange(caret, caret);
-                setText(value);
-                setCursor(caret);
+                setCursor(textarea.selectionStart);
                 onTextUpdated();
               }
               // The helper's completion is computed from the text before a
@@ -469,6 +593,17 @@ const Editor = (options: EditorOptions) => {
           }}
           disabled={!canEdit}
           onChange={onChange}
+          onCompositionStart={(event) => {
+            composing.current = workbookState.getEditingCell();
+            beforeInput.current = readSelection(event.currentTarget);
+          }}
+          onCompositionEnd={() => {
+            const draft = composing.current;
+            composing.current = null;
+            if (draft && workbookState.getEditingCell() === draft) {
+              onChange();
+            }
+          }}
           onBlur={onBlur}
           onPointerDown={(event) => {
             if (!canEdit) {
