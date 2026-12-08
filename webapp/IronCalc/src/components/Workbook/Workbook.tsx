@@ -139,6 +139,10 @@ const Workbook = (
   // Calling `setRedrawId((id) => id + 1);` forces a redraw
   // This is needed because `model` or `workbookState` can change without React being aware of it
   const setRedrawId = useState(0)[1];
+  const refreshWorkbook = useCallback(() => {
+    workbookState.syncEditingCell(model);
+    setRedrawId((id) => id + 1);
+  }, [model, workbookState]);
 
   const {
     entry: dialog,
@@ -164,7 +168,21 @@ const Workbook = (
     if ((previous && previous.model !== model) || !canEdit) {
       clearPendingCut();
     }
-  }, [canEdit, clearPendingCut, model, modalScope]);
+    if (
+      previous &&
+      previous.model !== model &&
+      workbookState.getEditingCell()
+    ) {
+      refreshWorkbook();
+    }
+  }, [
+    canEdit,
+    clearPendingCut,
+    model,
+    modalScope,
+    refreshWorkbook,
+    workbookState,
+  ]);
   // The cut range lives in the state object, so a cut ends with it.
   useLayoutEffect(
     () => () => {
@@ -633,7 +651,7 @@ const Workbook = (
         data = {
           text: await navigator.clipboard.readText(),
           marker: null,
-          htmlMarker: null,
+          table: null,
           copy: null,
         };
       } catch {
@@ -758,9 +776,7 @@ const Workbook = (
   // The one implementation behind the toolbar, the keyboard shortcuts and the
   // host application (through the imperative handle)
   const actions: WorkbookActions = {
-    refresh: () => {
-      setRedrawId((id) => id + 1);
-    },
+    refresh: refreshWorkbook,
     undo: whenEditable(() => replayHistory("undo", true)),
     redo: whenEditable(() => replayHistory("redo", true)),
     // Copy and cut go through the browser's clipboard events handled by the
@@ -972,7 +988,6 @@ const Workbook = (
         cursorStart: initText.length,
         cursorEnd: initText.length,
         focus: "cell",
-        referencedRange: null,
         activeRanges: [],
         mode: "accept",
         editorWidth,
@@ -997,7 +1012,6 @@ const Workbook = (
         text,
         cursorStart: text.length,
         cursorEnd: text.length,
-        referencedRange: null,
         focus: "cell",
         activeRanges: [],
         mode: "edit",
@@ -1151,7 +1165,10 @@ const Workbook = (
       const array = arrayStructure.ArrayChild;
       return [`{${model.getCellContent(sheet, array[0], array[1])}}`, false];
     }
-    return [model.getCellContent(sheet, row, column), true];
+    return [
+      model.getCellContent(sheet, row, column),
+      Boolean(worksheets[sheet]?.instance_id),
+    ];
   };
 
   const [formulaValue, canEditFormula] = getFormulaValue();
@@ -1350,9 +1367,7 @@ const Workbook = (
         <Worksheet
           model={model}
           workbookState={workbookState}
-          refresh={(): void => {
-            setRedrawId((id) => id + 1);
-          }}
+          refresh={refreshWorkbook}
           ref={worksheetRef}
           canEdit={canEdit && canEditFormula}
           actions={actions}
@@ -1389,11 +1404,11 @@ const Workbook = (
             if (!workbookState.getEditingCell()) {
               focusWorkbook();
             }
-            setRedrawId((value) => value + 1);
+            refreshWorkbook();
           }}
           onAddBlankSheet={(): void => {
             model.newSheet();
-            setRedrawId((value) => value + 1);
+            refreshWorkbook();
           }}
           onSheetColorChanged={(color: Color): void => {
             try {
@@ -1407,7 +1422,7 @@ const Workbook = (
           onSheetRenamed={(name: string): void => {
             try {
               model.renameSheet(model.getSelectedSheet(), name);
-              setRedrawId((value) => value + 1);
+              refreshWorkbook();
             } catch (e) {
               // TODO: Show a proper modal dialog
               alert(`${e}`);
@@ -1434,13 +1449,13 @@ const Workbook = (
               return;
             }
             model.deleteSheet(index);
-            setRedrawId((value) => value + 1);
+            refreshWorkbook();
           }}
           onSheetDuplicated={(): void => {
             try {
               const selectedSheet = model.getSelectedSheet();
               model.duplicateSheet(selectedSheet);
-              setRedrawId((value) => value + 1);
+              refreshWorkbook();
             } catch (e) {
               // TODO: Show a proper modal dialog
               alert(`${e}`);
@@ -1453,7 +1468,7 @@ const Workbook = (
           }}
           onMoveSheet={(fromIndex: number, toIndex: number): void => {
             model.moveSheet(fromIndex, toIndex);
-            setRedrawId((value) => value + 1);
+            refreshWorkbook();
           }}
           onOpenSettings={() => {
             openDrawer("settings");

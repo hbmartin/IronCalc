@@ -133,8 +133,8 @@ const Editor = (options: EditorOptions) => {
       // strand the caret past the rest of the text.
       const cell = workbookState.getEditingCell();
       const referencedStr = cell?.referencedRange?.str;
-      if (cell && referencedStr) {
-        const caret = cell.cursorStart + referencedStr.length;
+      if (cell && (referencedStr || cell.needsReplacementReference)) {
+        const caret = cell.cursorStart + (referencedStr?.length ?? 0);
         textarea.setSelectionRange(caret, caret);
         setCursor(caret);
       } else {
@@ -167,18 +167,28 @@ const Editor = (options: EditorOptions) => {
         cell.editorHeight = scrollHeight;
       }
     }
-    if (type === cell.focus) {
+    if (type === cell.focus && !cell.needsReplacementReference) {
       textareaRef.current?.focus({ preventScroll: true });
     }
   });
 
   const onChange = useCallback(() => {
     const textarea = textareaRef.current;
-    const cell = workbookState.getEditingCell();
-    if (!canEdit || !textarea || !cell) {
+    const editing = workbookState.getEditingCell();
+    if (!canEdit || !textarea || !editing) {
+      return;
+    }
+    const previousReference = editing.referencedRange?.str;
+    const cell = workbookState.syncEditingCell(model);
+    if (!cell || previousReference !== cell.referencedRange?.str) {
+      // An input event can arrive before a host redraw updates the textarea.
+      onTextUpdated();
       return;
     }
     const value = textarea.value;
+    if (value !== cell.text) {
+      cell.needsReplacementReference = false;
+    }
     cell.text = value;
     cell.referencedRange = null;
     cell.cursorStart = textarea.selectionStart;
@@ -212,14 +222,16 @@ const Editor = (options: EditorOptions) => {
       // or vice versa, do nothing
       return;
     }
+    // This happens if the blur hasn't been taken care before by
+    // onclick or onpointerdown events
+    const synced = workbookState.syncEditingCell(model);
+    if (synced?.needsReplacementReference) {
+      onTextUpdated();
+      return;
+    }
     if (textareaRef.current) {
       textareaRef.current.value = "";
     }
-
-    // This happens if the blur hasn't been taken care before by
-    // onclick or onpointerdown events
-    // If we are editing a cell finish that, unless its sheet was deleted
-    const synced = workbookState.syncEditingCell(model);
     if (synced) {
       model.setUserInput(
         synced.sheet,
@@ -395,11 +407,41 @@ const Editor = (options: EditorOptions) => {
           defaultValue={text}
           spellCheck="false"
           onKeyDown={(event) => {
-            if (!canEdit || handleHelperKeyDown(event)) {
+            const editing = workbookState.getEditingCell();
+            if (!canEdit || !editing) {
               return;
             }
             try {
-              onKeyDown(event);
+              const previousReference = editing.referencedRange?.str;
+              const synced = workbookState.syncEditingCell(model);
+              if (!synced) {
+                event.stopPropagation();
+                event.preventDefault();
+                onEditEnd();
+                return;
+              }
+              const reference = synced.referencedRange?.str;
+              const referenceChanged = reference !== previousReference;
+              if (referenceChanged) {
+                // Use the resolved reference even if the host has not redrawn
+                // yet. Browser input methods use the textarea's current value.
+                const textarea = event.currentTarget;
+                const value = workbookState.getEditingText();
+                const caret = synced.cursorStart + (reference?.length ?? 0);
+                textarea.value = value;
+                textarea.setSelectionRange(caret, caret);
+                setText(value);
+                setCursor(caret);
+                onTextUpdated();
+              }
+              if (
+                !referenceChanged &&
+                !synced.needsReplacementReference &&
+                handleHelperKeyDown(event)
+              ) {
+                return;
+              }
+              onKeyDown(event, synced);
             } catch (error) {
               // quit editing without modifying the cell
               workbookState.cancelEditingCell(model);
@@ -417,7 +459,7 @@ const Editor = (options: EditorOptions) => {
             // We are either clicking in the same cell we are editing,
             // in which case we just change the mode to edit, or we click
             // in a different editor, in which case we switch the focus
-            const cell = workbookState.getEditingCell();
+            const cell = workbookState.syncEditingCell(model);
             if (cell) {
               // We make sure the mode is edit
               cell.mode = "edit";

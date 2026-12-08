@@ -807,7 +807,6 @@ const Worksheet = forwardRef(
               cursorStart: text.length,
               cursorEnd: text.length,
               focus: "cell",
-              referencedRange: null,
               activeRanges: [],
               mode: "accept",
               editorWidth,
