@@ -113,29 +113,48 @@ export function draftSelection(
       selection = { start: end, end };
     }
   } else if (dom.value !== value) {
+    const tokenEnd = token ? token.at + token.text.length : value.length;
     if (
       oldToken &&
       token &&
-      !oldToken.missing &&
       oldToken.at === token.at &&
       old.text === draft.text
     ) {
-      // A peer renamed or deleted the reference under the caret
-      selection = mapSelection(
-        dom.selection,
-        token.at,
-        oldToken.text.length,
-        token.text.length,
-      );
+      const { start, end } = dom.selection;
+      const onPlaceholder =
+        oldToken.missing &&
+        start <= oldToken.at + oldToken.text.length &&
+        end >= oldToken.at;
+      // A pick that repairs the placeholder the user was on is followed by
+      // the caret. Otherwise the caret stays where it was in the text: a peer
+      // renamed or deleted the reference, or the user was editing elsewhere.
+      selection = onPlaceholder
+        ? { start: tokenEnd, end: tokenEnd }
+        : mapSelection(
+            dom.selection,
+            token.at,
+            oldToken.text.length,
+            token.text.length,
+          );
     } else {
-      // A picked reference, including one that repairs a placeholder, is
-      // followed by the caret
-      const end = token ? token.at + token.text.length : value.length;
-      selection = { start: end, end };
+      // A picked reference is followed by the caret
+      selection = { start: tokenEnd, end: tokenEnd };
     }
   }
-  if (selectNewlyMissing && token?.missing && !oldToken?.missing) {
-    selection = { start: token.at, end: token.at + token.text.length };
+  if (token?.missing && !oldToken?.missing) {
+    const end = token.at + token.text.length;
+    if (selectNewlyMissing) {
+      selection = { start: token.at, end };
+    } else if (
+      selection &&
+      selection.start < end &&
+      selection.end > token.at &&
+      !(selection.start <= token.at && selection.end >= end)
+    ) {
+      // The pending key would land inside the placeholder, which only a full
+      // replacement can change: it goes after it
+      selection = { start: end, end };
+    }
   }
   return selection;
 }
