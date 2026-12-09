@@ -342,11 +342,125 @@ describe("rebaseEditorInput", () => {
     }
   });
 
+  test.each([
+    ["deleteContentBackward", "=SUM(1,B1)", 5, "=SUM(Source!1,B1)", 12],
+    ["deleteContentForward", "=SUM(B,B1)", 6, "=SUM(Source!B,B1)", 13],
+  ])(
+    "replays %s in the unchanged address",
+    (inputType, value, at, text, moved) => {
+      const original = draft("=SUM(,B1)", 5, "B1");
+      expect(
+        rebaseEditorInput(
+          original,
+          picked,
+          value,
+          caret(at),
+          caret(6),
+          inputType,
+        ),
+      ).toEqual({ input: { text, reference: null }, selection: caret(moved) });
+    },
+  );
+
+  test("uses the old caret to distinguish repeated text in a deletion", () => {
+    const original = draft("=SUM(B,B1)", 6, "B1");
+    const current = draft("=SUM(B,B1)", 6, "Source!B1");
+    // The first B belongs to the draft and the second B belongs to the pick.
+    expect(
+      rebaseEditorInput(
+        original,
+        current,
+        "=SUM(B1,B1)",
+        caret(6),
+        caret(6),
+        "deleteContentForward",
+      ),
+    ).toEqual({
+      input: { text: "=SUM(BSource!1,B1)", reference: null },
+      selection: caret(13),
+    });
+  });
+
+  test("recovers a deletion of two UTF-16 code units in an unchanged qualifier", () => {
+    const original = draft("=SUM(,B1)", 5, "'😀'!B1");
+    const current = draft("=SUM(,B1)", 5, "'😀'!B2");
+    expect(
+      rebaseEditorInput(
+        original,
+        current,
+        "=SUM(''!B1,B1)",
+        caret(6),
+        caret(8),
+        "deleteContentBackward",
+      ),
+    ).toEqual({
+      input: { text: "=SUM(''!B2,B1)", reference: null },
+      selection: caret(6),
+    });
+  });
+
+  test.each([
+    ["deleteContentBackward", "=SUM(1,B1)", 6],
+    ["deleteContentForward", "=SUM(1,B1)", 6],
+    ["deleteWordBackward", "=SUM(1,B1)", 5],
+  ])(
+    "keeps the live reference when %s cannot establish the span",
+    (inputType, value, at) => {
+      const original = draft("=SUM(,B1)", 5, "B1");
+      expect(
+        rebaseEditorInput(
+          original,
+          picked,
+          value,
+          caret(at),
+          caret(6),
+          inputType,
+        ),
+      ).toEqual({
+        input: picked,
+        selection: caret(14),
+        restoreLiveReference: true,
+      });
+    },
+  );
+
+  test("keeps the live reference when the recovered deletion covers rewritten text", () => {
+    const current = draft("=SUM(,B1)", 5, "X!B1");
+    expect(
+      rebaseEditorInput(
+        picked,
+        current,
+        "=SUM(B1,B1)",
+        caret(5),
+        caret(12),
+        "deleteContentBackward",
+      ),
+    ).toEqual({
+      input: current,
+      selection: caret(9),
+      restoreLiveReference: true,
+    });
+  });
+
   test("accepts an explicit replacement of the whole redrawn live reference", () => {
     const value = "=1+7";
     expect(
       rebaseEditorInput(shown, renamed, value, caret(4), { start: 3, end: 12 }),
     ).toEqual({ input: { text: value, reference: null }, selection: caret(4) });
+  });
+
+  test("keeps the live anchor if the only text deleted was the repaired placeholder", () => {
+    const repaired = draft("=SUM(,B1)", 5, "C1");
+    expect(
+      rebaseEditorInput(deleted, repaired, "=SUM(,B1)", caret(5), {
+        start: 5,
+        end: 10,
+      }),
+    ).toEqual({
+      input: repaired,
+      selection: caret(7),
+      restoreLiveReference: true,
+    });
   });
 
   test("puts input after a reference that repairs the placeholder it overlapped", () => {

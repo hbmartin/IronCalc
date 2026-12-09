@@ -51,6 +51,40 @@ function changedSpan(before: string, after: string, selection?: TextSelection) {
   return { start, end, inserted: after.slice(start, afterEnd), exact: false };
 }
 
+// A collapsed beforeinput selection records only the caret. The native
+// deletion direction and resulting value can identify the actual span.
+function collapsedDeletionSpan(
+  before: string,
+  after: string,
+  selection: TextSelection,
+  beforeInput: TextSelection | undefined,
+  inputType: string | undefined,
+) {
+  if (
+    !beforeInput ||
+    beforeInput.start !== beforeInput.end ||
+    (inputType !== "deleteContentBackward" &&
+      inputType !== "deleteContentForward")
+  ) {
+    return null;
+  }
+  const length = before.length - after.length;
+  const caret = beforeInput.start;
+  const start = inputType === "deleteContentBackward" ? caret - length : caret;
+  const end = start + length;
+  if (
+    length <= 0 ||
+    start < 0 ||
+    end > before.length ||
+    selection.start !== start ||
+    selection.end !== start ||
+    before.slice(0, start) + before.slice(end) !== after
+  ) {
+    return null;
+  }
+  return { start, end, inserted: "", exact: true };
+}
+
 function inferredEditTouchesReference(
   before: string,
   after: string,
@@ -469,6 +503,7 @@ export function rebaseEditorInput(
   value: string,
   selection: TextSelection,
   beforeInput?: TextSelection,
+  deletionInputType?: string,
 ): RebasedInput {
   const token = current.reference;
   if (!token) {
@@ -480,7 +515,22 @@ export function rebaseEditorInput(
   const oldAt = oldToken?.at ?? token.at;
   const oldLength = oldToken?.text.length ?? 0;
   const oldEnd = oldAt + oldLength;
-  const span = changedSpan(shownValue, value, beforeInput);
+  const redrawn =
+    oldToken !== null &&
+    oldToken.at === token.at &&
+    shown.text === current.text &&
+    oldToken.text !== token.text;
+  const deletion =
+    redrawn && !token.missing
+      ? collapsedDeletionSpan(
+          shownValue,
+          value,
+          selection,
+          beforeInput,
+          deletionInputType,
+        )
+      : null;
+  const span = deletion ?? changedSpan(shownValue, value, beforeInput);
   const { start, end, inserted, exact } = span;
   const before = end <= oldAt && (start < oldAt || oldLength > 0);
   const after = start >= oldEnd;
@@ -488,12 +538,9 @@ export function rebaseEditorInput(
   // Input over more than the reference replaces the selected text whole,
   // even when a pick repaired the placeholder it covers
   const coversMore = coversReference && end - start > oldLength;
-  const redrawn =
-    oldToken !== null &&
-    oldToken.at === token.at &&
-    shown.text === current.text &&
-    oldToken.text !== token.text;
   const repaired = redrawn && oldToken.missing && !token.missing;
+  const deletionOverLiveRewrite =
+    deletion !== null && !repaired && !before && !after;
 
   if (
     redrawn &&
@@ -514,16 +561,21 @@ export function rebaseEditorInput(
   // Use the pending key's selection for input over a redrawn token. A repair
   // also owns the edges of its placeholder, even for a collapsed caret.
   if (
-    redrawn &&
-    exact &&
-    !coversMore &&
-    ((!before && !after && !coversReference) ||
-      (repaired && selectionOnPlaceholder(span, oldAt, oldEnd)))
+    deletionOverLiveRewrite ||
+    (redrawn &&
+      exact &&
+      !coversMore &&
+      ((!before && !after && !coversReference) ||
+        (repaired && selectionOnPlaceholder(span, oldAt, oldEnd))))
   ) {
-    const replayed = replayEdit(shown, current, span, inserted, selection);
-    if (replayed) {
-      return replayed;
-    }
+    return replayEdit(
+      shown,
+      current,
+      span,
+      inserted,
+      selection,
+      deletionOverLiveRewrite,
+    );
   }
 
   if (!before && !after) {
@@ -568,31 +620,43 @@ function replayEdit(
   span: TextSelection,
   inserted: string,
   after: TextSelection,
-): RebasedInput | null {
+  keepRewrittenText: boolean,
+): RebasedInput {
+  const shownValue = displayDraft(shown);
   const moved = draftSelection(
     current,
     shown,
     {
-      value: displayDraft(shown),
+      value: shownValue,
       selection: { ...span, direction: "none" },
       focused: true,
     },
     span,
     false,
   );
-  if (!moved) {
-    return null;
-  }
-  if (moved.retry) {
+  const currentValue = displayDraft(current);
+  if (
+    !moved ||
+    moved.retry ||
+    (keepRewrittenText &&
+      shownValue.slice(span.start, span.end) !==
+        currentValue.slice(moved.start, moved.end))
+  ) {
     // A retry selection is near the user's place, but input that went
     // nowhere continues after the reference
     const token = current.reference;
     return restoreLiveReference(
       current,
-      token ? token.at + token.text.length : moved.start,
+      token ? token.at + token.text.length : (moved?.start ?? span.start),
     );
   }
-  const currentValue = displayDraft(current);
+  if (
+    !current.reference?.missing &&
+    inserted === "" &&
+    moved.start === moved.end
+  ) {
+    return restoreLiveReference(current, moved.start);
+  }
   const value =
     currentValue.slice(0, moved.start) +
     inserted +

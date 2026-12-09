@@ -38,6 +38,7 @@
 
 import type { Model } from "@ironcalc/wasm";
 import {
+  type ChangeEvent,
   type CSSProperties,
   type KeyboardEvent as ReactKeyboardEvent,
   useCallback,
@@ -101,6 +102,15 @@ interface EditorOptions {
 }
 
 type RenderedDraft = { cell: EditingCell; input: DraftInput };
+
+interface BeforeEditorInput {
+  selection: TextSelection;
+  deletion?: {
+    cell: EditingCell;
+    value: string;
+    inputType: string;
+  };
+}
 
 function readSelection(textarea: HTMLTextAreaElement): EditorSelection {
   return {
@@ -210,7 +220,7 @@ const Editor = (options: EditorOptions) => {
   const maskRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const rendered = useRef<RenderedDraft | null>(null);
-  const beforeInput = useRef<TextSelection | undefined>(undefined);
+  const beforeInput = useRef<BeforeEditorInput | undefined>(undefined);
   const composing = useRef<EditingCell | null>(null);
   const deferredNativeInput = useRef<EditingCell | null>(null);
 
@@ -267,14 +277,23 @@ const Editor = (options: EditorOptions) => {
     if (!textarea) {
       return;
     }
-    const recordSelection = () => {
+    const recordSelection = ({ inputType }: InputEvent) => {
       if (!composing.current) {
-        beforeInput.current = readSelection(textarea);
+        const selection = readSelection(textarea);
+        const cell = workbookState.getEditingCell();
+        const deletion =
+          cell &&
+          selection.start === selection.end &&
+          (inputType === "deleteContentBackward" ||
+            inputType === "deleteContentForward")
+            ? { cell, value: textarea.value, inputType }
+            : undefined;
+        beforeInput.current = { selection, deletion };
       }
     };
     textarea.addEventListener("beforeinput", recordSelection);
     return () => textarea.removeEventListener("beforeinput", recordSelection);
-  }, []);
+  }, [workbookState]);
 
   useEffect(() => {
     const cell = workbookState.getEditingCell();
@@ -306,72 +325,87 @@ const Editor = (options: EditorOptions) => {
     [onEditEnd],
   );
 
-  const onChange = useCallback(() => {
-    const textarea = textareaRef.current;
-    const editing = workbookState.getEditingCell();
-    if (!canEdit || !textarea || !editing || composing.current === editing) {
-      return;
-    }
-    deferredNativeInput.current = null;
-    const previousSelection = beforeInput.current;
-    beforeInput.current = undefined;
-    const shown =
-      rendered.current?.cell === editing ? rendered.current.input : null;
-    const cell = workbookState.syncEditingCell(model);
-    if (!cell) {
-      endLostDraft(textarea);
-      return;
-    }
-    const current = workbookState.getEditingInput();
-    // The formula bar starts a draft on pointerdown without drawing it. Until
-    // this editor draws the draft, its textarea still shows the draft's text.
-    const base = shown ?? current;
-    if (textarea.value === displayDraft(base)) {
-      // This includes an input event delivered again after compositionend.
-      writeDraft(textarea, { cell, input: current }, rendered.current);
-      rendered.current = { cell, input: current };
+  const onChange = useCallback(
+    (event?: ChangeEvent<HTMLTextAreaElement>) => {
+      const textarea = textareaRef.current;
+      const editing = workbookState.getEditingCell();
+      if (!canEdit || !textarea || !editing || composing.current === editing) {
+        return;
+      }
+      deferredNativeInput.current = null;
+      const previousInput = beforeInput.current;
+      beforeInput.current = undefined;
+      const shown =
+        rendered.current?.cell === editing ? rendered.current.input : null;
+      const cell = workbookState.syncEditingCell(model);
+      if (!cell) {
+        endLostDraft(textarea);
+        return;
+      }
+      const current = workbookState.getEditingInput();
+      // The formula bar starts a draft on pointerdown without drawing it. Until
+      // this editor draws the draft, its textarea still shows the draft's text.
+      const base = shown ?? current;
+      const shownValue = displayDraft(base);
+      if (textarea.value === shownValue) {
+        // This includes an input event delivered again after compositionend.
+        writeDraft(textarea, { cell, input: current }, rendered.current);
+        rendered.current = { cell, input: current };
+        setCursor(textarea.selectionStart);
+        onTextUpdated();
+        return;
+      }
+      // Read before the value is written back, which resets the direction
+      const selection = readSelection(textarea);
+      const deletion = previousInput?.deletion;
+      const nativeEvent = event?.nativeEvent;
+      const deletionInputType =
+        deletion?.cell === cell &&
+        deletion.value === shownValue &&
+        nativeEvent?.type === "input" &&
+        "inputType" in nativeEvent &&
+        nativeEvent.inputType === deletion.inputType
+          ? deletion.inputType
+          : undefined;
+      const rebased = rebaseEditorInput(
+        base,
+        current,
+        textarea.value,
+        selection,
+        previousInput?.selection,
+        deletionInputType,
+      );
+      const value = displayDraft(rebased.input);
+      if (!rebased.restoreLiveReference) {
+        workbookState.updateEditingText(
+          cell,
+          rebased.input.text,
+          rebased.selection.start,
+          rebased.selection.end,
+          rebased.input.reference?.at ?? null,
+        );
+      }
+      if (textarea.value !== value) {
+        textarea.value = value;
+      }
+      const { start, end } = rebased.selection;
+      textarea.setSelectionRange(
+        start,
+        end,
+        start === end ? "none" : selection.direction,
+      );
+      rendered.current = { cell, input: rebased.input };
+      const styledFormula = getFormulaHTML(model, value);
+      if (value === "" && type === "cell") {
+        // When we delete the content of a cell we jump to accept mode
+        cell.mode = "accept";
+      }
+      workbookState.setActiveRanges(styledFormula.activeRanges);
       setCursor(textarea.selectionStart);
       onTextUpdated();
-      return;
-    }
-    // Read before the value is written back, which resets the direction
-    const selection = readSelection(textarea);
-    const rebased = rebaseEditorInput(
-      base,
-      current,
-      textarea.value,
-      selection,
-      previousSelection,
-    );
-    const value = displayDraft(rebased.input);
-    if (!rebased.restoreLiveReference) {
-      workbookState.updateEditingText(
-        cell,
-        rebased.input.text,
-        rebased.selection.start,
-        rebased.selection.end,
-        rebased.input.reference?.at ?? null,
-      );
-    }
-    if (textarea.value !== value) {
-      textarea.value = value;
-    }
-    const { start, end } = rebased.selection;
-    textarea.setSelectionRange(
-      start,
-      end,
-      start === end ? "none" : selection.direction,
-    );
-    rendered.current = { cell, input: rebased.input };
-    const styledFormula = getFormulaHTML(model, value);
-    if (value === "" && type === "cell") {
-      // When we delete the content of a cell we jump to accept mode
-      cell.mode = "accept";
-    }
-    workbookState.setActiveRanges(styledFormula.activeRanges);
-    setCursor(textarea.selectionStart);
-    onTextUpdated();
-  }, [canEdit, workbookState, model, endLostDraft, onTextUpdated, type]);
+    },
+    [canEdit, workbookState, model, endLostDraft, onTextUpdated, type],
+  );
 
   const applyUserInput = useCallback(
     (
@@ -383,7 +417,7 @@ const Editor = (options: EditorOptions) => {
       if (!textarea) {
         return;
       }
-      beforeInput.current = readSelection(textarea);
+      beforeInput.current = { selection: readSelection(textarea) };
       textarea.value = value;
       const { start, end } = selection;
       // onChange keeps the direction it reads back, e.g. of a backward
@@ -409,6 +443,7 @@ const Editor = (options: EditorOptions) => {
 
   const onBlur = (event: React.FocusEvent<HTMLTextAreaElement>) => {
     deferredNativeInput.current = null;
+    beforeInput.current = undefined;
     // Disabling the focused textarea can blur it during the DOM commit.
     if (
       !canEdit ||
@@ -644,7 +679,12 @@ const Editor = (options: EditorOptions) => {
               const draft = { cell: synced, input };
               const textarea = event.currentTarget;
               const referenceChanged = textarea.value !== displayDraft(input);
-              const { key, altKey, ctrlKey, metaKey } = event;
+              const { key, altKey, ctrlKey, metaKey, shiftKey } = event;
+              const selectAll =
+                key.toLowerCase() === "a" &&
+                ctrlKey !== metaKey &&
+                !altKey &&
+                !shiftKey;
               const previous = rendered.current;
               const shown = previous?.cell === synced ? previous.input : null;
               const oldReference = shown?.reference;
@@ -675,7 +715,11 @@ const Editor = (options: EditorOptions) => {
                     key === "Delete",
                   );
                 }
-                if (deletionCaret === null && !keyActsOnRedraw(event)) {
+                if (
+                  deletionCaret === null &&
+                  !selectAll &&
+                  !keyActsOnRedraw(event)
+                ) {
                   // Only the browser knows what other keys delete, e.g. a
                   // word, Ctrl+H on macOS or an Android keyboard's key, and
                   // a character in a rewritten part of the reference has no
@@ -693,7 +737,10 @@ const Editor = (options: EditorOptions) => {
               const editsInHandler =
                 key === "F4" || (key === "Enter" && altKey);
               const deferAmbiguous =
-                !blocked && !editsInHandler && !navigationKeys.has(key);
+                !blocked &&
+                !editsInHandler &&
+                !selectAll &&
+                !navigationKeys.has(key);
               const selection = writeDraft(textarea, draft, previous, {
                 selectNewlyMissing: blocked,
                 deferAmbiguous,
@@ -742,7 +789,9 @@ const Editor = (options: EditorOptions) => {
           onChange={onChange}
           onCompositionStart={(event) => {
             composing.current = workbookState.getEditingCell();
-            beforeInput.current = readSelection(event.currentTarget);
+            beforeInput.current = {
+              selection: readSelection(event.currentTarget),
+            };
           }}
           onCompositionEnd={() => {
             const draft = composing.current;
