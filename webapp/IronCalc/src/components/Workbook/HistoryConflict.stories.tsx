@@ -2601,8 +2601,10 @@ async function formulaBarAtArgument(
   model.setUserInput(1, 1, 2, "2");
   model.setSelectedSheet(0);
   await mount(renderTestWorkbook(model, actions, state));
-  const container = workbookContainer(canvasElement);
-  const editor = formulaBarEditor(container);
+  const { container, editor } = await waitFor(() => {
+    const container = workbookContainer(canvasElement);
+    return { container, editor: formulaBarEditor(container) };
+  });
   fireEvent.pointerDown(editor);
   editor.focus();
   editor.setSelectionRange(5, 5);
@@ -2953,6 +2955,16 @@ function deleteNativeCharacter(editor: HTMLTextAreaElement, forward: boolean) {
   editor.dispatchEvent(new InputEvent("input", input));
 }
 
+async function pressMacDeletion(editor: HTMLTextAreaElement, forward: boolean) {
+  // user-event has no macOS text bindings. Simulate the browser's native edit
+  // after the shortcut's keydown so it uses the selection left by the editor.
+  const chord = { key: forward ? "d" : "h", ctrlKey: true };
+  if (await fireEvent.keyDown(editor, chord)) {
+    deleteNativeCharacter(editor, forward);
+  }
+  await fireEvent.keyUp(editor, chord);
+}
+
 // The formula bar shows the reference repaired by a peer's sheet deletion as
 // "=SUM(#REF!,B1)", with the caret on the placeholder
 async function formulaBarOnDeletedReference(
@@ -2969,14 +2981,14 @@ async function formulaBarOnDeletedReference(
 
 function deleteDuringReferencePick(
   key: "Backspace" | "Delete",
-  change: "repair" | "qualify",
+  change: "repair" | "qualify" | "repair-selection",
 ): Story {
   return {
     args: { direction: "undo" },
     globals: { locale: "en-US" },
     play: async ({ mount, canvasElement }) => {
-      const repairing = change === "repair";
-      const { state, editor } = repairing
+      const repairing = change !== "qualify";
+      const { model, actions, state, editor } = repairing
         ? await formulaBarOnDeletedReference(mount, canvasElement)
         : await formulaBarWithPickedReference(
             mount,
@@ -2987,6 +2999,8 @@ function deleteDuringReferencePick(
       const shown = repairing ? "=SUM(#REF!,B1)" : "=SUM(B1,B1)";
       if (!repairing) {
         editor.setSelectionRange(5, 5);
+      } else if (change === "repair-selection") {
+        editor.setSelectionRange(5, 10);
       }
       const staged = repairing
         ? pickAtKeydown(editor, state, 0, 3)
@@ -2997,6 +3011,12 @@ function deleteDuringReferencePick(
         // The character was on the placeholder, which the pick replaced
         await expect(editor).toHaveValue("=SUM(C1,B1)");
         await expect(state.getEditingCell()?.referencedRange?.str).toBe("C1");
+        if (change === "repair-selection") {
+          editAsPeer(model, (peer) => peer.insertRows(0, 1, 1));
+          actions.current?.refresh();
+          await waitFor(() => expect(editor).toHaveValue("=SUM(C2,B1)"));
+          await expect(state.getEditingCell()?.referencedRange?.str).toBe("C2");
+        }
       } else {
         // The "B" the user saw is still the first character of the address
         await expect(editor).toHaveValue("=SUM(Source!1,B1)");
@@ -3019,6 +3039,12 @@ export const DeleteKeepsJustRepairedReference = deleteDuringReferencePick(
   "repair",
 );
 
+export const BackspaceKeepsReferenceAfterSelectedRepair =
+  deleteDuringReferencePick("Backspace", "repair-selection");
+
+export const DeleteKeepsReferenceAfterSelectedRepair =
+  deleteDuringReferencePick("Delete", "repair-selection");
+
 export const DeleteActsOnAddressAfterAddedQualifier = deleteDuringReferencePick(
   "Delete",
   "qualify",
@@ -3033,17 +3059,80 @@ export const CtrlHKeepsJustRepairedReference: Story = {
       canvasElement,
     );
     const staged = pickAtKeydown(editor, state, 0, 3);
-    // user-event has no macOS text bindings: delete as Ctrl+H does natively
-    const chord = { key: "h", ctrlKey: true };
-    if (await fireEvent.keyDown(editor, chord)) {
-      deleteNativeCharacter(editor, false);
-    }
-    await fireEvent.keyUp(editor, chord);
+    await pressMacDeletion(editor, false);
     await expect(staged.valueAtKeydown).toBe("=SUM(#REF!,B1)");
     await expect(editor).toHaveValue("=SUM(C1,B1)");
     await expect(state.getEditingCell()?.referencedRange?.str).toBe("C1");
   },
 };
+
+function macDeletionAfterAddedQualifier(forward: boolean): Story {
+  return {
+    args: { direction: "undo" },
+    globals: { locale: "en-US" },
+    play: async ({ mount, canvasElement }) => {
+      const { state, editor } = await formulaBarWithPickedReference(
+        mount,
+        canvasElement,
+        "Source",
+        0,
+      );
+      editor.setSelectionRange(6, 6);
+      const staged = pickAtKeydown(editor, state, 1, 2);
+      await pressMacDeletion(editor, forward);
+      await expect(staged.valueAtKeydown).toBe("=SUM(B1,B1)");
+      const expected = forward ? "=SUM(Source!B,B1)" : "=SUM(Source!1,B1)";
+      await expect(editor).toHaveValue(expected);
+      await expect(state.getEditingText()).toBe(expected);
+    },
+  };
+}
+
+export const CtrlHDeletesAddressAfterAddedQualifier =
+  macDeletionAfterAddedQualifier(false);
+
+export const CtrlDDeletesAddressAfterAddedQualifier =
+  macDeletionAfterAddedQualifier(true);
+
+function selectAllDuringReferenceRedraw(firstPick: boolean): Story {
+  return {
+    args: { direction: "undo" },
+    globals: { locale: "en-US" },
+    play: async ({ mount, canvasElement }) => {
+      const { model, state, editor } = firstPick
+        ? await formulaBarAtArgument(mount, canvasElement)
+        : await formulaBarWithPickedReference(mount, canvasElement);
+      const shown = firstPick ? "=SUM(,B1)" : "=SUM(Source!B1,B1)";
+      const redrawn = firstPick ? "=SUM(B1,B1)" : "=SUM(New!B1,B1)";
+      await expect(editor).toHaveValue(shown);
+      if (firstPick) {
+        pickAtKeydown(editor, state, 0, 2);
+      } else {
+        editor.setSelectionRange(6, 8);
+        editAsPeer(model, (peer) => peer.renameSheet(1, "New"));
+      }
+      const chord = { key: "a", metaKey: firstPick, ctrlKey: !firstPick };
+      if (await fireEvent.keyDown(editor, chord)) {
+        editor.select();
+      }
+      await fireEvent.keyUp(editor, chord);
+      await expect(editor).toHaveValue(redrawn);
+      await expect([editor.selectionStart, editor.selectionEnd]).toEqual([
+        0,
+        redrawn.length,
+      ]);
+      await userEvent.keyboard("7");
+      await expect(editor).toHaveValue("7");
+      await expect(state.getEditingText()).toBe("7");
+    },
+  };
+}
+
+export const CommandASelectsAllDuringFirstPick =
+  selectAllDuringReferenceRedraw(true);
+
+export const CtrlASelectsAllDuringQualifierRewrite =
+  selectAllDuringReferenceRedraw(false);
 
 export const BackspaceDuringFirstPickDeletesShownText: Story = {
   args: { direction: "undo" },
