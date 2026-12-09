@@ -52,7 +52,7 @@ describe("rebaseEditorInput", () => {
   });
 
   test("keeps editing a live reference as literal text", () => {
-    const result = rebaseEditorInput(shown, renamed, "=1+Sour", caret(7));
+    const result = rebaseEditorInput(shown, shown, "=1+Sour", caret(7));
     expect(result.input).toEqual({ text: "=1+Sour", reference: null });
   });
 
@@ -224,15 +224,74 @@ describe("rebaseEditorInput", () => {
       input: { text: "=SUM(X!B1+B1)", reference: null },
       selection: caret(10),
     });
+  });
+
+  test.each([
+    ["S!B1", "Destination!B1"],
+    ["Source!B1", "X!B1"],
+    ["S!A1:B1", "'😀 ! O''Brien'!A1:B1"],
+  ])("keeps the edit in the address when %s becomes %s", (oldRef, newRef) => {
+    const before = draft("=SUM(,B1)", 5, oldRef);
+    const current = draft("=SUM(,B1)", 5, newRef);
+    const end = 5 + oldRef.length;
+    const oldValue = displayDraft(before);
+    const value = `${oldValue.slice(0, end - 1)}2${oldValue.slice(end)}`;
+    expect(
+      rebaseEditorInput(before, current, value, caret(end), {
+        start: end - 1,
+        end,
+      }),
+    ).toEqual({
+      input: { text: `=SUM(${newRef.slice(0, -1)}2,B1)`, reference: null },
+      selection: caret(5 + newRef.length),
+    });
+  });
+
+  test("restores a live reference when the selected part was rewritten", () => {
     expect(
       rebaseEditorInput(shown, renamed, "=1+Sour", caret(7), {
         start: 7,
         end: 12,
       }),
     ).toEqual({
-      input: { text: "=1+Data", reference: null },
-      selection: caret(7),
+      input: renamed,
+      selection: caret(10),
+      restoreLiveReference: true,
     });
+    const moved = draft("=SUM(,B1)", 5, "Source!AA2");
+    expect(
+      rebaseEditorInput(picked, moved, "=SUM(Source!B3,B1)", caret(14), {
+        start: 13,
+        end: 14,
+      }),
+    ).toEqual({
+      input: moved,
+      selection: caret(15),
+      restoreLiveReference: true,
+    });
+  });
+
+  test("restores a redrawn live reference when the text diff could overlap it", () => {
+    const current = draft("=SUM(,B1)", 5, "X!B1");
+    for (const [value, offset] of [
+      ["=SUM(Source!+B1)", 13],
+      ["=SUM(7,B1)", 6],
+      // A repeated digit can diff as an insertion after the old reference.
+      ["=SUM(Source!B11,B1)", 14],
+    ] as const) {
+      expect(rebaseEditorInput(picked, current, value, caret(offset))).toEqual({
+        input: current,
+        selection: caret(9),
+        restoreLiveReference: true,
+      });
+    }
+  });
+
+  test("accepts an explicit replacement of the whole redrawn live reference", () => {
+    const value = "=1+7";
+    expect(
+      rebaseEditorInput(shown, renamed, value, caret(4), { start: 3, end: 12 }),
+    ).toEqual({ input: { text: value, reference: null }, selection: caret(4) });
   });
 
   test("puts input after a reference that repairs the placeholder it overlapped", () => {
@@ -246,6 +305,26 @@ describe("rebaseEditorInput", () => {
       selection: caret(15),
     });
   });
+
+  test.each([
+    [5, 5, "=SUM(-1#REF!,B1)"],
+    [10, 10, "=SUM(#REF!-1,B1)"],
+    [5, 10, "=SUM(-1,B1)"],
+  ])(
+    "replays input at selection %i–%i after the repaired reference",
+    (start, end, value) => {
+      const repaired = draft("=SUM(,B1)", 5, "C1");
+      expect(
+        rebaseEditorInput(deleted, repaired, value, caret(start + 2), {
+          start,
+          end,
+        }),
+      ).toEqual({
+        input: { text: "=SUM(C1-1,B1)", reference: null },
+        selection: caret(9),
+      });
+    },
+  );
 });
 
 describe("draftSelection", () => {
@@ -342,6 +421,19 @@ describe("draftSelection", () => {
         true,
       ),
     ).toEqual(selection(9, 12, "backward"));
+  });
+
+  test("keeps a backward selection on the row digit through a longer rename", () => {
+    const original = sum("S!B1");
+    expect(
+      draftSelection(
+        sum("Destination!B1"),
+        original,
+        dom(displayDraft(original), 8, 9, true, "backward"),
+        stored,
+        false,
+      ),
+    ).toEqual(selection(18, 19, "backward"));
   });
 
   test("keeps the caret after a deleted reference for a pending key", () => {
