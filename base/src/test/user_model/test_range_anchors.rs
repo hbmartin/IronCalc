@@ -292,3 +292,47 @@ fn failed_edits_leave_anchors_in_place() {
     assert!(model.move_rows_action(0, 1, 1, -1).is_err());
     assert_eq!(model.get_range_anchor(cell), at(0, (5, 5), (5, 5)));
 }
+
+#[test]
+fn insert_pushes_anchors_off_the_sheet() {
+    // The empty edge cells don't stop the inserts
+    let mut model = new_empty_user_model();
+    let last_row = model
+        .create_range_anchor(0, LAST_ROW, 1, LAST_ROW, 1)
+        .unwrap();
+    let rows = model
+        .create_range_anchor(0, LAST_ROW - 1, 2, LAST_ROW, 2)
+        .unwrap();
+    let last_column = model
+        .create_range_anchor(0, 1, LAST_COLUMN, 1, LAST_COLUMN)
+        .unwrap();
+    let columns = model
+        .create_range_anchor(0, 2, LAST_COLUMN - 1, 2, LAST_COLUMN)
+        .unwrap();
+
+    model.insert_rows(0, 1, 1).unwrap();
+    assert_eq!(model.get_range_anchor(last_row), None);
+    assert_eq!(
+        model.get_range_anchor(rows),
+        at(0, (LAST_ROW, 2), (LAST_ROW, 2))
+    );
+    model.insert_columns(0, 1, 1).unwrap();
+    assert_eq!(model.get_range_anchor(last_column), None);
+    // Its row moved down with the inserted row
+    assert_eq!(
+        model.get_range_anchor(columns),
+        at(0, (3, LAST_COLUMN), (3, LAST_COLUMN))
+    );
+
+    // The same when another user inserts
+    let mut peer = peer_of(&model);
+    model.flush_send_queue();
+    let cell = model
+        .create_range_anchor(0, LAST_ROW, 3, LAST_ROW, 3)
+        .unwrap();
+    peer.insert_rows(0, 2, 1).unwrap();
+    model
+        .apply_external_diffs(&peer.flush_send_queue())
+        .unwrap();
+    assert_eq!(model.get_range_anchor(cell), None);
+}
