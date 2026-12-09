@@ -64,6 +64,7 @@ import {
   type EditorSelection,
   missingTokenAt,
   rebaseEditorInput,
+  redrawKeepsDeletion,
   sameSelection,
   type TextSelection,
 } from "./rebaseInput";
@@ -642,19 +643,31 @@ const Editor = (options: EditorOptions) => {
               const referenceChanged = textarea.value !== displayDraft(input);
               const { key, altKey } = event;
               const previous = rendered.current;
-              const oldReference =
-                previous?.cell === synced ? previous.input.reference : null;
+              const shown = previous?.cell === synced ? previous.input : null;
+              const oldReference = shown?.reference;
               if (
                 (key === "Backspace" || key === "Delete") &&
                 textarea.selectionStart === textarea.selectionEnd &&
+                shown &&
                 oldReference &&
                 input.reference &&
                 !input.reference.missing &&
                 oldReference.at === input.reference.at &&
-                oldReference.text !== input.reference.text
+                oldReference.text !== input.reference.text &&
+                (event.altKey ||
+                  event.ctrlKey ||
+                  event.metaKey ||
+                  !redrawKeepsDeletion(
+                    input,
+                    shown,
+                    textarea.selectionStart,
+                    key === "Delete",
+                  ))
               ) {
-                // The browser decides which text a collapsed deletion removes.
-                // Rebase that deletion against the text it actually acted on.
+                // Only the browser knows which text a modified deletion removes,
+                // e.g. a word, and a character in a rewritten part of the
+                // reference has no place in the redraw. Rebase those deletions
+                // against the text they acted on. Others act on the redraw.
                 deferredNativeInput.current = synced;
                 return;
               }

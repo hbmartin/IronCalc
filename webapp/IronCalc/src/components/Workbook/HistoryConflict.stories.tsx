@@ -2716,7 +2716,7 @@ export const NativeInputWithoutBeforeInputKeepsDeletedReference: Story = {
   },
 };
 
-function editBesideRenamedReference(
+function editAcrossRenamedReference(
   insert: (editor: HTMLTextAreaElement) => void | Promise<void>,
 ): Story {
   return {
@@ -2727,35 +2727,46 @@ function editBesideRenamedReference(
         mount,
         canvasElement,
       );
-      // Select the last two characters of Source!B1 and the comma after it.
-      // A pending key's selection maps to the comma after X!B1.
-      editor.setSelectionRange(12, 15, "backward");
+      model.setUserInput(1, 1, 3, "7");
+      // Select "B1,B": the address of Source!B1 and the text after it. A
+      // pending key's selection keeps its place in the address of X!B1.
+      editor.setSelectionRange(12, 16, "backward");
       editAsPeer(model, (peer) => peer.renameSheet(1, "X"));
       await expect(editor).toHaveValue("=SUM(Source!B1,B1)");
 
       await insert(editor);
-      await expect(editor).toHaveValue("=SUM(X!B1+B1)");
-      await expect(state.getEditingText()).toBe("=SUM(X!B1+B1)");
+      const formula = "=SUM(X!C1)";
+      await expect(editor).toHaveValue(formula);
+      await expect(state.getEditingText()).toBe(formula);
       await expect([editor.selectionStart, editor.selectionEnd]).toEqual([
-        10, 10,
+        8, 8,
       ]);
       await userEvent.keyboard("{Enter}");
-      await expect(model.getCellContent(0, 1, 1)).toBe("=SUM(X!B1+B1)");
+      await expect(model.getCellContent(0, 1, 1)).toBe(formula);
+      await expect(model.getFormattedCellValue(0, 1, 1)).toBe("7");
     },
   };
 }
 
-export const KeyReplacesTextBesideRenamedReference = editBesideRenamedReference(
-  async () => {
-    await userEvent.keyboard("+");
-  },
-);
+export const KeyReplacesSelectionAcrossRenamedReference =
+  editAcrossRenamedReference(async () => {
+    await userEvent.keyboard("C");
+  });
 
-export const NativeInputReplacesTextBesideRenamedReference =
-  editBesideRenamedReference((editor) => replaceNativeSelection(editor, "+"));
+export const NativeInputReplacesSelectionAcrossRenamedReference =
+  editAcrossRenamedReference((editor) => replaceNativeSelection(editor, "C"));
 
 function editRowOfRenamedReference(
   insert: (editor: HTMLTextAreaElement) => void | Promise<void>,
+  {
+    start = 8,
+    end = 9,
+    direction = "backward",
+  }: {
+    start?: number;
+    end?: number;
+    direction?: "forward" | "backward" | "none";
+  } = {},
 ): Story {
   return {
     args: { direction: "undo" },
@@ -2767,7 +2778,7 @@ function editRowOfRenamedReference(
         "S",
       );
       model.setUserInput(1, 2, 2, "20");
-      editor.setSelectionRange(8, 9, "backward");
+      editor.setSelectionRange(start, end, direction);
       editAsPeer(model, (peer) => peer.renameSheet(1, "Destination"));
       await expect(editor).toHaveValue("=SUM(S!B1,B1)");
 
@@ -2793,6 +2804,21 @@ export const KeyEditsRowOfRenamedReference = editRowOfRenamedReference(
 
 export const NativeInputEditsRowOfRenamedReference = editRowOfRenamedReference(
   (editor) => replaceNativeSelection(editor, "2"),
+);
+
+// Backspace after "S!B1" and Delete before its "1" act on the unchanged row
+export const BackspaceEditsRowOfRenamedReference = editRowOfRenamedReference(
+  async () => {
+    await userEvent.keyboard("{Backspace}2");
+  },
+  { start: 9, end: 9, direction: "none" },
+);
+
+export const DeleteEditsRowOfRenamedReference = editRowOfRenamedReference(
+  async () => {
+    await userEvent.keyboard("{Delete}2");
+  },
+  { start: 8, end: 8, direction: "none" },
 );
 
 export const NativeInputWithoutBeforeInputKeepsRenamedReference: Story = {
@@ -2906,6 +2932,35 @@ export const CompositionFollowsRepairedPlaceholder: Story = {
     await userEvent.keyboard("{Enter}");
     await expect(model.getCellContent(0, 1, 1)).toBe("=SUM(C1-1,B1)");
     await expect(model.getFormattedCellValue(0, 1, 1)).toBe("10");
+  },
+};
+
+export const CompositionReplacesSelectionPastRepairedPlaceholder: Story = {
+  args: { direction: "undo" },
+  globals: { locale: "en-US" },
+  play: async ({ mount, canvasElement }) => {
+    const { model, actions, state, container, editor } =
+      await formulaBarWithPickedReference(mount, canvasElement);
+    editAsPeer(model, (peer) => peer.deleteSheet(1));
+    actions.current?.refresh();
+    await waitFor(() => expect(editor).toHaveValue("=SUM(#REF!,B1)"));
+    // Compose over "#REF!," and pick C1 meanwhile
+    editor.setSelectionRange(5, 11);
+    fireEvent.compositionStart(editor, { data: "" });
+
+    const { grid, atColumn } = sheetPointer(container, model);
+    fireEvent.pointerDown(grid, atColumn(3));
+    fireEvent.pointerUp(grid, atColumn(3));
+    await expect(state.getEditingText()).toBe("=SUM(C1,B1)");
+    await expect(editor).toHaveValue("=SUM(#REF!,B1)");
+
+    replaceNativeSelection(editor, "4+");
+    fireEvent.compositionEnd(editor, { data: "4+" });
+    await expect(editor).toHaveValue("=SUM(4+B1)");
+    await expect([editor.selectionStart, editor.selectionEnd]).toEqual([7, 7]);
+    await userEvent.keyboard("{Enter}");
+    await expect(model.getCellContent(0, 1, 1)).toBe("=SUM(4+B1)");
+    await expect(model.getFormattedCellValue(0, 1, 1)).toBe("12");
   },
 };
 

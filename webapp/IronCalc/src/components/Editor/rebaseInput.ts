@@ -142,14 +142,14 @@ function partialReferenceOverlap(
   return selection.start < start ? "before" : "inside";
 }
 
-// Keep the part of a selection beside a rewritten reference. For a missing
-// reference, a selection entirely inside it becomes a caret after it.
-function selectionBesideReference(
+// A deleted reference is atomic: a pending key replaces only the part of a
+// selection beside it, or goes after it. Null when the selection is not
+// partly on it. Offsets are from before `oldLength` became `newLength`.
+function besideMissing(
   selection: EditorSelection,
   at: number,
   oldLength: number,
   newLength: number,
-  missing: boolean,
 ): EditorSelection | null {
   const overlap = partialReferenceOverlap(selection, at, at + oldLength);
   if (overlap === "after") {
@@ -162,7 +162,7 @@ function selectionBesideReference(
   if (overlap === "before") {
     return { ...selection, end: at };
   }
-  return overlap === "inside" && missing ? editorCaret(at + newLength) : null;
+  return overlap === "inside" ? editorCaret(at + newLength) : null;
 }
 
 function selectionOnPlaceholder(
@@ -176,7 +176,12 @@ function selectionOnPlaceholder(
   );
 }
 
-function selectionWithinLiveReference(
+// Map a selection through a live reference a peer rewrote, one end at a
+// time. An end in the qualifier or the address keeps its place in that part
+// when the part kept its text. An end in a rewritten part has no counterpart:
+// input over it must retry, and the end moves to the nearest place in the
+// same part of the new reference.
+function selectionThroughLiveReference(
   selection: EditorSelection,
   at: number,
   oldText: string,
@@ -186,19 +191,35 @@ function selectionWithinLiveReference(
   // quoted sheet name may itself contain a bang.
   const oldAddress = oldText.lastIndexOf("!") + 1;
   const newAddress = newText.lastIndexOf("!") + 1;
-  if (
-    selection.start < at + oldAddress ||
-    oldText.slice(oldAddress) !== newText.slice(newAddress)
-  ) {
-    return { ...editorCaret(at + newText.length), retry: true };
-  }
-  const delta = newAddress - oldAddress;
-  const { start, end, direction } = selection;
-  return {
-    start: start + delta,
-    end: end + delta,
-    direction: start === end ? "none" : direction,
+  const sameQualifier =
+    oldText.slice(0, oldAddress) === newText.slice(0, newAddress);
+  const sameAddress = oldText.slice(oldAddress) === newText.slice(newAddress);
+  let retry = false;
+  const map = (offset: number) => {
+    const inToken = offset - at;
+    if (inToken <= 0) {
+      return offset;
+    }
+    if (inToken >= oldText.length) {
+      return offset + newText.length - oldText.length;
+    }
+    if (inToken <= oldAddress && sameQualifier) {
+      return offset;
+    }
+    if (inToken >= oldAddress && sameAddress) {
+      return offset + newAddress - oldAddress;
+    }
+    retry = true;
+    return inToken < oldAddress
+      ? at + Math.min(inToken, Math.max(0, newAddress - 1))
+      : at +
+          newAddress +
+          Math.min(inToken - oldAddress, newText.length - newAddress);
   };
+  const start = map(selection.start);
+  const end = map(selection.end);
+  const direction = start === end ? "none" : selection.direction;
+  return retry ? { start, end, direction, retry } : { start, end, direction };
 }
 
 // Whether the textarea already shows `want`, accounting for browsers that
@@ -248,12 +269,11 @@ export function draftSelection(
       const { start, end } = dom.selection;
       const beside =
         newlyMissing &&
-        selectionBesideReference(
+        besideMissing(
           dom.selection,
           token.at,
           token.text.length,
           token.text.length,
-          true,
         );
       if (beside) {
         return beside;
@@ -291,25 +311,19 @@ export function draftSelection(
   }
   // Check coverage before mapping: a selection of just the sheet name
   // can span all of the shorter #REF! placeholder after mapping.
-  const liveRewrite =
-    !oldToken.missing && !token.missing && oldToken.text !== token.text;
   const beside =
-    (newlyMissing || liveRewrite) &&
-    selectionBesideReference(
+    newlyMissing &&
+    besideMissing(
       dom.selection,
       token.at,
       oldToken.text.length,
       token.text.length,
-      token.missing,
     );
   if (beside) {
     return beside;
   }
-  if (
-    liveRewrite &&
-    partialReferenceOverlap(dom.selection, oldToken.at, oldEnd) === "inside"
-  ) {
-    return selectionWithinLiveReference(
+  if (!oldToken.missing && !token.missing && oldToken.text !== token.text) {
+    return selectionThroughLiveReference(
       dom.selection,
       token.at,
       oldToken.text,
@@ -327,6 +341,34 @@ export function draftSelection(
     ...mapped,
     direction: mapped.start === mapped.end ? "none" : direction,
   };
+}
+
+/**
+ * Whether redrawing `draft` over `old` keeps the character an unmodified
+ * Backspace, or with `forward` Delete, at `caret` removes. The key can then
+ * act on the redrawn text. Otherwise only the shown text says what it removes.
+ */
+export function redrawKeepsDeletion(
+  draft: DraftInput,
+  old: DraftInput,
+  caret: number,
+  forward: boolean,
+): boolean {
+  const range = forward
+    ? { start: caret, end: caret + 1 }
+    : { start: Math.max(0, caret - 1), end: caret };
+  const selection = draftSelection(
+    draft,
+    old,
+    {
+      value: displayDraft(old),
+      selection: { ...range, direction: "none" },
+      focused: true,
+    },
+    range,
+    false,
+  );
+  return !selection?.retry;
 }
 
 type RebasedInput = {
@@ -365,6 +407,9 @@ export function rebaseEditorInput(
   const before = end <= oldAt && (start < oldAt || oldLength > 0);
   const after = start >= oldEnd;
   const coversReference = oldLength > 0 && start <= oldAt && end >= oldEnd;
+  // Input over more than the reference replaces the selected text whole,
+  // even when a pick repaired the placeholder it covers
+  const coversMore = coversReference && end - start > oldLength;
   const redrawn =
     oldToken !== null &&
     oldToken.at === token.at &&
@@ -393,6 +438,7 @@ export function rebaseEditorInput(
   if (
     redrawn &&
     exact &&
+    !coversMore &&
     ((!before && !after && !coversReference) ||
       (repaired && selectionOnPlaceholder(span, oldAt, oldEnd)))
   ) {
@@ -460,7 +506,13 @@ function replayEdit(
     return null;
   }
   if (moved.retry) {
-    return restoreLiveReference(current, moved.start);
+    // A retry selection is near the user's place, but input that went
+    // nowhere continues after the reference
+    const token = current.reference;
+    return restoreLiveReference(
+      current,
+      token ? token.at + token.text.length : moved.start,
+    );
   }
   const currentValue = displayDraft(current);
   const value =
