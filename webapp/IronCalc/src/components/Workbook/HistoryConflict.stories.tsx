@@ -2353,6 +2353,16 @@ function activeCellEditor(container: HTMLElement) {
   return editor;
 }
 
+function formulaBarEditor(container: HTMLElement) {
+  const editor = container.querySelector<HTMLTextAreaElement>(
+    ".ic-formula-bar-editor-wrapper textarea",
+  );
+  if (!editor) {
+    throw new Error("Expected the formula bar editor");
+  }
+  return editor;
+}
+
 // Simulate a native input without a keydown, before a scheduled redraw can
 // rewrite the textarea. The native setter bypasses React's value tracker.
 function appendNativeInput(editor: HTMLTextAreaElement, text: string) {
@@ -2462,12 +2472,7 @@ export const FormulaBarDraftKeepsFirstInputAndCaret: Story = {
     model.setUserInput(0, 1, 3, "10");
     await mount(renderTestWorkbook(model, actions, state));
     const container = workbookContainer(canvasElement);
-    const formulaBar = container.querySelector<HTMLTextAreaElement>(
-      ".ic-formula-bar-editor-wrapper textarea",
-    );
-    if (!formulaBar) {
-      throw new Error("Expected the formula bar editor");
-    }
+    const formulaBar = formulaBarEditor(container);
     await expect(formulaBar).toHaveValue("=1+2");
     // The formula bar starts its draft on pointerdown without drawing it. A
     // paste from the context menu has no keydown before its input.
@@ -2491,21 +2496,24 @@ export const FormulaBarDraftKeepsFirstInputAndCaret: Story = {
     await expect(state.getEditingText()).toBe("=SUM(B1:B3,C1)");
     await userEvent.keyboard("{Enter}");
     await expect(model.getFormattedCellValue(0, 2, 1)).toBe("16");
+  },
+};
 
-    model.setUserInput(0, 3, 1, "=SUM(,B1)");
+export const FormulaBarPicksAtMovedCaret: Story = {
+  args: { direction: "undo" },
+  globals: { locale: "en-US" },
+  play: async ({ mount, canvasElement }) => {
+    const model = new Model("Picking from the formula bar", "en", "UTC", "en");
+    const actions = createRef<WorkbookActions>();
+    const state = new WorkbookState();
+    model.setUserInput(0, 1, 1, "=SUM(,B1)");
+    model.setUserInput(0, 1, 2, "1");
     model.setUserInput(0, 1, 4, "4");
-    model.setSelectedSheet(0);
-    model.setSelectedCell(3, 1);
-    actions.current?.refresh();
-    await waitFor(() => expect(formulaBar).toHaveValue("=SUM(,B1)"));
+    await mount(renderTestWorkbook(model, actions, state));
+    const container = workbookContainer(canvasElement);
+    const formulaBar = formulaBarEditor(container);
     fireEvent.pointerDown(formulaBar);
     formulaBar.focus();
-    // A selection dragged right to left keeps its direction through a redraw
-    formulaBar.setSelectionRange(5, 8, "backward");
-    actions.current?.refresh();
-    await waitFor(() => expect(state.getEditingCell()?.cursorEnd).toBe(8));
-    await expect(formulaBar.selectionDirection).toBe("backward");
-    // A pick lands at the caret the user placed, not at the end
     formulaBar.setSelectionRange(5, 5);
     fireEvent.keyUp(formulaBar);
     await waitFor(() => expect(state.getEditingCell()?.cursorEnd).toBe(5));
@@ -2514,7 +2522,96 @@ export const FormulaBarDraftKeepsFirstInputAndCaret: Story = {
     fireEvent.pointerUp(grid, atColumn(4));
     await waitFor(() => expect(state.getEditingText()).toBe("=SUM(D1,B1)"));
     await userEvent.keyboard("{Enter}");
-    await expect(model.getFormattedCellValue(0, 3, 1)).toBe("5");
+    await expect(model.getCellContent(0, 1, 1)).toBe("=SUM(D1,B1)");
+    await expect(model.getFormattedCellValue(0, 1, 1)).toBe("5");
+  },
+};
+
+async function formulaBarWithPickedReference(
+  mount: (workbook: ReturnType<typeof renderTestWorkbook>) => Promise<unknown>,
+  canvasElement: HTMLElement,
+) {
+  const model = new Model("Formula bar reference", "en", "UTC", "en");
+  const actions = createRef<WorkbookActions>();
+  const state = new WorkbookState();
+  model.setUserInput(0, 1, 1, "=SUM(,B1)");
+  model.setUserInput(0, 1, 2, "8");
+  model.setUserInput(0, 1, 3, "3");
+  model.newSheet();
+  model.renameSheet(1, "Source");
+  model.setUserInput(1, 1, 2, "2");
+  model.setSelectedSheet(0);
+  await mount(renderTestWorkbook(model, actions, state));
+  const container = workbookContainer(canvasElement);
+  const editor = formulaBarEditor(container);
+  fireEvent.pointerDown(editor);
+  editor.focus();
+  editor.setSelectionRange(5, 5);
+  fireEvent.keyUp(editor);
+  await waitFor(() => expect(state.getEditingCell()?.cursorEnd).toBe(5));
+
+  model.setSelectedSheet(1);
+  actions.current?.refresh();
+  const { grid, atColumn } = sheetPointer(container, model);
+  fireEvent.pointerDown(grid, atColumn(2));
+  fireEvent.pointerUp(grid, atColumn(2));
+  await waitFor(() => expect(editor).toHaveValue("=SUM(Source!B1,B1)"));
+  return { model, actions, state, container, editor };
+}
+
+export const FormulaBarKeepsBackwardSelectionAfterPeerRename: Story = {
+  args: { direction: "undo" },
+  globals: { locale: "en-US" },
+  play: async ({ mount, canvasElement }) => {
+    const { model, actions, editor } = await formulaBarWithPickedReference(
+      mount,
+      canvasElement,
+    );
+    editor.setSelectionRange(14, 17, "backward");
+    await expect(editor.selectionDirection).toBe("backward");
+    editAsPeer(model, (peer) => peer.renameSheet(1, "X"));
+    actions.current?.refresh();
+    await waitFor(() => expect(editor).toHaveValue("=SUM(X!B1,B1)"));
+    await expect([editor.selectionStart, editor.selectionEnd]).toEqual([9, 12]);
+    await expect(editor.selectionDirection).toBe("backward");
+  },
+};
+
+export const PartialSelectionKeepsDeletedReference: Story = {
+  args: { direction: "undo" },
+  globals: { locale: "en-US" },
+  play: async ({ mount, canvasElement }) => {
+    const { model, state, editor } = await formulaBarWithPickedReference(
+      mount,
+      canvasElement,
+    );
+    editor.setSelectionRange(5, 11);
+    editAsPeer(model, (peer) => peer.deleteSheet(1));
+    await expect(editor).toHaveValue("=SUM(Source!B1,B1)");
+    await userEvent.keyboard("7{Enter}");
+    await expect(editor).toHaveValue("=SUM(#REF!7,B1)");
+    await expect(state.getEditingCell()?.missingReferenceAt).toBe(5);
+    await expect(model.getCellContent(0, 1, 1)).toBe("=SUM(,B1)");
+  },
+};
+
+export const RepairKeepsSelectionBesideDeletedReference: Story = {
+  args: { direction: "undo" },
+  globals: { locale: "en-US" },
+  play: async ({ mount, canvasElement }) => {
+    const { model, actions, container, editor } =
+      await formulaBarWithPickedReference(mount, canvasElement);
+    editAsPeer(model, (peer) => peer.deleteSheet(1));
+    actions.current?.refresh();
+    await waitFor(() => expect(editor).toHaveValue("=SUM(#REF!,B1)"));
+    editor.setSelectionRange(10, 14);
+    const { grid, atColumn } = sheetPointer(container, model);
+    fireEvent.pointerDown(grid, atColumn(3));
+    fireEvent.pointerUp(grid, atColumn(3));
+    await waitFor(() => expect(editor).toHaveValue("=SUM(C1,B1)"));
+    await expect([editor.selectionStart, editor.selectionEnd]).toEqual([7, 11]);
+    await userEvent.keyboard("){Enter}");
+    await expect(model.getCellContent(0, 1, 1)).toBe("=SUM(C1)");
   },
 };
 
