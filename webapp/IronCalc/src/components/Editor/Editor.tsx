@@ -61,8 +61,10 @@ import {
   type DraftInput,
   displayDraft,
   draftSelection,
+  type EditorSelection,
   missingTokenAt,
   rebaseEditorInput,
+  sameSelection,
   type TextSelection,
 } from "./rebaseInput";
 import useKeyDown from "./useKeyDown";
@@ -97,8 +99,12 @@ interface EditorOptions {
 
 type RenderedDraft = { cell: EditingCell; input: DraftInput };
 
-function readSelection(textarea: HTMLTextAreaElement): TextSelection {
-  return { start: textarea.selectionStart, end: textarea.selectionEnd };
+function readSelection(textarea: HTMLTextAreaElement): EditorSelection {
+  return {
+    start: textarea.selectionStart,
+    end: textarea.selectionEnd,
+    direction: textarea.selectionDirection,
+  };
 }
 
 function writeDraft(
@@ -114,10 +120,7 @@ function writeDraft(
     old,
     {
       value: textarea.value,
-      selection: {
-        ...readSelection(textarea),
-        direction: textarea.selectionDirection,
-      },
+      selection: readSelection(textarea),
       focused: textarea.ownerDocument.activeElement === textarea,
     },
     { start: draft.cell.cursorStart, end: draft.cell.cursorEnd },
@@ -128,13 +131,7 @@ function writeDraft(
   if (!old || textarea.value !== value) {
     textarea.value = value;
   }
-  if (
-    selection &&
-    (selection.start !== textarea.selectionStart ||
-      selection.end !== textarea.selectionEnd ||
-      (selection.start !== selection.end &&
-        selection.direction !== textarea.selectionDirection))
-  ) {
+  if (selection && !sameSelection(selection, readSelection(textarea))) {
     textarea.setSelectionRange(
       selection.start,
       selection.end,
@@ -286,11 +283,13 @@ const Editor = (options: EditorOptions) => {
       onTextUpdated();
       return;
     }
+    // Read before the value is written back, which resets the direction
+    const selection = readSelection(textarea);
     const rebased = rebaseEditorInput(
       base,
       current,
       textarea.value,
-      readSelection(textarea),
+      selection,
       previousSelection,
     );
     const value = displayDraft(rebased.input);
@@ -304,7 +303,12 @@ const Editor = (options: EditorOptions) => {
     if (textarea.value !== value) {
       textarea.value = value;
     }
-    textarea.setSelectionRange(rebased.selection.start, rebased.selection.end);
+    const { start, end } = rebased.selection;
+    textarea.setSelectionRange(
+      start,
+      end,
+      start === end ? "none" : selection.direction,
+    );
     rendered.current = { cell, input: rebased.input };
     const styledFormula = getFormulaHTML(model, value);
     if (value === "" && type === "cell") {

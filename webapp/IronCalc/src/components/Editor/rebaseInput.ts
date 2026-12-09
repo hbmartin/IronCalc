@@ -78,7 +78,7 @@ export function missingTokenAt(
     : null;
 }
 
-interface EditorSelection extends TextSelection {
+export interface EditorSelection extends TextSelection {
   direction: "forward" | "backward" | "none";
 }
 
@@ -101,6 +101,45 @@ function partiallyOverlaps(
     selection.start < end &&
     selection.end > start &&
     (selection.start > start || selection.end < end)
+  );
+}
+
+// A deleted reference is atomic: a pending key replaces only the part of a
+// selection beside it, or goes after it. Null when the selection is not
+// partly on it. Offsets are from before `oldLength` became `newLength`.
+function besideMissing(
+  selection: EditorSelection,
+  at: number,
+  oldLength: number,
+  newLength: number,
+): EditorSelection | null {
+  if (!partiallyOverlaps(selection, at, at + oldLength)) {
+    return null;
+  }
+  if (selection.end > at + oldLength) {
+    return {
+      ...selection,
+      start: at + newLength,
+      end: selection.end + newLength - oldLength,
+    };
+  }
+  if (selection.start < at) {
+    return { ...selection, end: at };
+  }
+  return editorCaret(at + newLength);
+}
+
+// Whether the textarea already shows `want`. Platforms without a "none"
+// direction report it as "forward", which extends the same way.
+export function sameSelection(
+  want: EditorSelection,
+  have: EditorSelection,
+): boolean {
+  return (
+    want.start === have.start &&
+    want.end === have.end &&
+    (want.start === want.end ||
+      (want.direction === "backward") === (have.direction === "backward"))
   );
 }
 
@@ -131,11 +170,16 @@ export function draftSelection(
       // The user already placed the caret in this text, e.g. by clicking in
       // the formula bar to start the draft
       const { start, end } = dom.selection;
-      if (
+      const beside =
         newlyMissing &&
-        partiallyOverlaps(dom.selection, token.at, tokenEnd)
-      ) {
-        return editorCaret(tokenEnd);
+        besideMissing(
+          dom.selection,
+          token.at,
+          token.text.length,
+          token.text.length,
+        );
+      if (beside) {
+        return beside;
       }
       return start === end ? editorCaret(start) : dom.selection;
     }
@@ -157,18 +201,30 @@ export function draftSelection(
 
   const { start, end, direction } = dom.selection;
   const oldEnd = oldToken.at + oldToken.text.length;
+  // A pick that repairs the placeholder the user was on is followed by the
+  // caret. A caret at either edge is on it, as missingTokenAt finds. A
+  // selection that only touches an edge is of the text beside it, which the
+  // user may still mean to replace: it keeps its place.
   const onPlaceholder =
     oldToken.missing &&
     !token.missing &&
     ((start < oldEnd && end > oldToken.at) ||
       (start === end && (start === oldToken.at || start === oldEnd)));
+  if (onPlaceholder) {
+    return editorCaret(tokenEnd);
+  }
   // Check coverage before mapping: a selection of just the sheet name
   // can span all of the shorter #REF! placeholder after mapping.
-  if (
-    onPlaceholder ||
-    (newlyMissing && partiallyOverlaps(dom.selection, oldToken.at, oldEnd))
-  ) {
-    return editorCaret(tokenEnd);
+  const beside =
+    newlyMissing &&
+    besideMissing(
+      dom.selection,
+      token.at,
+      oldToken.text.length,
+      token.text.length,
+    );
+  if (beside) {
+    return beside;
   }
 
   const mapped = mapSelection(

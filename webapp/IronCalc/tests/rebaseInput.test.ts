@@ -6,6 +6,7 @@ import {
   type EditorDom,
   missingTokenAt,
   rebaseEditorInput,
+  sameSelection,
 } from "../src/components/Editor/rebaseInput";
 import {
   applyListCompletion,
@@ -250,6 +251,38 @@ describe("draftSelection", () => {
     ).toEqual(selection(5, 10));
   });
 
+  test("keeps the selected text beside a deleted reference for a pending key", () => {
+    const original = draft("=SUM(,B1)", 5, "Source!B1");
+    const deleted = draft("=SUM(,B1)", 5, "#REF!", true);
+    const shown = displayDraft(original);
+    const pending = (start: number, end: number) =>
+      draftSelection(deleted, original, dom(shown, start, end), stored, false);
+    // "B1," keeps its comma, after the placeholder
+    expect(pending(12, 15)).toEqual(selection(10, 11));
+    // However much of the reference the selection covers
+    expect(
+      draftSelection(
+        deleted,
+        original,
+        dom(shown, 7, 15, true, "backward"),
+        stored,
+        false,
+      ),
+    ).toEqual(selection(10, 11, "backward"));
+    // "UM(Sou" keeps "UM(", before the placeholder
+    expect(pending(2, 8)).toEqual(selection(2, 5));
+    // A new draft whose text already shows the placeholder
+    expect(
+      draftSelection(
+        deleted,
+        null,
+        dom(displayDraft(deleted), 7, 12),
+        stored,
+        false,
+      ),
+    ).toEqual(selection(10, 12));
+  });
+
   test("leaves the selection of an unchanged draft", () => {
     expect(
       draftSelection(sum("C1"), sum("C1"), dom("=SUM(C1", 6), stored, true),
@@ -286,6 +319,35 @@ describe("draftSelection", () => {
         true,
       ),
     ).toEqual(selection(5, 8, "backward"));
+  });
+});
+
+describe("sameSelection", () => {
+  const at = (
+    start: number,
+    end: number,
+    direction: "forward" | "backward" | "none",
+  ) => ({ start, end, direction });
+
+  test("treats a reported forward direction as none", () => {
+    expect(sameSelection(at(5, 10, "none"), at(5, 10, "forward"))).toBe(true);
+    expect(sameSelection(at(5, 10, "forward"), at(5, 10, "none"))).toBe(true);
+  });
+
+  test("tells a backward selection apart", () => {
+    expect(sameSelection(at(5, 10, "backward"), at(5, 10, "forward"))).toBe(
+      false,
+    );
+    expect(sameSelection(at(5, 10, "none"), at(5, 10, "backward"))).toBe(false);
+    expect(sameSelection(at(5, 10, "backward"), at(5, 10, "backward"))).toBe(
+      true,
+    );
+  });
+
+  test("ignores the direction of a caret but not its offsets", () => {
+    expect(sameSelection(at(5, 5, "none"), at(5, 5, "backward"))).toBe(true);
+    expect(sameSelection(at(5, 5, "none"), at(6, 6, "none"))).toBe(false);
+    expect(sameSelection(at(5, 10, "none"), at(5, 9, "none"))).toBe(false);
   });
 });
 
