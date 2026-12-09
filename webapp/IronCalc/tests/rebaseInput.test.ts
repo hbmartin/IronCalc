@@ -2,8 +2,14 @@ import { describe, expect, test } from "vitest";
 import {
   type DraftInput,
   displayDraft,
+  draftSelection,
+  missingTokenAt,
   rebaseEditorInput,
 } from "../src/components/Editor/rebaseInput";
+import {
+  applyListCompletion,
+  type ListCompletion,
+} from "../src/components/FormulaHelper/formulaCompletion";
 
 const draft = (
   text: string,
@@ -91,5 +97,111 @@ describe("rebaseEditorInput", () => {
       caret(5),
     );
     expect(result.input.text).toBe("=SUM(A1A2A1:)");
+  });
+});
+
+describe("draftSelection", () => {
+  const sum = (token: string, missing = false) =>
+    draft("=SUM(", 5, token, missing);
+  const dom = (value: string, start: number, end = start, focused = true) => ({
+    value,
+    selection: { start, end },
+    focused,
+  });
+  const stored = caret(0);
+
+  test("puts the caret after a reference that repairs a placeholder", () => {
+    // A pick replaced the placeholder, which the redraw had selected
+    expect(
+      draftSelection(
+        sum("C1"),
+        sum("#REF!", true),
+        dom("=SUM(#REF!", 5, 10),
+        stored,
+        true,
+      ),
+    ).toEqual(caret(7));
+  });
+
+  test("maps the caret through a renamed reference", () => {
+    expect(
+      draftSelection(
+        sum("Data!B1"),
+        sum("Source!B1"),
+        dom("=SUM(Source!B1", 14),
+        stored,
+        true,
+      ),
+    ).toEqual(caret(12));
+  });
+
+  test("keeps the caret after a deleted reference for a pending key", () => {
+    const shown = dom("=SUM(Source!B1", 14);
+    const deleted = sum("#REF!", true);
+    expect(
+      draftSelection(deleted, sum("Source!B1"), shown, stored, false),
+    ).toEqual(caret(10));
+    expect(
+      draftSelection(deleted, sum("Source!B1"), shown, stored, true),
+    ).toEqual({ start: 5, end: 10 });
+  });
+
+  test("leaves the selection of an unchanged draft", () => {
+    expect(
+      draftSelection(sum("C1"), sum("C1"), dom("=SUM(C1", 6), stored, true),
+    ).toBeNull();
+  });
+
+  test("keeps the caret the user placed in a new draft's text", () => {
+    const text = { text: "=SUM(A1,B1)", reference: null };
+    expect(
+      draftSelection(text, null, dom("=SUM(A1,B1)", 7), caret(11), true),
+    ).toEqual(caret(7));
+    expect(
+      draftSelection(
+        text,
+        null,
+        dom("=SUM(A1,B1)", 7, 7, false),
+        caret(11),
+        true,
+      ),
+    ).toEqual(caret(11));
+    expect(draftSelection(text, null, dom("=1", 2), caret(11), true)).toEqual(
+      caret(11),
+    );
+  });
+});
+
+describe("missingTokenAt", () => {
+  test("finds a caret on a missing placeholder", () => {
+    const input = draft("=1+SU", 5, "#REF!", true);
+    expect(missingTokenAt(input, 4)).toBeNull();
+    expect(missingTokenAt(input, 5)).toBe(5);
+    expect(missingTokenAt(input, 7)).toBe(5);
+    expect(missingTokenAt(input, 10)).toBe(5);
+    expect(missingTokenAt(input, 11)).toBeNull();
+    expect(missingTokenAt(draft("=1+SU", 5, "B1"), 6)).toBeNull();
+  });
+
+  test("applies a completion in front of the placeholder", () => {
+    const input = draft("=1+SU", 5, "#REF!", true);
+    const list: ListCompletion = {
+      kind: "list",
+      prefix: "SU",
+      matches: [{ kind: "builtin", name: "SUM", description: "" }],
+      replaceFrom: 2,
+    };
+    const at = missingTokenAt(input, 10);
+    expect(at).toBe(5);
+    const result = applyListCompletion(displayDraft(input), at ?? 10, list, 0);
+    expect(result).toEqual({ text: "=1+SUM(#REF!", cursor: 7 });
+    const rebased = rebaseEditorInput(
+      input,
+      input,
+      result.text,
+      caret(result.cursor),
+    );
+    expect(rebased.input).toEqual(draft("=1+SUM(", 7, "#REF!", true));
+    expect(rebased.selection).toEqual(caret(7));
   });
 });
