@@ -2588,6 +2588,7 @@ async function formulaBarWithPickedReference(
   mount: (workbook: ReturnType<typeof renderTestWorkbook>) => Promise<unknown>,
   canvasElement: HTMLElement,
   sheetName = "Source",
+  referenceSheet = 1,
 ) {
   const model = new Model("Formula bar reference", "en", "UTC", "en");
   const actions = createRef<WorkbookActions>();
@@ -2610,12 +2611,13 @@ async function formulaBarWithPickedReference(
   fireEvent.keyUp(editor);
   await waitFor(() => expect(state.getEditingCell()?.cursorEnd).toBe(5));
 
-  model.setSelectedSheet(1);
+  model.setSelectedSheet(referenceSheet);
   actions.current?.refresh();
   const { grid, atColumn } = sheetPointer(container, model);
   fireEvent.pointerDown(grid, atColumn(2));
   fireEvent.pointerUp(grid, atColumn(2));
-  await waitFor(() => expect(editor).toHaveValue(`=SUM(${sheetName}!B1,B1)`));
+  const reference = referenceSheet === 0 ? "B1" : `${sheetName}!B1`;
+  await waitFor(() => expect(editor).toHaveValue(`=SUM(${reference},B1)`));
   return { model, actions, state, container, editor };
 }
 
@@ -2886,6 +2888,79 @@ export const BackspaceKeepsMovedReference: Story = {
   },
 };
 
+function deleteDuringReferencePick(
+  key: "Backspace" | "Delete",
+  change: "repair" | "qualify",
+): Story {
+  return {
+    args: { direction: "undo" },
+    globals: { locale: "en-US" },
+    play: async ({ mount, canvasElement }) => {
+      const repairing = change === "repair";
+      const { model, actions, state, editor } =
+        await formulaBarWithPickedReference(
+          mount,
+          canvasElement,
+          "Source",
+          repairing ? 1 : 0,
+        );
+      const shown = repairing ? "=SUM(#REF!,B1)" : "=SUM(B1,B1)";
+      if (repairing) {
+        editAsPeer(model, (peer) => peer.deleteSheet(1));
+        actions.current?.refresh();
+        await waitFor(() => expect(editor).toHaveValue(shown));
+      }
+      const caret = repairing ? 7 : 5;
+      editor.setSelectionRange(caret, caret);
+      const sheet = repairing ? 0 : 1;
+      const column = repairing ? 3 : 2;
+      let valueAtKeydown: string | undefined;
+      // Stage the pick just before React handles the key, while the textarea
+      // still displays the previous reference.
+      editor.addEventListener(
+        "keydown",
+        () => {
+          valueAtKeydown = editor.value;
+          state.setEditingReference(
+            {
+              sheet,
+              rowStart: 1,
+              rowEnd: 1,
+              columnStart: column,
+              columnEnd: column,
+            },
+            1,
+            column,
+          );
+        },
+        { capture: true, once: true },
+      );
+      await userEvent.keyboard(`{${key}}`);
+      await expect(valueAtKeydown).toBe(shown);
+      const reference = repairing ? "C1" : "Source!B1";
+      await expect(editor).toHaveValue(`=SUM(${reference},B1)`);
+      await expect(state.getEditingCell()?.referencedRange?.str).toBe(
+        reference,
+      );
+    },
+  };
+}
+
+export const BackspaceKeepsJustRepairedReference = deleteDuringReferencePick(
+  "Backspace",
+  "repair",
+);
+
+export const DeleteKeepsJustRepairedReference = deleteDuringReferencePick(
+  "Delete",
+  "repair",
+);
+
+export const DeleteKeepsAddedQualifier = deleteDuringReferencePick(
+  "Delete",
+  "qualify",
+);
+
 export const EditorCommandsKeepRewrittenQualifier: Story = {
   args: { direction: "undo" },
   globals: { locale: "en-US" },
@@ -2904,6 +2979,37 @@ export const EditorCommandsKeepRewrittenQualifier: Story = {
     await userEvent.keyboard("{Alt>}{Enter}{/Alt}");
     await expect(editor).toHaveValue("=SUM(Next!B1,B1)");
     await expect(state.getEditingCell()?.referencedRange?.str).toBe("Next!B1");
+  },
+};
+
+export const CompositionKeepsAddedQualifier: Story = {
+  args: { direction: "undo" },
+  globals: { locale: "en-US" },
+  play: async ({ mount, canvasElement }) => {
+    const { model, actions, state, container, editor } =
+      await formulaBarWithPickedReference(mount, canvasElement, "Source", 0);
+    model.setUserInput(1, 1, 3, "7");
+    editor.setSelectionRange(5, 6, "backward");
+    fireEvent.compositionStart(editor, { data: "" });
+
+    model.setSelectedSheet(1);
+    actions.current?.refresh();
+    const { grid, atColumn } = sheetPointer(container, model);
+    fireEvent.pointerDown(grid, atColumn(2));
+    fireEvent.pointerUp(grid, atColumn(2));
+    await expect(state.getEditingText()).toBe("=SUM(Source!B1,B1)");
+    await expect(editor).toHaveValue("=SUM(B1,B1)");
+
+    replaceNativeSelection(editor, "C");
+    fireEvent.compositionEnd(editor, { data: "C" });
+    const formula = "=SUM(Source!C1,B1)";
+    await expect(editor).toHaveValue(formula);
+    await expect([editor.selectionStart, editor.selectionEnd]).toEqual([
+      13, 13,
+    ]);
+    await userEvent.keyboard("{End}{Enter}");
+    await expect(model.getCellContent(0, 1, 1)).toBe(formula);
+    await expect(model.getFormattedCellValue(0, 1, 1)).toBe("15");
   },
 };
 
