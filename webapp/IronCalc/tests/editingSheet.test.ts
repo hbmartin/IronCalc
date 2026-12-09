@@ -426,3 +426,38 @@ describe("cancelEditingCell", () => {
     expect(state.getEditingCell()).toBeNull();
   });
 });
+
+describe("setEditingSelection", () => {
+  test("follows the caret without changing the input", () => {
+    const model = fakeModel([visible("a")]);
+    const state = editOn(model, 0);
+    const cell = state.getEditingCell();
+    if (!cell) {
+      throw new Error("Expected a draft");
+    }
+    const revision = cell.inputRevision;
+    state.setEditingSelection(cell, 1, 3);
+    expect(cell).toMatchObject({ cursorStart: 1, cursorEnd: 3 });
+    expect(cell.inputRevision).toBe(revision);
+  });
+
+  test("keeps a pending reference where it is drawn", () => {
+    const model = fakeModel([visible("a", "Edited"), visible("b", "Source")]);
+    const state = editOn(model, 0);
+    const range = {
+      sheet: 1,
+      rowStart: 1,
+      rowEnd: 1,
+      columnStart: 3,
+      columnEnd: 3,
+    };
+    expect(state.setEditingReference(range, 1, 3)).toBe(true);
+    const cell = state.getEditingCell();
+    if (!cell) {
+      throw new Error("Expected a draft");
+    }
+    state.setEditingSelection(cell, 1, 1);
+    expect(cell).toMatchObject({ cursorStart: 5, cursorEnd: 5 });
+    expect(state.getEditingText()).toBe("DraftSource!C1");
+  });
+});

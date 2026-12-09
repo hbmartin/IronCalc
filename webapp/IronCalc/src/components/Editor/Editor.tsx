@@ -125,7 +125,12 @@ function writeDraft(
   if (!old || textarea.value !== value) {
     textarea.value = value;
   }
-  if (selection) {
+  // Rewriting an unchanged selection would drop its direction
+  if (
+    selection &&
+    (selection.start !== textarea.selectionStart ||
+      selection.end !== textarea.selectionEnd)
+  ) {
     textarea.setSelectionRange(selection.start, selection.end);
   }
 }
@@ -562,8 +567,12 @@ const Editor = (options: EditorOptions) => {
               const textarea = event.currentTarget;
               const referenceChanged = textarea.value !== displayDraft(input);
               // The key acts on the text the user saw. A placeholder selected
-              // now would be replaced by the key's own input.
-              writeDraft(textarea, draft, rendered.current, false);
+              // now would be replaced by the key's own input, so only the keys
+              // the deleted reference blocks select it. Not modifiers: Shift
+              // goes down before a shifted character such as ")".
+              const blocked =
+                (event.key === "Enter" && !event.altKey) || event.key === "Tab";
+              writeDraft(textarea, draft, rendered.current, blocked);
               rendered.current = draft;
               if (referenceChanged) {
                 setCursor(textarea.selectionStart);
@@ -624,7 +633,23 @@ const Editor = (options: EditorOptions) => {
           }}
           onSelect={(event) => {
             // Track caret moves (arrows, clicks) so the helper follows along.
-            setCursor(event.currentTarget.selectionStart);
+            const textarea = event.currentTarget;
+            setCursor(textarea.selectionStart);
+            // A pick reads the draft's cursor: keep it where the caret is
+            const editing = workbookState.getEditingCell();
+            if (
+              canEdit &&
+              editing &&
+              editing.focus === type &&
+              composing.current !== editing &&
+              textarea.value === workbookState.getEditingText()
+            ) {
+              workbookState.setEditingSelection(
+                editing,
+                textarea.selectionStart,
+                textarea.selectionEnd,
+              );
+            }
           }}
           onPaste={(event) => event.stopPropagation()}
           onCopy={(event) => event.stopPropagation()}

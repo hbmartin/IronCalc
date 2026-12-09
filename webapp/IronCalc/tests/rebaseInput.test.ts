@@ -123,6 +123,28 @@ describe("draftSelection", () => {
     ).toEqual(caret(7));
   });
 
+  test("keeps the caret after later text when a pick repairs a placeholder", () => {
+    const after = { text: "=SUM()", reference: null };
+    const repaired = {
+      ...after,
+      reference: { at: 5, text: "C1", missing: false },
+    };
+    const deleted = {
+      ...after,
+      reference: { at: 5, text: "#REF!", missing: true },
+    };
+    expect(
+      draftSelection(repaired, deleted, dom("=SUM(#REF!)", 11), stored, true),
+    ).toEqual(caret(8));
+    expect(
+      draftSelection(repaired, deleted, dom("=SUM(#REF!)", 3), stored, true),
+    ).toEqual(caret(3));
+    // A caret at the placeholder's edge is on it
+    expect(
+      draftSelection(repaired, deleted, dom("=SUM(#REF!)", 10), stored, true),
+    ).toEqual(caret(7));
+  });
+
   test("maps the caret through a renamed reference", () => {
     expect(
       draftSelection(
@@ -143,6 +165,38 @@ describe("draftSelection", () => {
     ).toEqual(caret(10));
     expect(
       draftSelection(deleted, sum("Source!B1"), shown, stored, true),
+    ).toEqual({ start: 5, end: 10 });
+  });
+
+  test("moves a pending key out of a deleted reference", () => {
+    const deleted = sum("#REF!", true);
+    expect(
+      draftSelection(
+        deleted,
+        sum("Source!B1"),
+        dom("=SUM(Source!B1", 8),
+        stored,
+        false,
+      ),
+    ).toEqual(caret(10));
+    expect(
+      draftSelection(
+        deleted,
+        sum("Source!B1"),
+        dom("=SUM(Source!B1", 5),
+        stored,
+        false,
+      ),
+    ).toEqual(caret(5));
+    // A selection of the whole reference is the user's to replace
+    expect(
+      draftSelection(
+        deleted,
+        sum("Source!B1"),
+        dom("=SUM(Source!B1", 5, 14),
+        stored,
+        false,
+      ),
     ).toEqual({ start: 5, end: 10 });
   });
 
