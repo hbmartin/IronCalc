@@ -2365,20 +2365,32 @@ function formulaBarEditor(container: HTMLElement) {
 
 // Simulate a native input without a keydown, before a scheduled redraw can
 // rewrite the textarea. The native setter bypasses React's value tracker.
-function appendNativeInput(editor: HTMLTextAreaElement, text: string) {
-  const value = editor.value + text;
+function replaceNativeSelection(editor: HTMLTextAreaElement, text: string) {
+  const { value, selectionStart, selectionEnd } = editor;
+  const input = { bubbles: true, inputType: "insertFromPaste", data: text };
+  if (
+    !editor.dispatchEvent(
+      new InputEvent("beforeinput", { ...input, cancelable: true }),
+    )
+  ) {
+    return;
+  }
   Object.getOwnPropertyDescriptor(
     HTMLTextAreaElement.prototype,
     "value",
-  )?.set?.call(editor, value);
-  editor.setSelectionRange(value.length, value.length);
-  editor.dispatchEvent(
-    new InputEvent("input", {
-      bubbles: true,
-      inputType: "insertFromPaste",
-      data: text,
-    }),
+  )?.set?.call(
+    editor,
+    value.slice(0, selectionStart) + text + value.slice(selectionEnd),
   );
+  const caret = selectionStart + text.length;
+  editor.setSelectionRange(caret, caret);
+  editor.dispatchEvent(new InputEvent("input", input));
+}
+
+function appendNativeInput(editor: HTMLTextAreaElement, text: string) {
+  const end = editor.value.length;
+  editor.setSelectionRange(end, end);
+  replaceNativeSelection(editor, text);
 }
 
 export const DraftInputFollowsPeerReferenceChanges: Story = {
@@ -2534,6 +2546,33 @@ export const FormulaBarPicksAtMovedCaret: Story = {
   },
 };
 
+export const NoOpF4KeepsBackwardSelection: Story = {
+  args: { direction: "undo" },
+  globals: { locale: "en-US" },
+  play: async ({ mount, canvasElement }) => {
+    const model = new Model("F4 selection", "en", "UTC", "en");
+    const actions = createRef<WorkbookActions>();
+    const state = new WorkbookState();
+    model.setUserInput(0, 1, 1, "=SUM(B1)");
+    await mount(renderTestWorkbook(model, actions, state));
+    const editor = formulaBarEditor(workbookContainer(canvasElement));
+    fireEvent.pointerDown(editor);
+    editor.focus();
+    editor.setSelectionRange(1, 3, "backward");
+
+    await userEvent.keyboard("{F4}");
+    await expect(editor).toHaveValue("=SUM(B1)");
+    await expect([editor.selectionStart, editor.selectionEnd]).toEqual([1, 3]);
+    await expect(editor.selectionDirection).toBe("backward");
+
+    editor.setSelectionRange(5, 7, "backward");
+    await userEvent.keyboard("{F4}");
+    await expect(state.getEditingText()).toBe("=SUM($B$1)");
+    await expect(editor).toHaveValue("=SUM($B$1)");
+    await expect([editor.selectionStart, editor.selectionEnd]).toEqual([5, 9]);
+  },
+};
+
 async function formulaBarWithPickedReference(
   mount: (workbook: ReturnType<typeof renderTestWorkbook>) => Promise<unknown>,
   canvasElement: HTMLElement,
@@ -2603,6 +2642,44 @@ export const PartialSelectionKeepsDeletedReference: Story = {
     await expect(model.getCellContent(0, 1, 1)).toBe("=SUM(,B1)");
   },
 };
+
+function editBesideDeletedReference(
+  insert: (editor: HTMLTextAreaElement) => void | Promise<void>,
+): Story {
+  return {
+    args: { direction: "undo" },
+    globals: { locale: "en-US" },
+    play: async ({ mount, canvasElement }) => {
+      const { model, state, editor } = await formulaBarWithPickedReference(
+        mount,
+        canvasElement,
+      );
+      // Select the last two characters of Source!B1 and the comma after it.
+      editor.setSelectionRange(12, 15, "backward");
+      editAsPeer(model, (peer) => peer.deleteSheet(1));
+      await expect(editor).toHaveValue("=SUM(Source!B1,B1)");
+
+      await insert(editor);
+      await expect(editor).toHaveValue("=SUM(#REF!+B1)");
+      await expect(state.getEditingText()).toBe("=SUM(#REF!+B1)");
+      await expect([editor.selectionStart, editor.selectionEnd]).toEqual([
+        11, 11,
+      ]);
+      await userEvent.keyboard("{Enter}");
+      await expect(state.getEditingCell()?.missingReferenceAt).toBe(5);
+      await expect(model.getCellContent(0, 1, 1)).toBe("=SUM(,B1)");
+    },
+  };
+}
+
+export const KeyReplacesTextBesideDeletedReference = editBesideDeletedReference(
+  async () => {
+    await userEvent.keyboard("+");
+  },
+);
+
+export const NativeInputReplacesTextBesideDeletedReference =
+  editBesideDeletedReference((editor) => replaceNativeSelection(editor, "+"));
 
 export const RepairKeepsSelectionBesideDeletedReference: Story = {
   args: { direction: "undo" },

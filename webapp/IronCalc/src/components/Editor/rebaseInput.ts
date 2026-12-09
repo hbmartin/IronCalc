@@ -92,16 +92,22 @@ function editorCaret(at: number): EditorSelection {
   return { start: at, end: at, direction: "none" };
 }
 
-function partiallyOverlaps(
+function partialReferenceOverlap(
   selection: TextSelection,
   start: number,
   end: number,
-) {
-  return (
-    selection.start < end &&
-    selection.end > start &&
-    (selection.start > start || selection.end < end)
-  );
+): "before" | "after" | "inside" | null {
+  if (
+    selection.start >= end ||
+    selection.end <= start ||
+    (selection.start <= start && selection.end >= end)
+  ) {
+    return null;
+  }
+  if (selection.end > end) {
+    return "after";
+  }
+  return selection.start < start ? "before" : "inside";
 }
 
 // A deleted reference is atomic: a pending key replaces only the part of a
@@ -113,33 +119,35 @@ function besideMissing(
   oldLength: number,
   newLength: number,
 ): EditorSelection | null {
-  if (!partiallyOverlaps(selection, at, at + oldLength)) {
-    return null;
-  }
-  if (selection.end > at + oldLength) {
+  const overlap = partialReferenceOverlap(selection, at, at + oldLength);
+  if (overlap === "after") {
     return {
       ...selection,
       start: at + newLength,
       end: selection.end + newLength - oldLength,
     };
   }
-  if (selection.start < at) {
+  if (overlap === "before") {
     return { ...selection, end: at };
   }
-  return editorCaret(at + newLength);
+  return overlap === "inside" ? editorCaret(at + newLength) : null;
 }
 
-// Whether the textarea already shows `want`. Platforms without a "none"
-// direction report it as "forward", which extends the same way.
+// Whether the textarea already shows `want`, accounting for browsers that
+// coerce a requested neutral direction to forward.
 export function sameSelection(
   want: EditorSelection,
   have: EditorSelection,
+  coercesNoneToForward: boolean,
 ): boolean {
   return (
     want.start === have.start &&
     want.end === have.end &&
     (want.start === want.end ||
-      (want.direction === "backward") === (have.direction === "backward"))
+      want.direction === have.direction ||
+      (coercesNoneToForward &&
+        want.direction === "none" &&
+        have.direction === "forward"))
   );
 }
 
@@ -252,8 +260,9 @@ export function rebaseEditorInput(
   }
 
   const shownValue = displayDraft(shown);
-  const oldAt = shown.reference?.at ?? token.at;
-  const oldLength = shown.reference?.text.length ?? 0;
+  const oldToken = shown.reference;
+  const oldAt = oldToken?.at ?? token.at;
+  const oldLength = oldToken?.text.length ?? 0;
   const oldEnd = oldAt + oldLength;
   const { start, end, inserted } = changedSpan(shownValue, value, beforeInput);
   const before = end <= oldAt && (start < oldAt || oldLength > 0);
@@ -264,6 +273,41 @@ export function rebaseEditorInput(
     // is an atomic placeholder and only a full replacement repairs it.
     if (!token.missing || (oldLength > 0 && start <= oldAt && end >= oldEnd)) {
       return { input: { text: value, reference: null }, selection };
+    }
+
+    // Input can arrive before the editor redraws the deleted reference, for
+    // example during composition or a paste without a keydown. Keep the same
+    // part of the edit that the keyboard path would have allowed.
+    const overlap =
+      oldToken &&
+      !oldToken.missing &&
+      oldAt === token.at &&
+      shown.text === current.text
+        ? partialReferenceOverlap({ start, end }, oldAt, oldEnd)
+        : null;
+    if (overlap === "inside") {
+      const text =
+        current.text.slice(0, token.at) +
+        inserted +
+        current.text.slice(token.at);
+      const caret = token.at + token.text.length + inserted.length;
+      return {
+        input: { text, reference: token },
+        selection: { start: caret, end: caret },
+      };
+    }
+    if (overlap) {
+      // The browser already removed part of the reference. Replace the
+      // surviving fragment with the placeholder and map the selection over it.
+      const at = overlap === "before" ? start + inserted.length : oldAt;
+      const length = overlap === "before" ? oldEnd - end : start - oldAt;
+      return {
+        input: {
+          text: value.slice(0, at) + value.slice(at + length),
+          reference: { ...token, at },
+        },
+        selection: mapSelection(selection, at, length, token.text.length),
+      };
     }
     return {
       input: current,
