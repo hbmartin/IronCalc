@@ -6,6 +6,7 @@ import {
   type EditorDom,
   missingTokenAt,
   rebaseEditorInput,
+  redrawKeepsDeletion,
   sameSelection,
 } from "../src/components/Editor/rebaseInput";
 import {
@@ -213,7 +214,7 @@ describe("rebaseEditorInput", () => {
   });
 
   test("replays input over a renamed reference like a pending key", () => {
-    // A pending key's selection of "B1," maps to "," in "X!B1,"
+    // A pending key's selection of "B1," maps to "B1," in "X!B1,"
     const moved = draft("=SUM(,B1)", 5, "X!B1");
     expect(
       rebaseEditorInput(picked, moved, "=SUM(Source!+B1)", caret(13), {
@@ -221,8 +222,44 @@ describe("rebaseEditorInput", () => {
         end: 15,
       }),
     ).toEqual({
-      input: { text: "=SUM(X!B1+B1)", reference: null },
-      selection: caret(10),
+      input: { text: "=SUM(X!+B1)", reference: null },
+      selection: caret(8),
+    });
+  });
+
+  test.each([
+    // "1," replaced by "2" keeps the row's place in the address
+    [8, 10, "2", "=SUM(Destination!B2B1)", 19],
+    // "SUM(S!B" replaced by "C"
+    [1, 8, "C", "=C1,B1)", 2],
+  ])(
+    "maps input over %i–%i, partly in a renamed reference, by its address",
+    (start, end, inserted, text, offset) => {
+      const before = draft("=SUM(,B1)", 5, "S!B1");
+      const current = draft("=SUM(,B1)", 5, "Destination!B1");
+      const oldValue = displayDraft(before);
+      const value = oldValue.slice(0, start) + inserted + oldValue.slice(end);
+      expect(
+        rebaseEditorInput(before, current, value, caret(start + 1), {
+          start,
+          end,
+        }),
+      ).toEqual({ input: { text, reference: null }, selection: caret(offset) });
+    },
+  );
+
+  test("restores a live reference when a selection reaches into its rewritten qualifier", () => {
+    // "UM(Sou" replaced by "+"
+    const current = draft("=SUM(,B1)", 5, "X!B1");
+    expect(
+      rebaseEditorInput(picked, current, "=S+rce!B1,B1)", caret(3), {
+        start: 2,
+        end: 8,
+      }),
+    ).toEqual({
+      input: current,
+      selection: caret(9),
+      restoreLiveReference: true,
     });
   });
 
@@ -303,6 +340,38 @@ describe("rebaseEditorInput", () => {
     ).toEqual({
       input: { text: "=SUM(Source!B1x,B1)", reference: null },
       selection: caret(15),
+    });
+  });
+
+  test.each([
+    // "#REF!," replaced by "x"
+    [5, 11, "x", "=SUM(xB1)"],
+    // The whole formula replaced by "5"
+    [0, 14, "5", "5"],
+  ])(
+    "replaces a selection %i–%i past a repaired placeholder whole",
+    (start, end, inserted, text) => {
+      const repaired = draft("=SUM(,B1)", 5, "C1");
+      const oldValue = displayDraft(deleted);
+      const value = oldValue.slice(0, start) + inserted + oldValue.slice(end);
+      const selection = caret(start + inserted.length);
+      expect(
+        rebaseEditorInput(deleted, repaired, value, selection, { start, end }),
+      ).toEqual({ input: { text, reference: null }, selection });
+    },
+  );
+
+  test("puts input after a repaired reference that a selection partly covered", () => {
+    // "M(#R" replaced by "x"
+    const repaired = draft("=SUM(,B1)", 5, "C1");
+    expect(
+      rebaseEditorInput(deleted, repaired, "=SUxEF!,B1)", caret(4), {
+        start: 3,
+        end: 7,
+      }),
+    ).toEqual({
+      input: { text: "=SUM(C1x,B1)", reference: null },
+      selection: caret(8),
     });
   });
 
@@ -436,6 +505,54 @@ describe("draftSelection", () => {
     ).toEqual(selection(18, 19, "backward"));
   });
 
+  test("maps each end of a selection by the part of a renamed reference it is in", () => {
+    const original = draft("=SUM(,B1)", 5, "S!B1");
+    const renamed = draft("=SUM(,B1)", 5, "Destination!B1");
+    const shown = displayDraft(original);
+    const pending = (
+      start: number,
+      end: number,
+      direction: EditorDom["selection"]["direction"] = "none",
+    ) =>
+      draftSelection(
+        renamed,
+        original,
+        dom(shown, start, end, true, direction),
+        stored,
+        false,
+      );
+    // "1," keeps the row digit and the comma after the reference
+    expect(pending(8, 10, "backward")).toEqual(selection(18, 20, "backward"));
+    // "SUM(S!B" keeps the text before the reference and the column letter
+    expect(pending(1, 8)).toEqual(selection(1, 18));
+  });
+
+  test("retries near its place a selection that reaches into a rewritten sheet name", () => {
+    const original = draft("=SUM(,B1)", 5, "Source!B1");
+    const renamed = draft("=SUM(,B1)", 5, "X!B1");
+    const shown = displayDraft(original);
+    const pending = (start: number, end = start) =>
+      draftSelection(renamed, original, dom(shown, start, end), stored, false);
+    // "UM(Sou": its end stays in the sheet name
+    expect(pending(2, 8)).toEqual({ ...selection(2, 6), retry: true });
+    // A caret in "Sou|rce"
+    expect(pending(8)).toEqual({ ...selection(6), retry: true });
+    // "ce!B": only its start is in the rewritten sheet name
+    expect(pending(9, 13)).toEqual({ ...selection(6, 8), retry: true });
+  });
+
+  test("keeps a place in a sheet name when only the address moved", () => {
+    const original = draft("=SUM(,B1)", 5, "Source!B1");
+    const moved = draft("=SUM(,B1)", 5, "Source!B2");
+    const shown = displayDraft(original);
+    const pending = (start: number, end = start) =>
+      draftSelection(moved, original, dom(shown, start, end), stored, false);
+    expect(pending(8)).toEqual(selection(8));
+    expect(pending(2, 8)).toEqual(selection(2, 8));
+    // A caret in the rewritten address retries where it was
+    expect(pending(13)).toEqual({ ...selection(13), retry: true });
+  });
+
   test("keeps the caret after a deleted reference for a pending key", () => {
     const shown = dom("=SUM(Source!B1", 14);
     const deleted = sum("#REF!", true);
@@ -557,6 +674,33 @@ describe("draftSelection", () => {
         true,
       ),
     ).toEqual(selection(5, 8, "backward"));
+  });
+});
+
+describe("redrawKeepsDeletion", () => {
+  const original = draft("=SUM(,B1)", 5, "S!B1");
+  const renamed = draft("=SUM(,B1)", 5, "Destination!B1");
+  const moved = draft("=SUM(,B1)", 5, "S!B2");
+
+  test("lets a deletion in an unchanged address act on the redraw", () => {
+    // Backspace after "B1", Delete before "1", Backspace after "!B"
+    expect(redrawKeepsDeletion(renamed, original, 9, false)).toBe(true);
+    expect(redrawKeepsDeletion(renamed, original, 8, true)).toBe(true);
+    expect(redrawKeepsDeletion(renamed, original, 8, false)).toBe(true);
+  });
+
+  test("lets a deletion beside the reference act on the redraw", () => {
+    expect(redrawKeepsDeletion(renamed, original, 5, false)).toBe(true);
+    expect(redrawKeepsDeletion(renamed, original, 9, true)).toBe(true);
+    expect(redrawKeepsDeletion(renamed, original, 0, false)).toBe(true);
+  });
+
+  test("leaves a deletion of a rewritten character to the shown text", () => {
+    // The bang and the sheet name were rewritten
+    expect(redrawKeepsDeletion(renamed, original, 7, false)).toBe(false);
+    expect(redrawKeepsDeletion(renamed, original, 5, true)).toBe(false);
+    // The row digit itself changed
+    expect(redrawKeepsDeletion(moved, original, 9, false)).toBe(false);
   });
 });
 
