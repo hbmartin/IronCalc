@@ -664,10 +664,9 @@ const Editor = (options: EditorOptions) => {
                     key === "Delete",
                   ))
               ) {
-                // Only the browser knows which text a modified deletion removes,
-                // e.g. a word, and a character in a rewritten part of the
-                // reference has no place in the redraw. Rebase those deletions
-                // against the text they acted on. Others act on the redraw.
+                // Let the browser delete from the text the user saw when the
+                // key uses a modifier or would remove different text after
+                // the redraw.
                 deferredNativeInput.current = synced;
                 return;
               }
