@@ -66,6 +66,80 @@ export function mapSelection(
   return { start: map(selection.start), end: map(selection.end) };
 }
 
+// A caret on a missing reference's placeholder edits the draft at its start
+export function missingTokenAt(
+  { reference }: DraftInput,
+  cursor: number,
+): number | null {
+  return reference?.missing &&
+    cursor >= reference.at &&
+    cursor <= reference.at + reference.text.length
+    ? reference.at
+    : null;
+}
+
+export interface EditorDom {
+  value: string;
+  selection: TextSelection;
+  focused: boolean;
+}
+
+/**
+ * Where an editor puts the selection when it shows `draft`; null leaves it.
+ * `old` is the input this editor last showed for the same draft, `stored` the
+ * draft's own cursor. A pending key passes `selectNewlyMissing: false`: a
+ * placeholder selected under it would be replaced by the key's input.
+ */
+export function draftSelection(
+  draft: DraftInput,
+  old: DraftInput | null,
+  dom: EditorDom,
+  stored: TextSelection,
+  selectNewlyMissing: boolean,
+): TextSelection | null {
+  const value = displayDraft(draft);
+  const token = draft.reference;
+  const oldToken = old?.reference;
+  let selection: TextSelection | null = null;
+  if (!old) {
+    if (dom.focused && dom.value === value) {
+      // The user already placed the caret in this text, e.g. by clicking in
+      // the formula bar to start the draft
+      selection = dom.selection;
+    } else if (!token) {
+      selection = stored;
+    } else {
+      const end = token.at + token.text.length;
+      selection = { start: end, end };
+    }
+  } else if (dom.value !== value) {
+    if (
+      oldToken &&
+      token &&
+      !oldToken.missing &&
+      oldToken.at === token.at &&
+      old.text === draft.text
+    ) {
+      // A peer renamed or deleted the reference under the caret
+      selection = mapSelection(
+        dom.selection,
+        token.at,
+        oldToken.text.length,
+        token.text.length,
+      );
+    } else {
+      // A picked reference, including one that repairs a placeholder, is
+      // followed by the caret
+      const end = token ? token.at + token.text.length : value.length;
+      selection = { start: end, end };
+    }
+  }
+  if (selectNewlyMissing && token?.missing && !oldToken?.missing) {
+    selection = { start: token.at, end: token.at + token.text.length };
+  }
+  return selection;
+}
+
 export function rebaseEditorInput(
   shown: DraftInput,
   current: DraftInput,
