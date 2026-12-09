@@ -216,7 +216,17 @@ function selectionThroughLiveReference(
           newAddress +
           Math.min(inToken - oldAddress, newText.length - newAddress);
   };
-  const start = map(selection.start);
+  // The old token starts at its address when it has no qualifier. A partial
+  // selection starting there keeps its start in the address after a pick.
+  const startsInUnqualifiedAddress =
+    oldAddress === 0 &&
+    newAddress > 0 &&
+    selection.start === at &&
+    selection.end > at &&
+    selection.end < at + oldText.length;
+  const start = startsInUnqualifiedAddress
+    ? at + newAddress
+    : map(selection.start);
   const end = map(selection.end);
   const direction = start === end ? "none" : selection.direction;
   return retry ? { start, end, direction, retry } : { start, end, direction };
@@ -354,21 +364,49 @@ export function redrawKeepsDeletion(
   caret: number,
   forward: boolean,
 ): boolean {
-  const range = forward
-    ? { start: caret, end: caret + 1 }
-    : { start: Math.max(0, caret - 1), end: caret };
-  const selection = draftSelection(
-    draft,
-    old,
-    {
-      value: displayDraft(old),
-      selection: { ...range, direction: "none" },
-      focused: true,
-    },
-    range,
-    false,
+  const shown = displayDraft(old);
+  const redrawn = displayDraft(draft);
+  if (shown === redrawn) {
+    return true;
+  }
+
+  const deletionAt = (offset: number, length: number): TextSelection =>
+    forward
+      ? { start: offset, end: Math.min(offset + 1, length) }
+      : { start: Math.max(0, offset - 1), end: offset };
+  const map = (span: TextSelection) =>
+    draftSelection(
+      draft,
+      old,
+      {
+        value: shown,
+        selection: { ...span, direction: "none" },
+        focused: true,
+      },
+      span,
+      false,
+    );
+  const range = deletionAt(caret, shown.length);
+  const movedRange = map(range);
+  const movedCaret = map(editorCaret(caret));
+  if (
+    !movedRange ||
+    movedRange.retry ||
+    !movedCaret ||
+    movedCaret.retry ||
+    movedCaret.start !== movedCaret.end
+  ) {
+    return false;
+  }
+  // The editor redraws the caret. The browser then chooses what to delete
+  // beside it, which must match where the old deletion span moved.
+  const target = deletionAt(movedCaret.start, redrawn.length);
+  return (
+    target.start === movedRange.start &&
+    target.end === movedRange.end &&
+    shown.slice(range.start, range.end) ===
+      redrawn.slice(target.start, target.end)
   );
-  return !selection?.retry;
 }
 
 type RebasedInput = {

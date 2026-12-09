@@ -228,6 +228,23 @@ describe("rebaseEditorInput", () => {
   });
 
   test.each([
+    [6, "=SUM(Source!C1,B1)", 13],
+    [7, "=SUM(C,B1)", 6],
+  ])(
+    "replays input with an added qualifier when the selection ends at %i",
+    (end, text, offset) => {
+      const original = draft("=SUM(,B1)", 5, "B1");
+      const value = `=SUM(C${displayDraft(original).slice(end)}`;
+      expect(
+        rebaseEditorInput(original, picked, value, caret(6), {
+          start: 5,
+          end,
+        }),
+      ).toEqual({ input: { text, reference: null }, selection: caret(offset) });
+    },
+  );
+
+  test.each([
     // "1," replaced by "2" keeps the row's place in the address
     [8, 10, "2", "=SUM(Destination!B2B1)", 19],
     // "SUM(S!B" replaced by "C"
@@ -527,6 +544,29 @@ describe("draftSelection", () => {
     expect(pending(1, 8)).toEqual(selection(1, 18));
   });
 
+  test("maps the beginning of a partial address selection past an added qualifier", () => {
+    const original = sum("B1");
+    const qualified = sum("Source!B1");
+    const value = displayDraft(original);
+    const pending = (
+      start: number,
+      end: number,
+      direction: EditorDom["selection"]["direction"] = "none",
+    ) =>
+      draftSelection(
+        qualified,
+        original,
+        dom(value, start, end, true, direction),
+        stored,
+        false,
+      );
+    expect(pending(5, 6, "forward")).toEqual(selection(12, 13, "forward"));
+    expect(pending(5, 6, "backward")).toEqual(selection(12, 13, "backward"));
+    expect(pending(4, 5)).toEqual(selection(4, 5));
+    expect(pending(5, 5)).toEqual(selection(5));
+    expect(pending(5, 7)).toEqual(selection(5, 14));
+  });
+
   test("retries near its place a selection that reaches into a rewritten sheet name", () => {
     const original = draft("=SUM(,B1)", 5, "Source!B1");
     const renamed = draft("=SUM(,B1)", 5, "X!B1");
@@ -701,6 +741,24 @@ describe("redrawKeepsDeletion", () => {
     expect(redrawKeepsDeletion(renamed, original, 5, true)).toBe(false);
     // The row digit itself changed
     expect(redrawKeepsDeletion(moved, original, 9, false)).toBe(false);
+  });
+
+  test("defers a deletion that would move when a placeholder is repaired", () => {
+    const deleted = draft("=SUM(,B1)", 5, "#REF!", true);
+    const repaired = draft("=SUM(,B1)", 5, "C1");
+    expect(redrawKeepsDeletion(repaired, deleted, 7, false)).toBe(false);
+    expect(redrawKeepsDeletion(repaired, deleted, 7, true)).toBe(false);
+    // The span before the placeholder keeps its place, but the caret moves.
+    expect(redrawKeepsDeletion(repaired, deleted, 5, false)).toBe(false);
+    expect(redrawKeepsDeletion(repaired, deleted, 10, true)).toBe(true);
+  });
+
+  test("defers forward deletion at the boundary of an added qualifier", () => {
+    const unqualified = draft("=SUM(,B1)", 5, "S1");
+    const qualified = draft("=SUM(,B1)", 5, "Source!S1");
+    // Both parts start with "S", but the caret and the target map differently.
+    expect(redrawKeepsDeletion(qualified, unqualified, 5, true)).toBe(false);
+    expect(redrawKeepsDeletion(qualified, unqualified, 6, false)).toBe(true);
   });
 });
 
