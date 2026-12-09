@@ -2584,11 +2584,11 @@ export const F4KeepsBackwardSelection: Story = {
   },
 };
 
-async function formulaBarWithPickedReference(
+// The formula bar edits "=SUM(,B1)" with the caret at 5, before any pick
+async function formulaBarAtArgument(
   mount: (workbook: ReturnType<typeof renderTestWorkbook>) => Promise<unknown>,
   canvasElement: HTMLElement,
   sheetName = "Source",
-  referenceSheet = 1,
 ) {
   const model = new Model("Formula bar reference", "en", "UTC", "en");
   const actions = createRef<WorkbookActions>();
@@ -2610,7 +2610,17 @@ async function formulaBarWithPickedReference(
   // event: the keyup syncs the draft's cursor now
   fireEvent.keyUp(editor);
   await waitFor(() => expect(state.getEditingCell()?.cursorEnd).toBe(5));
+  return { model, actions, state, container, editor };
+}
 
+async function formulaBarWithPickedReference(
+  mount: (workbook: ReturnType<typeof renderTestWorkbook>) => Promise<unknown>,
+  canvasElement: HTMLElement,
+  sheetName = "Source",
+  referenceSheet = 1,
+) {
+  const { model, actions, state, container, editor } =
+    await formulaBarAtArgument(mount, canvasElement, sheetName);
   model.setSelectedSheet(referenceSheet);
   actions.current?.refresh();
   const { grid, atColumn } = sheetPointer(container, model);
@@ -2888,6 +2898,75 @@ export const BackspaceKeepsMovedReference: Story = {
   },
 };
 
+// Stage a pick of row 1 in `column` just before React handles the next key,
+// while the textarea still displays the text the user saw
+function pickAtKeydown(
+  editor: HTMLTextAreaElement,
+  state: WorkbookState,
+  sheet: number,
+  column: number,
+) {
+  const staged: { valueAtKeydown?: string } = {};
+  editor.addEventListener(
+    "keydown",
+    () => {
+      staged.valueAtKeydown = editor.value;
+      state.setEditingReference(
+        {
+          sheet,
+          rowStart: 1,
+          rowEnd: 1,
+          columnStart: column,
+          columnEnd: column,
+        },
+        1,
+        column,
+      );
+    },
+    { capture: true, once: true },
+  );
+  return staged;
+}
+
+// A collapsed deletion as the browser performs it natively: beforeinput
+// reports the caret, not the deleted character
+function deleteNativeCharacter(editor: HTMLTextAreaElement, forward: boolean) {
+  const { value, selectionStart: caret } = editor;
+  const input = {
+    bubbles: true,
+    inputType: forward ? "deleteContentForward" : "deleteContentBackward",
+  };
+  if (
+    !editor.dispatchEvent(
+      new InputEvent("beforeinput", { ...input, cancelable: true }),
+    )
+  ) {
+    return;
+  }
+  const start = forward ? caret : Math.max(0, caret - 1);
+  const end = forward ? Math.min(caret + 1, value.length) : caret;
+  Object.getOwnPropertyDescriptor(
+    HTMLTextAreaElement.prototype,
+    "value",
+  )?.set?.call(editor, value.slice(0, start) + value.slice(end));
+  editor.setSelectionRange(start, start);
+  editor.dispatchEvent(new InputEvent("input", input));
+}
+
+// The formula bar shows the reference repaired by a peer's sheet deletion as
+// "=SUM(#REF!,B1)", with the caret on the placeholder
+async function formulaBarOnDeletedReference(
+  mount: (workbook: ReturnType<typeof renderTestWorkbook>) => Promise<unknown>,
+  canvasElement: HTMLElement,
+) {
+  const picked = await formulaBarWithPickedReference(mount, canvasElement);
+  editAsPeer(picked.model, (peer) => peer.deleteSheet(1));
+  picked.actions.current?.refresh();
+  await waitFor(() => expect(picked.editor).toHaveValue("=SUM(#REF!,B1)"));
+  picked.editor.setSelectionRange(7, 7);
+  return picked;
+}
+
 function deleteDuringReferencePick(
   key: "Backspace" | "Delete",
   change: "repair" | "qualify",
@@ -2897,51 +2976,35 @@ function deleteDuringReferencePick(
     globals: { locale: "en-US" },
     play: async ({ mount, canvasElement }) => {
       const repairing = change === "repair";
-      const { model, actions, state, editor } =
-        await formulaBarWithPickedReference(
-          mount,
-          canvasElement,
-          "Source",
-          repairing ? 1 : 0,
-        );
-      const shown = repairing ? "=SUM(#REF!,B1)" : "=SUM(B1,B1)";
-      if (repairing) {
-        editAsPeer(model, (peer) => peer.deleteSheet(1));
-        actions.current?.refresh();
-        await waitFor(() => expect(editor).toHaveValue(shown));
-      }
-      const caret = repairing ? 7 : 5;
-      editor.setSelectionRange(caret, caret);
-      const sheet = repairing ? 0 : 1;
-      const column = repairing ? 3 : 2;
-      let valueAtKeydown: string | undefined;
-      // Stage the pick just before React handles the key, while the textarea
-      // still displays the previous reference.
-      editor.addEventListener(
-        "keydown",
-        () => {
-          valueAtKeydown = editor.value;
-          state.setEditingReference(
-            {
-              sheet,
-              rowStart: 1,
-              rowEnd: 1,
-              columnStart: column,
-              columnEnd: column,
-            },
-            1,
-            column,
+      const { state, editor } = repairing
+        ? await formulaBarOnDeletedReference(mount, canvasElement)
+        : await formulaBarWithPickedReference(
+            mount,
+            canvasElement,
+            "Source",
+            0,
           );
-        },
-        { capture: true, once: true },
-      );
+      const shown = repairing ? "=SUM(#REF!,B1)" : "=SUM(B1,B1)";
+      if (!repairing) {
+        editor.setSelectionRange(5, 5);
+      }
+      const staged = repairing
+        ? pickAtKeydown(editor, state, 0, 3)
+        : pickAtKeydown(editor, state, 1, 2);
       await userEvent.keyboard(`{${key}}`);
-      await expect(valueAtKeydown).toBe(shown);
-      const reference = repairing ? "C1" : "Source!B1";
-      await expect(editor).toHaveValue(`=SUM(${reference},B1)`);
-      await expect(state.getEditingCell()?.referencedRange?.str).toBe(
-        reference,
-      );
+      await expect(staged.valueAtKeydown).toBe(shown);
+      if (repairing) {
+        // The character was on the placeholder, which the pick replaced
+        await expect(editor).toHaveValue("=SUM(C1,B1)");
+        await expect(state.getEditingCell()?.referencedRange?.str).toBe("C1");
+      } else {
+        // The "B" the user saw is still the first character of the address
+        await expect(editor).toHaveValue("=SUM(Source!1,B1)");
+        await expect([editor.selectionStart, editor.selectionEnd]).toEqual([
+          12, 12,
+        ]);
+        await expect(state.getEditingCell()?.referencedRange).toBeNull();
+      }
     },
   };
 }
@@ -2956,10 +3019,46 @@ export const DeleteKeepsJustRepairedReference = deleteDuringReferencePick(
   "repair",
 );
 
-export const DeleteKeepsAddedQualifier = deleteDuringReferencePick(
+export const DeleteActsOnAddressAfterAddedQualifier = deleteDuringReferencePick(
   "Delete",
   "qualify",
 );
+
+export const CtrlHKeepsJustRepairedReference: Story = {
+  args: { direction: "undo" },
+  globals: { locale: "en-US" },
+  play: async ({ mount, canvasElement }) => {
+    const { state, editor } = await formulaBarOnDeletedReference(
+      mount,
+      canvasElement,
+    );
+    const staged = pickAtKeydown(editor, state, 0, 3);
+    // user-event has no macOS text bindings: delete as Ctrl+H does natively
+    const chord = { key: "h", ctrlKey: true };
+    if (await fireEvent.keyDown(editor, chord)) {
+      deleteNativeCharacter(editor, false);
+    }
+    await fireEvent.keyUp(editor, chord);
+    await expect(staged.valueAtKeydown).toBe("=SUM(#REF!,B1)");
+    await expect(editor).toHaveValue("=SUM(C1,B1)");
+    await expect(state.getEditingCell()?.referencedRange?.str).toBe("C1");
+  },
+};
+
+export const BackspaceDuringFirstPickDeletesShownText: Story = {
+  args: { direction: "undo" },
+  globals: { locale: "en-US" },
+  play: async ({ mount, canvasElement }) => {
+    const { state, editor } = await formulaBarAtArgument(mount, canvasElement);
+    const staged = pickAtKeydown(editor, state, 0, 2);
+    await userEvent.keyboard("{Backspace}");
+    await expect(staged.valueAtKeydown).toBe("=SUM(,B1)");
+    // The key deleted the "(" the user saw. The pick stays after it.
+    await expect(editor).toHaveValue("=SUMB1,B1)");
+    await expect([editor.selectionStart, editor.selectionEnd]).toEqual([4, 4]);
+    await expect(state.getEditingText()).toBe("=SUMB1,B1)");
+  },
+};
 
 export const EditorCommandsKeepRewrittenQualifier: Story = {
   args: { direction: "undo" },
