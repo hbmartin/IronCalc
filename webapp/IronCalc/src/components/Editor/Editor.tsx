@@ -344,14 +344,25 @@ const Editor = (options: EditorOptions) => {
   }, [canEdit, workbookState, model, endLostDraft, onTextUpdated, type]);
 
   const applyUserInput = useCallback(
-    (value: string, selection: TextSelection) => {
+    (
+      value: string,
+      selection: TextSelection,
+      direction?: EditorSelection["direction"],
+    ) => {
       const textarea = textareaRef.current;
       if (!textarea) {
         return;
       }
       beforeInput.current = readSelection(textarea);
       textarea.value = value;
-      textarea.setSelectionRange(selection.start, selection.end);
+      const { start, end } = selection;
+      // onChange keeps the direction it reads back, e.g. of a backward
+      // selection whose reference F4 cycled
+      textarea.setSelectionRange(
+        start,
+        end,
+        start === end ? "none" : direction,
+      );
       onChange();
     },
     [onChange],

@@ -29,6 +29,7 @@ function changedSpan(before: string, after: string, selection?: TextSelection) {
         start,
         end,
         inserted: after.slice(start, after.length - suffix.length),
+        exact: true,
       };
     }
   }
@@ -47,7 +48,7 @@ function changedSpan(before: string, after: string, selection?: TextSelection) {
     end -= 1;
     afterEnd -= 1;
   }
-  return { start, end, inserted: after.slice(start, afterEnd) };
+  return { start, end, inserted: after.slice(start, afterEnd), exact: false };
 }
 
 // Map the DOM selection through a rewrite of one token, using UTF-16 offsets.
@@ -264,50 +265,39 @@ export function rebaseEditorInput(
   const oldAt = oldToken?.at ?? token.at;
   const oldLength = oldToken?.text.length ?? 0;
   const oldEnd = oldAt + oldLength;
-  const { start, end, inserted } = changedSpan(shownValue, value, beforeInput);
+  const { start, end, inserted, exact } = changedSpan(
+    shownValue,
+    value,
+    beforeInput,
+  );
   const before = end <= oldAt && (start < oldAt || oldLength > 0);
   const after = start >= oldEnd;
 
   if (!before && !after) {
-    // A live reference may be edited as ordinary text. A missing reference
-    // is an atomic placeholder and only a full replacement repairs it.
-    if (!token.missing || (oldLength > 0 && start <= oldAt && end >= oldEnd)) {
+    // A whole-reference replacement is ordinary text, and repairs a missing one
+    if (oldLength > 0 && start <= oldAt && end >= oldEnd) {
       return { input: { text: value, reference: null }, selection };
     }
-
-    // Input can arrive before the editor redraws the deleted reference, for
-    // example during composition or a paste without a keydown. Keep the same
-    // part of the edit that the keyboard path would have allowed.
-    const overlap =
+    // Input can arrive before the editor redraws a reference a peer changed,
+    // for example during composition or a paste without a keydown. Replay it
+    // as the keyboard path would. Only the pre-input selection says where the
+    // edit was: a diff can place it anywhere in text the reference shares.
+    const redrawn =
       oldToken &&
-      !oldToken.missing &&
-      oldAt === token.at &&
-      shown.text === current.text
-        ? partialReferenceOverlap({ start, end }, oldAt, oldEnd)
+      oldToken.at === token.at &&
+      shown.text === current.text &&
+      shownValue !== displayDraft(current);
+    const replayed =
+      redrawn && exact
+        ? replayEdit(shown, current, { start, end }, inserted, selection)
         : null;
-    if (overlap === "inside") {
-      const text =
-        current.text.slice(0, token.at) +
-        inserted +
-        current.text.slice(token.at);
-      const caret = token.at + token.text.length + inserted.length;
-      return {
-        input: { text, reference: token },
-        selection: { start: caret, end: caret },
-      };
+    if (replayed) {
+      return replayed;
     }
-    if (overlap) {
-      // The browser already removed part of the reference. Replace the
-      // surviving fragment with the placeholder and map the selection over it.
-      const at = overlap === "before" ? start + inserted.length : oldAt;
-      const length = overlap === "before" ? oldEnd - end : start - oldAt;
-      return {
-        input: {
-          text: value.slice(0, at) + value.slice(at + length),
-          reference: { ...token, at },
-        },
-        selection: mapSelection(selection, at, length, token.text.length),
-      };
+    // A live reference may be edited as ordinary text. A missing reference
+    // is an atomic placeholder and only a full replacement repairs it.
+    if (!token.missing) {
+      return { input: { text: value, reference: null }, selection };
     }
     return {
       input: current,
@@ -334,4 +324,45 @@ export function rebaseEditorInput(
       : { text: displayDraft({ text, reference }), reference: null },
     selection: mapped,
   };
+}
+
+// Apply an edit of `shown` to `current`, which shows the same draft with
+// its reference redrawn. The replaced span moves as a pending key's selection
+// does, then the edit is rebased as if the redrawn text had been shown.
+function replayEdit(
+  shown: DraftInput,
+  current: DraftInput,
+  span: TextSelection,
+  inserted: string,
+  after: TextSelection,
+): { input: DraftInput; selection: TextSelection } | null {
+  const moved = draftSelection(
+    current,
+    shown,
+    {
+      value: displayDraft(shown),
+      selection: { ...span, direction: "none" },
+      focused: true,
+    },
+    span,
+    false,
+  );
+  if (!moved) {
+    return null;
+  }
+  const currentValue = displayDraft(current);
+  const value =
+    currentValue.slice(0, moved.start) +
+    inserted +
+    currentValue.slice(moved.end);
+  // The selection after the input lies in the inserted text
+  const place = (offset: number) =>
+    moved.start + Math.max(0, Math.min(offset - span.start, inserted.length));
+  return rebaseEditorInput(
+    current,
+    current,
+    value,
+    { start: place(after.start), end: place(after.end) },
+    { start: moved.start, end: moved.end },
+  );
 }

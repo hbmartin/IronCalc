@@ -170,6 +170,82 @@ describe("rebaseEditorInput", () => {
     );
     expect(result.input.text).toBe("=SUM(A1A2A1:)");
   });
+
+  test("rejects input over a deleted reference that a diff cannot place", () => {
+    // Without the pre-input selection these read as edits inside "Source!B1"
+    const rejected = { input: deleted, selection: { start: 5, end: 10 } };
+    // "B2" pasted over "B1,"
+    expect(
+      rebaseEditorInput(picked, deleted, "=SUM(Source!B2B1)", caret(14)),
+    ).toEqual(rejected);
+    // "Sheet2!B1" pasted over the whole reference
+    expect(
+      rebaseEditorInput(picked, deleted, "=SUM(Sheet2!B1,B1)", caret(14)),
+    ).toEqual(rejected);
+    // "S" typed in front of the reference
+    expect(
+      rebaseEditorInput(picked, deleted, "=SUM(SSource!B1,B1)", caret(6)),
+    ).toEqual(rejected);
+  });
+
+  test("places input beside a deleted reference by the pre-input selection", () => {
+    expect(
+      rebaseEditorInput(picked, deleted, "=SUM(Source!B2B1)", caret(14), {
+        start: 12,
+        end: 15,
+      }),
+    ).toEqual({
+      input: draft("=SUM(B2B1)", 5, "#REF!", true),
+      selection: caret(12),
+    });
+    expect(
+      rebaseEditorInput(
+        picked,
+        deleted,
+        "=SUM(SSource!B1,B1)",
+        caret(6),
+        caret(5),
+      ),
+    ).toEqual({
+      input: draft("=SUM(S,B1)", 6, "#REF!", true),
+      selection: caret(6),
+    });
+  });
+
+  test("replays input over a renamed reference like a pending key", () => {
+    // A pending key's selection of "B1," maps to "," in "X!B1,"
+    const moved = draft("=SUM(,B1)", 5, "X!B1");
+    expect(
+      rebaseEditorInput(picked, moved, "=SUM(Source!+B1)", caret(13), {
+        start: 12,
+        end: 15,
+      }),
+    ).toEqual({
+      input: { text: "=SUM(X!B1+B1)", reference: null },
+      selection: caret(10),
+    });
+    expect(
+      rebaseEditorInput(shown, renamed, "=1+Sour", caret(7), {
+        start: 7,
+        end: 12,
+      }),
+    ).toEqual({
+      input: { text: "=1+Data", reference: null },
+      selection: caret(7),
+    });
+  });
+
+  test("puts input after a reference that repairs the placeholder it overlapped", () => {
+    expect(
+      rebaseEditorInput(deleted, picked, "=SUM(#Rx,B1)", caret(8), {
+        start: 7,
+        end: 10,
+      }),
+    ).toEqual({
+      input: { text: "=SUM(Source!B1x,B1)", reference: null },
+      selection: caret(15),
+    });
+  });
 });
 
 describe("draftSelection", () => {
