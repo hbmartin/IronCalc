@@ -2587,6 +2587,7 @@ export const F4KeepsBackwardSelection: Story = {
 async function formulaBarWithPickedReference(
   mount: (workbook: ReturnType<typeof renderTestWorkbook>) => Promise<unknown>,
   canvasElement: HTMLElement,
+  sheetName = "Source",
 ) {
   const model = new Model("Formula bar reference", "en", "UTC", "en");
   const actions = createRef<WorkbookActions>();
@@ -2595,7 +2596,7 @@ async function formulaBarWithPickedReference(
   model.setUserInput(0, 1, 2, "8");
   model.setUserInput(0, 1, 3, "3");
   model.newSheet();
-  model.renameSheet(1, "Source");
+  model.renameSheet(1, sheetName);
   model.setUserInput(1, 1, 2, "2");
   model.setSelectedSheet(0);
   await mount(renderTestWorkbook(model, actions, state));
@@ -2614,7 +2615,7 @@ async function formulaBarWithPickedReference(
   const { grid, atColumn } = sheetPointer(container, model);
   fireEvent.pointerDown(grid, atColumn(2));
   fireEvent.pointerUp(grid, atColumn(2));
-  await waitFor(() => expect(editor).toHaveValue("=SUM(Source!B1,B1)"));
+  await waitFor(() => expect(editor).toHaveValue(`=SUM(${sheetName}!B1,B1)`));
   return { model, actions, state, container, editor };
 }
 
@@ -2752,6 +2753,161 @@ export const KeyReplacesTextBesideRenamedReference = editBesideRenamedReference(
 
 export const NativeInputReplacesTextBesideRenamedReference =
   editBesideRenamedReference((editor) => replaceNativeSelection(editor, "+"));
+
+function editRowOfRenamedReference(
+  insert: (editor: HTMLTextAreaElement) => void | Promise<void>,
+): Story {
+  return {
+    args: { direction: "undo" },
+    globals: { locale: "en-US" },
+    play: async ({ mount, canvasElement }) => {
+      const { model, state, editor } = await formulaBarWithPickedReference(
+        mount,
+        canvasElement,
+        "S",
+      );
+      model.setUserInput(1, 2, 2, "20");
+      editor.setSelectionRange(8, 9, "backward");
+      editAsPeer(model, (peer) => peer.renameSheet(1, "Destination"));
+      await expect(editor).toHaveValue("=SUM(S!B1,B1)");
+
+      await insert(editor);
+      const formula = "=SUM(Destination!B2,B1)";
+      await expect(editor).toHaveValue(formula);
+      await expect(state.getEditingText()).toBe(formula);
+      await expect([editor.selectionStart, editor.selectionEnd]).toEqual([
+        19, 19,
+      ]);
+      await userEvent.keyboard("{Enter}");
+      await expect(model.getCellContent(0, 1, 1)).toBe(formula);
+      await expect(model.getFormattedCellValue(0, 1, 1)).toBe("28");
+    },
+  };
+}
+
+export const KeyEditsRowOfRenamedReference = editRowOfRenamedReference(
+  async () => {
+    await userEvent.keyboard("2");
+  },
+);
+
+export const NativeInputEditsRowOfRenamedReference = editRowOfRenamedReference(
+  (editor) => replaceNativeSelection(editor, "2"),
+);
+
+export const NativeInputWithoutBeforeInputKeepsRenamedReference: Story = {
+  args: { direction: "undo" },
+  globals: { locale: "en-US" },
+  play: async ({ mount, canvasElement }) => {
+    const { model, actions, state, editor } =
+      await formulaBarWithPickedReference(mount, canvasElement);
+    editor.setSelectionRange(12, 15);
+    editAsPeer(model, (peer) => peer.renameSheet(1, "X"));
+    await expect(editor).toHaveValue("=SUM(Source!B1,B1)");
+
+    replaceNativeSelection(editor, "+", { beforeInput: false });
+    await expect(editor).toHaveValue("=SUM(X!B1,B1)");
+    await expect([editor.selectionStart, editor.selectionEnd]).toEqual([9, 9]);
+    await expect(state.getEditingCell()?.missingReferenceAt).toBeNull();
+
+    // A second rename proves that the rejected edit kept the live anchor.
+    editAsPeer(model, (peer) => peer.renameSheet(1, "Next"));
+    actions.current?.refresh();
+    await waitFor(() => expect(editor).toHaveValue("=SUM(Next!B1,B1)"));
+    editor.setSelectionRange(12, 13);
+    replaceNativeSelection(editor, "+");
+    await userEvent.keyboard("{Enter}");
+    await expect(model.getCellContent(0, 1, 1)).toBe("=SUM(Next!B1+B1)");
+  },
+};
+
+export const ShiftedKeyKeepsRewrittenQualifier: Story = {
+  args: { direction: "undo" },
+  globals: { locale: "en-US" },
+  play: async ({ mount, canvasElement }) => {
+    const { model, state, editor } = await formulaBarWithPickedReference(
+      mount,
+      canvasElement,
+    );
+    editor.setSelectionRange(6, 8);
+    editAsPeer(model, (peer) => peer.renameSheet(1, "X"));
+    await expect(editor).toHaveValue("=SUM(Source!B1,B1)");
+
+    await userEvent.keyboard("{Shift>}+{/Shift}");
+    await expect(editor).toHaveValue("=SUM(X!B1,B1)");
+    await expect(state.getEditingCell()?.referencedRange?.str).toBe("X!B1");
+    await expect([editor.selectionStart, editor.selectionEnd]).toEqual([9, 9]);
+  },
+};
+
+export const BackspaceKeepsMovedReference: Story = {
+  args: { direction: "undo" },
+  globals: { locale: "en-US" },
+  play: async ({ mount, canvasElement }) => {
+    const { model, state, editor } = await formulaBarWithPickedReference(
+      mount,
+      canvasElement,
+    );
+    editor.setSelectionRange(14, 14);
+    editAsPeer(model, (peer) => peer.insertRows(1, 1, 1));
+    await expect(editor).toHaveValue("=SUM(Source!B1,B1)");
+
+    await userEvent.keyboard("{Backspace}");
+    await expect(editor).toHaveValue("=SUM(Source!B2,B1)");
+    await expect(state.getEditingCell()?.referencedRange?.str).toBe(
+      "Source!B2",
+    );
+  },
+};
+
+export const EditorCommandsKeepRewrittenQualifier: Story = {
+  args: { direction: "undo" },
+  globals: { locale: "en-US" },
+  play: async ({ mount, canvasElement }) => {
+    const { model, state, editor } = await formulaBarWithPickedReference(
+      mount,
+      canvasElement,
+    );
+    editor.setSelectionRange(6, 8);
+    editAsPeer(model, (peer) => peer.renameSheet(1, "X"));
+    await userEvent.keyboard("{F4}");
+    await expect(editor).toHaveValue("=SUM(X!B1,B1)");
+
+    editor.setSelectionRange(5, 6);
+    editAsPeer(model, (peer) => peer.renameSheet(1, "Next"));
+    await userEvent.keyboard("{Alt>}{Enter}{/Alt}");
+    await expect(editor).toHaveValue("=SUM(Next!B1,B1)");
+    await expect(state.getEditingCell()?.referencedRange?.str).toBe("Next!B1");
+  },
+};
+
+export const CompositionFollowsRepairedPlaceholder: Story = {
+  args: { direction: "undo" },
+  globals: { locale: "en-US" },
+  play: async ({ mount, canvasElement }) => {
+    const { model, actions, state, container, editor } =
+      await formulaBarWithPickedReference(mount, canvasElement);
+    editAsPeer(model, (peer) => peer.deleteSheet(1));
+    actions.current?.refresh();
+    await waitFor(() => expect(editor).toHaveValue("=SUM(#REF!,B1)"));
+    editor.setSelectionRange(5, 5);
+    fireEvent.compositionStart(editor, { data: "" });
+
+    const { grid, atColumn } = sheetPointer(container, model);
+    fireEvent.pointerDown(grid, atColumn(3));
+    fireEvent.pointerUp(grid, atColumn(3));
+    await expect(state.getEditingText()).toBe("=SUM(C1,B1)");
+    await expect(editor).toHaveValue("=SUM(#REF!,B1)");
+
+    replaceNativeSelection(editor, "-1");
+    fireEvent.compositionEnd(editor, { data: "-1" });
+    await expect(editor).toHaveValue("=SUM(C1-1,B1)");
+    await expect([editor.selectionStart, editor.selectionEnd]).toEqual([9, 9]);
+    await userEvent.keyboard("{Enter}");
+    await expect(model.getCellContent(0, 1, 1)).toBe("=SUM(C1-1,B1)");
+    await expect(model.getFormattedCellValue(0, 1, 1)).toBe("10");
+  },
+};
 
 export const RepairKeepsSelectionBesideDeletedReference: Story = {
   args: { direction: "undo" },
