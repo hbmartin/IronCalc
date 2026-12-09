@@ -107,6 +107,21 @@ function readSelection(textarea: HTMLTextAreaElement): EditorSelection {
   };
 }
 
+const noneDirectionCoercion = new WeakMap<Document, boolean>();
+
+function coercesNoneToForward(document: Document): boolean {
+  const cached = noneDirectionCoercion.get(document);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const probe = document.createElement("textarea");
+  probe.value = "a";
+  probe.setSelectionRange(0, 1, "none");
+  const coerces = probe.selectionDirection === "forward";
+  noneDirectionCoercion.set(document, coerces);
+  return coerces;
+}
+
 function writeDraft(
   textarea: HTMLTextAreaElement,
   draft: RenderedDraft,
@@ -131,7 +146,15 @@ function writeDraft(
   if (!old || textarea.value !== value) {
     textarea.value = value;
   }
-  if (selection && !sameSelection(selection, readSelection(textarea))) {
+  if (!selection) {
+    return;
+  }
+  const actual = readSelection(textarea);
+  const coerces =
+    selection.direction === "none" &&
+    actual.direction === "forward" &&
+    coercesNoneToForward(textarea.ownerDocument);
+  if (!sameSelection(selection, actual, coerces)) {
     textarea.setSelectionRange(
       selection.start,
       selection.end,

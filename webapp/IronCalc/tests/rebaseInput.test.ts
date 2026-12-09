@@ -68,6 +68,76 @@ describe("rebaseEditorInput", () => {
     expect(result.selection).toEqual(caret(9));
   });
 
+  const picked = draft("=SUM(,B1)", 5, "Source!B1");
+  const deleted = draft("=SUM(,B1)", 5, "#REF!", true);
+
+  test("keeps input replacing part of the reference and the following comma", () => {
+    const result = rebaseEditorInput(
+      picked,
+      deleted,
+      "=SUM(Source!+B1)",
+      { start: 12, end: 13 },
+      { start: 12, end: 15 },
+    );
+    expect(result.input).toEqual(draft("=SUM(+B1)", 5, "#REF!", true));
+    expect(result.selection).toEqual({ start: 10, end: 11 });
+  });
+
+  test("keeps input before the reference and moves the placeholder in UTF-16 offsets", () => {
+    const result = rebaseEditorInput(
+      picked,
+      deleted,
+      "=S😀rce!B1,B1)",
+      caret(4),
+      { start: 2, end: 8 },
+    );
+    expect(result.input).toEqual(draft("=S😀,B1)", 4, "#REF!", true));
+    expect(result.selection).toEqual(caret(4));
+  });
+
+  test("keeps a deletion of text beside the reference", () => {
+    const result = rebaseEditorInput(
+      picked,
+      deleted,
+      "=SUM(Source!B1)",
+      caret(12),
+      { start: 12, end: 15 },
+    );
+    expect(result.input).toEqual(draft("=SUM(B1)", 5, "#REF!", true));
+    expect(result.selection).toEqual(caret(10));
+  });
+
+  test("moves input wholly inside the old reference after the placeholder", () => {
+    expect(
+      rebaseEditorInput(picked, deleted, "=SUM(x!B1,B1)", caret(6), {
+        start: 5,
+        end: 11,
+      }),
+    ).toEqual({
+      input: draft("=SUM(x,B1)", 5, "#REF!", true),
+      selection: caret(11),
+    });
+  });
+
+  test("still replaces the entire old reference when it was selected", () => {
+    const selection = caret(7);
+    expect(
+      rebaseEditorInput(picked, deleted, "=SUM(C1,B1)", selection, {
+        start: 5,
+        end: 14,
+      }),
+    ).toEqual({ input: { text: "=SUM(C1,B1)", reference: null }, selection });
+  });
+
+  test("rejects a partial replacement that touches an already visible placeholder", () => {
+    expect(
+      rebaseEditorInput(deleted, deleted, "=SUM(#RE+B1)", caret(9), {
+        start: 8,
+        end: 11,
+      }),
+    ).toEqual({ input: deleted, selection: { start: 5, end: 10 } });
+  });
+
   test("moves the missing position after an edit before it", () => {
     const result = rebaseEditorInput(missing, missing, "=10+#REF!", caret(3));
     expect(result.input).toEqual(draft("=10+", 4, "#REF!", true));
@@ -329,25 +399,33 @@ describe("sameSelection", () => {
     direction: "forward" | "backward" | "none",
   ) => ({ start, end, direction });
 
-  test("treats a reported forward direction as none", () => {
-    expect(sameSelection(at(5, 10, "none"), at(5, 10, "forward"))).toBe(true);
-    expect(sameSelection(at(5, 10, "forward"), at(5, 10, "none"))).toBe(true);
+  test("accepts a reported forward direction only when the browser coerces none", () => {
+    const none = at(5, 10, "none");
+    const forward = at(5, 10, "forward");
+    expect(sameSelection(none, forward, true)).toBe(true);
+    expect(sameSelection(none, forward, false)).toBe(false);
+    expect(sameSelection(forward, none, false)).toBe(false);
+    expect(sameSelection(forward, forward, false)).toBe(true);
+    expect(sameSelection(none, none, false)).toBe(true);
   });
 
   test("tells a backward selection apart", () => {
-    expect(sameSelection(at(5, 10, "backward"), at(5, 10, "forward"))).toBe(
-      false,
-    );
-    expect(sameSelection(at(5, 10, "none"), at(5, 10, "backward"))).toBe(false);
-    expect(sameSelection(at(5, 10, "backward"), at(5, 10, "backward"))).toBe(
-      true,
-    );
+    const backward = at(5, 10, "backward");
+    expect(sameSelection(backward, at(5, 10, "forward"), true)).toBe(false);
+    expect(sameSelection(at(5, 10, "none"), backward, true)).toBe(false);
+    expect(sameSelection(backward, backward, false)).toBe(true);
   });
 
   test("ignores the direction of a caret but not its offsets", () => {
-    expect(sameSelection(at(5, 5, "none"), at(5, 5, "backward"))).toBe(true);
-    expect(sameSelection(at(5, 5, "none"), at(6, 6, "none"))).toBe(false);
-    expect(sameSelection(at(5, 10, "none"), at(5, 9, "none"))).toBe(false);
+    expect(sameSelection(at(5, 5, "none"), at(5, 5, "backward"), false)).toBe(
+      true,
+    );
+    expect(sameSelection(at(5, 5, "none"), at(6, 6, "none"), false)).toBe(
+      false,
+    );
+    expect(sameSelection(at(5, 10, "none"), at(5, 9, "forward"), true)).toBe(
+      false,
+    );
   });
 });
 

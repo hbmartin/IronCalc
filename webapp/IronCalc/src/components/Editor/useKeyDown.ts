@@ -646,12 +646,15 @@ export const useKeyDown = (options: Options) => {
             start,
             end,
           );
+          event.stopPropagation();
+          event.preventDefault();
+          if (newText === value && newStart === start && newEnd === end) {
+            return;
+          }
+
           const newChars = Array.from(newText);
           const selectionStart = newChars.slice(0, newStart).join("").length;
           const selectionEnd = newChars.slice(0, newEnd).join("").length;
-
-          event.stopPropagation();
-          event.preventDefault();
           onUserInput(newText, { start: selectionStart, end: selectionEnd });
           return;
         }
