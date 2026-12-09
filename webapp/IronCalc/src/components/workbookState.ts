@@ -535,6 +535,19 @@ export class WorkbookState {
     cell.missingReferenceAt = missingReferenceAt;
   }
 
+  /**
+   * Follows the caret the user moved in the editor, so a pick lands where it
+   * shows. A pending reference is drawn at the cursor and stays where it is:
+   * the next input turns it into text.
+   */
+  setEditingSelection(cell: EditingCell, start: number, end: number) {
+    if (cell.referencedRange) {
+      return;
+    }
+    cell.cursorStart = start;
+    cell.cursorEnd = end;
+  }
+
   clearEditingCell() {
     const cell = this.cell;
     this.cell = null;

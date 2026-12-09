@@ -60,7 +60,8 @@ import type { EditingCell, WorkbookState } from "../workbookState";
 import {
   type DraftInput,
   displayDraft,
-  mapSelection,
+  draftSelection,
+  missingTokenAt,
   rebaseEditorInput,
   type TextSelection,
 } from "./rebaseInput";
@@ -104,39 +105,33 @@ function writeDraft(
   textarea: HTMLTextAreaElement,
   draft: RenderedDraft,
   previous: RenderedDraft | null,
+  selectNewlyMissing = true,
 ) {
   const value = displayDraft(draft.input);
-  const token = draft.input.reference;
   const old = previous?.cell === draft.cell ? previous.input : null;
-  const oldToken = old?.reference;
-  const newlyMissing = token?.missing && !oldToken?.missing;
-  const selection = readSelection(textarea);
+  const selection = draftSelection(
+    draft.input,
+    old,
+    {
+      value: textarea.value,
+      selection: readSelection(textarea),
+      focused: textarea.ownerDocument.activeElement === textarea,
+    },
+    { start: draft.cell.cursorStart, end: draft.cell.cursorEnd },
+    selectNewlyMissing,
+  );
   // Set the live value on a new draft even when React's defaultValue already
   // matches. An untouched textarea can otherwise reset its caret on focus.
   if (!old || textarea.value !== value) {
     textarea.value = value;
-    if (
-      oldToken &&
-      token &&
-      oldToken.at === token.at &&
-      old?.text === draft.input.text
-    ) {
-      const mapped = mapSelection(
-        selection,
-        token.at,
-        oldToken.text.length,
-        token.text.length,
-      );
-      textarea.setSelectionRange(mapped.start, mapped.end);
-    } else if (!old && !token) {
-      textarea.setSelectionRange(draft.cell.cursorStart, draft.cell.cursorEnd);
-    } else {
-      const caret = token ? token.at + token.text.length : value.length;
-      textarea.setSelectionRange(caret, caret);
-    }
   }
-  if (newlyMissing) {
-    textarea.setSelectionRange(token.at, token.at + token.text.length);
+  // Rewriting an unchanged selection would drop its direction
+  if (
+    selection &&
+    (selection.start !== textarea.selectionStart ||
+      selection.end !== textarea.selectionEnd)
+  ) {
+    textarea.setSelectionRange(selection.start, selection.end);
   }
 }
 
@@ -272,7 +267,10 @@ const Editor = (options: EditorOptions) => {
       return;
     }
     const current = workbookState.getEditingInput();
-    if (!shown || textarea.value === displayDraft(shown)) {
+    // The formula bar starts a draft on pointerdown without drawing it. Until
+    // this editor draws the draft, its textarea still shows the draft's text.
+    const base = shown ?? current;
+    if (textarea.value === displayDraft(base)) {
       // This includes an input event delivered again after compositionend.
       writeDraft(textarea, { cell, input: current }, rendered.current);
       rendered.current = { cell, input: current };
@@ -281,7 +279,7 @@ const Editor = (options: EditorOptions) => {
       return;
     }
     const rebased = rebaseEditorInput(
-      shown,
+      base,
       current,
       textarea.value,
       readSelection(textarea),
@@ -396,18 +394,18 @@ const Editor = (options: EditorOptions) => {
       helperDismissal?.cell === cell &&
       helperDismissal.revision === cell.inputRevision
     );
-  const missing = input.reference?.missing ? input.reference : null;
-  const atMissingToken =
-    missing &&
-    cursor >= missing.at &&
-    cursor <= missing.at + missing.text.length;
+  // On a missing reference the helper completes the text in front of its
+  // placeholder, so a completion is also applied there.
+  const missingAt = missingTokenAt(input, cursor);
   const completion = helperActive
     ? getCompletion(
         model,
-        atMissingToken ? input.text : mtext,
-        atMissingToken ? missing.at : cursor,
+        missingAt === null ? mtext : input.text,
+        missingAt ?? cursor,
       )
     : null;
+  const completionCursor = (textarea: HTMLTextAreaElement) =>
+    missingAt ?? textarea.selectionStart;
 
   const showHelper = helperAvailable && completion !== null;
 
@@ -436,7 +434,7 @@ const Editor = (options: EditorOptions) => {
     }
     const result = applyListCompletion(
       textarea.value,
-      textarea.selectionStart,
+      completionCursor(textarea),
       completion,
       index,
     );
@@ -483,7 +481,7 @@ const Editor = (options: EditorOptions) => {
         textarea &&
         applyListCompletion(
           textarea.value,
-          textarea.selectionStart,
+          completionCursor(textarea),
           completion,
           helperSelected,
         ).text === textarea.value
@@ -568,7 +566,13 @@ const Editor = (options: EditorOptions) => {
               const draft = { cell: synced, input };
               const textarea = event.currentTarget;
               const referenceChanged = textarea.value !== displayDraft(input);
-              writeDraft(textarea, draft, rendered.current);
+              // The key acts on the text the user saw. A placeholder selected
+              // now would be replaced by the key's own input, so only the keys
+              // the deleted reference blocks select it. Not modifiers: Shift
+              // goes down before a shifted character such as ")".
+              const blocked =
+                (event.key === "Enter" && !event.altKey) || event.key === "Tab";
+              writeDraft(textarea, draft, rendered.current, blocked);
               rendered.current = draft;
               if (referenceChanged) {
                 setCursor(textarea.selectionStart);
@@ -629,7 +633,23 @@ const Editor = (options: EditorOptions) => {
           }}
           onSelect={(event) => {
             // Track caret moves (arrows, clicks) so the helper follows along.
-            setCursor(event.currentTarget.selectionStart);
+            const textarea = event.currentTarget;
+            setCursor(textarea.selectionStart);
+            // A pick reads the draft's cursor: keep it where the caret is
+            const editing = workbookState.getEditingCell();
+            if (
+              canEdit &&
+              editing &&
+              editing.focus === type &&
+              composing.current !== editing &&
+              textarea.value === workbookState.getEditingText()
+            ) {
+              workbookState.setEditingSelection(
+                editing,
+                textarea.selectionStart,
+                textarea.selectionEnd,
+              );
+            }
           }}
           onPaste={(event) => event.stopPropagation()}
           onCopy={(event) => event.stopPropagation()}

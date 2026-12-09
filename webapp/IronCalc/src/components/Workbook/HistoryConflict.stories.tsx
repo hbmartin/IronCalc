@@ -2300,7 +2300,8 @@ export const DeletedFormulaReferenceCanBeReplaced: Story = {
   },
 };
 
-// A formula draft whose picked reference was on a sheet another user deleted
+// A formula draft whose picked reference was on a sheet another user deleted.
+// Without `redraw` the editor has not drawn the deletion yet.
 async function draftWithDeletedReference(
   mount: () => Promise<unknown>,
   canvasElement: HTMLElement,
@@ -2308,6 +2309,7 @@ async function draftWithDeletedReference(
   actions: RefObject<WorkbookActions | null>,
   state: WorkbookState,
   formula: string,
+  redraw = true,
 ) {
   model.setUserInput(0, 1, 1, "Saved");
   model.newSheet();
@@ -2326,6 +2328,12 @@ async function draftWithDeletedReference(
   await expect(state.getEditingText()).toBe(`${formula}Source!B1`);
 
   editAsPeer(model, (peer) => peer.deleteSheet(1));
+  if (!redraw) {
+    await expect(activeCellEditor(container)).toHaveValue(
+      `${formula}Source!B1`,
+    );
+    return container;
+  }
   actions.current?.refresh();
   await expect(state.getEditingText()).toBe(`${formula}#REF!`);
   await expect(state.getEditingCell()?.missingReferenceAt).toBe(formula.length);
@@ -2432,6 +2440,260 @@ export const DraftInputFollowsPeerReferenceChanges: Story = {
     editor.setSelectionRange(5, 10);
     await userEvent.keyboard("7{Enter}");
     await expect(model.getCellContent(0, 1, 1)).toBe("=SUM(7)");
+  },
+};
+
+export const FormulaBarDraftKeepsFirstInputAndCaret: Story = {
+  args: { direction: "undo" },
+  globals: { locale: "en-US" },
+  play: async ({ mount, canvasElement }) => {
+    const model = new Model("Starting in the formula bar", "en", "UTC", "en");
+    const actions = createRef<WorkbookActions>();
+    const state = new WorkbookState();
+    model.setUserInput(0, 1, 1, "=1+2");
+    model.setUserInput(0, 2, 1, "=SUM(B1,C1)");
+    for (const [row, value] of [
+      [1, "1"],
+      [2, "2"],
+      [3, "3"],
+    ] as const) {
+      model.setUserInput(0, row, 2, value);
+    }
+    model.setUserInput(0, 1, 3, "10");
+    await mount(renderTestWorkbook(model, actions, state));
+    const container = workbookContainer(canvasElement);
+    const formulaBar = container.querySelector<HTMLTextAreaElement>(
+      ".ic-formula-bar-editor-wrapper textarea",
+    );
+    if (!formulaBar) {
+      throw new Error("Expected the formula bar editor");
+    }
+    await expect(formulaBar).toHaveValue("=1+2");
+    // The formula bar starts its draft on pointerdown without drawing it. A
+    // paste from the context menu has no keydown before its input.
+    fireEvent.pointerDown(formulaBar);
+    formulaBar.focus();
+    appendNativeInput(formulaBar, "*3");
+    await expect(state.getEditingText()).toBe("=1+2*3");
+    await userEvent.keyboard("{Enter}");
+    await expect(model.getCellContent(0, 1, 1)).toBe("=1+2*3");
+
+    model.setSelectedSheet(0);
+    model.setSelectedCell(2, 1);
+    actions.current?.refresh();
+    await waitFor(() => expect(formulaBar).toHaveValue("=SUM(B1,C1)"));
+    // A click after B1 starts the draft there; the next redraw keeps it
+    fireEvent.pointerDown(formulaBar);
+    formulaBar.focus();
+    formulaBar.setSelectionRange(7, 7);
+    actions.current?.refresh();
+    await userEvent.keyboard(":B3");
+    await expect(state.getEditingText()).toBe("=SUM(B1:B3,C1)");
+    await userEvent.keyboard("{Enter}");
+    await expect(model.getFormattedCellValue(0, 2, 1)).toBe("16");
+
+    model.setUserInput(0, 3, 1, "=SUM(,B1)");
+    model.setUserInput(0, 1, 4, "4");
+    model.setSelectedSheet(0);
+    model.setSelectedCell(3, 1);
+    actions.current?.refresh();
+    await waitFor(() => expect(formulaBar).toHaveValue("=SUM(,B1)"));
+    fireEvent.pointerDown(formulaBar);
+    formulaBar.focus();
+    // A selection dragged right to left keeps its direction through a redraw
+    formulaBar.setSelectionRange(5, 8, "backward");
+    actions.current?.refresh();
+    await waitFor(() => expect(state.getEditingCell()?.cursorEnd).toBe(8));
+    await expect(formulaBar.selectionDirection).toBe("backward");
+    // A pick lands at the caret the user placed, not at the end
+    formulaBar.setSelectionRange(5, 5);
+    fireEvent.keyUp(formulaBar);
+    await waitFor(() => expect(state.getEditingCell()?.cursorEnd).toBe(5));
+    const { grid, atColumn } = sheetPointer(container, model);
+    fireEvent.pointerDown(grid, atColumn(4));
+    fireEvent.pointerUp(grid, atColumn(4));
+    await waitFor(() => expect(state.getEditingText()).toBe("=SUM(D1,B1)"));
+    await userEvent.keyboard("{Enter}");
+    await expect(model.getFormattedCellValue(0, 3, 1)).toBe("5");
+  },
+};
+
+export const PickRepairingDeletedReferenceKeepsTyping: Story = {
+  args: { direction: "undo" },
+  globals: { locale: "en-US" },
+  play: async ({ mount, canvasElement }) => {
+    const model = new Model("Repairing by pointer", "en", "UTC", "en");
+    const actions = createRef<WorkbookActions>();
+    const state = new WorkbookState();
+    const container = await draftWithDeletedReference(
+      () => mount(renderTestWorkbook(model, actions, state)),
+      canvasElement,
+      model,
+      actions,
+      state,
+      "=SUM(",
+    );
+    model.setUserInput(0, 1, 3, "7");
+    model.setSelectedSheet(0);
+    actions.current?.refresh();
+    const { grid, atColumn } = sheetPointer(container, model);
+    fireEvent.pointerDown(grid, atColumn(3));
+    fireEvent.pointerUp(grid, atColumn(3));
+    await waitFor(() =>
+      expect(activeCellEditor(container)).toHaveValue("=SUM(C1"),
+    );
+    // The caret follows the picked reference instead of selecting it
+    await userEvent.keyboard("){Enter}");
+    await expect(model.getCellContent(0, 1, 1)).toBe("=SUM(C1)");
+    await expect(model.getFormattedCellValue(0, 1, 1)).toBe("7");
+  },
+};
+
+export const ArrowRepairingDeletedReferenceKeepsTyping: Story = {
+  args: { direction: "undo" },
+  globals: { locale: "en-US" },
+  play: async ({ mount, canvasElement }) => {
+    const model = new Model("Repairing by arrow", "en", "UTC", "en");
+    const actions = createRef<WorkbookActions>();
+    const state = new WorkbookState();
+    const container = await draftWithDeletedReference(
+      () => mount(renderTestWorkbook(model, actions, state)),
+      canvasElement,
+      model,
+      actions,
+      state,
+      "=SUM(",
+    );
+    model.setUserInput(0, 1, 2, "5");
+    await userEvent.keyboard("{ArrowRight}");
+    await waitFor(() =>
+      expect(activeCellEditor(container)).toHaveValue("=SUM(B1"),
+    );
+    await userEvent.keyboard("){Enter}");
+    await expect(model.getCellContent(0, 1, 1)).toBe("=SUM(B1)");
+    await expect(model.getFormattedCellValue(0, 1, 1)).toBe("5");
+  },
+};
+
+export const KeyBeforeRedrawKeepsDeletedReference: Story = {
+  args: { direction: "undo" },
+  globals: { locale: "en-US" },
+  play: async ({ mount, canvasElement }) => {
+    const model = new Model("A key before the redraw", "en", "UTC", "en");
+    const actions = createRef<WorkbookActions>();
+    const state = new WorkbookState();
+    const container = await draftWithDeletedReference(
+      () => mount(renderTestWorkbook(model, actions, state)),
+      canvasElement,
+      model,
+      actions,
+      state,
+      "=SUM(",
+      false,
+    );
+    // The key's own keydown finds the deletion (here Shift's, which goes
+    // down first): its input lands after the placeholder, not over it
+    await userEvent.keyboard("{Shift>}){/Shift}");
+    await expect(activeCellEditor(container)).toHaveValue("=SUM(#REF!)");
+    await expect(state.getEditingCell()?.missingReferenceAt).toBe(5);
+    await userEvent.keyboard("{Enter}");
+    await expect(model.getCellContent(0, 1, 1)).toBe("Saved");
+    await expect(state.getEditingText()).toBe("=SUM(#REF!)");
+
+    // A pick repairs it and the caret stays after ")"
+    model.setUserInput(0, 1, 3, "7");
+    model.setSelectedSheet(0);
+    actions.current?.refresh();
+    const { grid, atColumn } = sheetPointer(container, model);
+    fireEvent.pointerDown(grid, atColumn(3));
+    fireEvent.pointerUp(grid, atColumn(3));
+    await waitFor(() =>
+      expect(activeCellEditor(container)).toHaveValue("=SUM(C1)"),
+    );
+    await userEvent.keyboard("*2{Enter}");
+    await expect(model.getCellContent(0, 1, 1)).toBe("=SUM(C1)*2");
+  },
+};
+
+export const KeyInsideDeletedReferenceLandsAfterIt: Story = {
+  args: { direction: "undo" },
+  globals: { locale: "en-US" },
+  play: async ({ mount, canvasElement }) => {
+    const model = new Model("A key inside #REF!", "en", "UTC", "en");
+    const actions = createRef<WorkbookActions>();
+    const state = new WorkbookState();
+    const container = await draftWithDeletedReference(
+      () => mount(renderTestWorkbook(model, actions, state)),
+      canvasElement,
+      model,
+      actions,
+      state,
+      "=SUM(",
+      false,
+    );
+    // The caret was inside "Source!B1" when the sheet went away
+    activeCellEditor(container).setSelectionRange(8, 8);
+    await userEvent.keyboard("x");
+    await expect(activeCellEditor(container)).toHaveValue("=SUM(#REF!x");
+    await expect(state.getEditingCell()?.missingReferenceAt).toBe(5);
+  },
+};
+
+export const EnterFindingDeletedReferenceSelectsIt: Story = {
+  args: { direction: "undo" },
+  globals: { locale: "en-US" },
+  play: async ({ mount, canvasElement }) => {
+    const model = new Model("Enter finds #REF!", "en", "UTC", "en");
+    const actions = createRef<WorkbookActions>();
+    const state = new WorkbookState();
+    const container = await draftWithDeletedReference(
+      () => mount(renderTestWorkbook(model, actions, state)),
+      canvasElement,
+      model,
+      actions,
+      state,
+      "=SUM(",
+      false,
+    );
+    // The blocked Enter leaves the placeholder selected, as a redraw would
+    await userEvent.keyboard("{Enter}");
+    await expect(model.getCellContent(0, 1, 1)).toBe("Saved");
+    const editor = activeCellEditor(container);
+    await expect(editor).toHaveValue("=SUM(#REF!");
+    await expect([editor.selectionStart, editor.selectionEnd]).toEqual([5, 10]);
+  },
+};
+
+export const HelperCompletesInFrontOfDeletedReference: Story = {
+  args: { direction: "undo" },
+  globals: { locale: "en-US" },
+  play: async ({ mount, canvasElement }) => {
+    const model = new Model("Completing next to #REF!", "en", "UTC", "en");
+    const actions = createRef<WorkbookActions>();
+    const state = new WorkbookState();
+    const page = canvasElement.ownerDocument;
+    const container = await draftWithDeletedReference(
+      () => mount(renderTestWorkbook(model, actions, state)),
+      canvasElement,
+      model,
+      actions,
+      state,
+      "=1+",
+    );
+    const editor = activeCellEditor(container);
+    editor.setSelectionRange(3, 3);
+    await userEvent.keyboard("SUMPR");
+    await expect(state.getEditingText()).toBe("=1+SUMPR#REF!");
+    await expect(state.getEditingCell()?.missingReferenceAt).toBe(8);
+    // With the caret after the placeholder the helper still completes SUMPR
+    editor.setSelectionRange(13, 13);
+    fireEvent.keyUp(editor);
+    await waitFor(() => expect(page.querySelector(".ic-fh")).not.toBeNull());
+    await userEvent.keyboard("{Tab}");
+    await expect(state.getEditingText()).toBe("=1+SUMPRODUCT(#REF!");
+    await expect(state.getEditingCell()?.missingReferenceAt).toBe(14);
+    await userEvent.keyboard("{Enter}");
+    await expect(model.getCellContent(0, 1, 1)).toBe("Saved");
   },
 };
 

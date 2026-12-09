@@ -66,6 +66,99 @@ export function mapSelection(
   return { start: map(selection.start), end: map(selection.end) };
 }
 
+// A caret on a missing reference's placeholder edits the draft at its start
+export function missingTokenAt(
+  { reference }: DraftInput,
+  cursor: number,
+): number | null {
+  return reference?.missing &&
+    cursor >= reference.at &&
+    cursor <= reference.at + reference.text.length
+    ? reference.at
+    : null;
+}
+
+export interface EditorDom {
+  value: string;
+  selection: TextSelection;
+  focused: boolean;
+}
+
+/**
+ * Where an editor puts the selection when it shows `draft`; null leaves it.
+ * `old` is the input this editor last showed for the same draft, `stored` the
+ * draft's own cursor. A pending key passes `selectNewlyMissing: false`: a
+ * placeholder selected under it would be replaced by the key's input.
+ */
+export function draftSelection(
+  draft: DraftInput,
+  old: DraftInput | null,
+  dom: EditorDom,
+  stored: TextSelection,
+  selectNewlyMissing: boolean,
+): TextSelection | null {
+  const value = displayDraft(draft);
+  const token = draft.reference;
+  const oldToken = old?.reference;
+  let selection: TextSelection | null = null;
+  if (!old) {
+    if (dom.focused && dom.value === value) {
+      // The user already placed the caret in this text, e.g. by clicking in
+      // the formula bar to start the draft
+      selection = dom.selection;
+    } else if (!token) {
+      selection = stored;
+    } else {
+      const end = token.at + token.text.length;
+      selection = { start: end, end };
+    }
+  } else if (dom.value !== value) {
+    const tokenEnd = token ? token.at + token.text.length : value.length;
+    if (
+      oldToken &&
+      token &&
+      oldToken.at === token.at &&
+      old.text === draft.text
+    ) {
+      const { start, end } = dom.selection;
+      const onPlaceholder =
+        oldToken.missing &&
+        start <= oldToken.at + oldToken.text.length &&
+        end >= oldToken.at;
+      // A pick that repairs the placeholder the user was on is followed by
+      // the caret. Otherwise the caret stays where it was in the text: a peer
+      // renamed or deleted the reference, or the user was editing elsewhere.
+      selection = onPlaceholder
+        ? { start: tokenEnd, end: tokenEnd }
+        : mapSelection(
+            dom.selection,
+            token.at,
+            oldToken.text.length,
+            token.text.length,
+          );
+    } else {
+      // A picked reference is followed by the caret
+      selection = { start: tokenEnd, end: tokenEnd };
+    }
+  }
+  if (token?.missing && !oldToken?.missing) {
+    const end = token.at + token.text.length;
+    if (selectNewlyMissing) {
+      selection = { start: token.at, end };
+    } else if (
+      selection &&
+      selection.start < end &&
+      selection.end > token.at &&
+      !(selection.start <= token.at && selection.end >= end)
+    ) {
+      // The pending key would land inside the placeholder, which only a full
+      // replacement can change: it goes after it
+      selection = { start: end, end };
+    }
+  }
+  return selection;
+}
+
 export function rebaseEditorInput(
   shown: DraftInput,
   current: DraftInput,
