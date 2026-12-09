@@ -2514,6 +2514,13 @@ export const FormulaBarPicksAtMovedCaret: Story = {
     const formulaBar = formulaBarEditor(container);
     fireEvent.pointerDown(formulaBar);
     formulaBar.focus();
+    // A selection dragged right to left keeps its direction through a redraw
+    formulaBar.setSelectionRange(5, 8, "backward");
+    fireEvent.keyUp(formulaBar);
+    actions.current?.refresh();
+    await waitFor(() => expect(state.getEditingCell()?.cursorEnd).toBe(8));
+    await expect(formulaBar.selectionDirection).toBe("backward");
+    // A pick lands at the caret the user placed, not at the end
     formulaBar.setSelectionRange(5, 5);
     fireEvent.keyUp(formulaBar);
     await waitFor(() => expect(state.getEditingCell()?.cursorEnd).toBe(5));
@@ -2547,6 +2554,8 @@ async function formulaBarWithPickedReference(
   fireEvent.pointerDown(editor);
   editor.focus();
   editor.setSelectionRange(5, 5);
+  // React fires onSelect on keyup and selectionchange, not the native select
+  // event: the keyup syncs the draft's cursor now
   fireEvent.keyUp(editor);
   await waitFor(() => expect(state.getEditingCell()?.cursorEnd).toBe(5));
 
