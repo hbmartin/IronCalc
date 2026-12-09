@@ -3,7 +3,7 @@ import { type KeyboardEvent, type RefObject, useCallback } from "react";
 import { growRangeOverMergedCells, mergedCellContaining } from "../util";
 import { LAST_COLUMN, LAST_ROW } from "../WorksheetCanvas/constants";
 import type { EditingCell, SheetRange, WorkbookState } from "../workbookState";
-import type { TextSelection } from "./rebaseInput";
+import type { EditorSelection, TextSelection } from "./rebaseInput";
 import { isInReferenceMode } from "./util";
 
 interface Options {
@@ -12,7 +12,11 @@ interface Options {
   onTextUpdated: () => void;
   workbookState: WorkbookState;
   textareaRef: RefObject<HTMLTextAreaElement | null>;
-  onUserInput: (value: string, selection: TextSelection) => void;
+  onUserInput: (
+    value: string,
+    selection: TextSelection,
+    direction?: EditorSelection["direction"],
+  ) => void;
 }
 
 function isValidRange(range: SheetRange): boolean {
@@ -655,7 +659,11 @@ export const useKeyDown = (options: Options) => {
           const newChars = Array.from(newText);
           const selectionStart = newChars.slice(0, newStart).join("").length;
           const selectionEnd = newChars.slice(0, newEnd).join("").length;
-          onUserInput(newText, { start: selectionStart, end: selectionEnd });
+          onUserInput(
+            newText,
+            { start: selectionStart, end: selectionEnd },
+            textarea.selectionDirection,
+          );
           return;
         }
         default: {
