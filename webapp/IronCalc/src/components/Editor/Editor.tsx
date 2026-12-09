@@ -62,9 +62,11 @@ import {
   displayDraft,
   draftSelection,
   type EditorSelection,
+  keyActsOnRedraw,
   missingTokenAt,
+  navigationKeys,
   rebaseEditorInput,
-  redrawKeepsDeletion,
+  redrawnDeletionCaret,
   sameSelection,
   type TextSelection,
 } from "./rebaseInput";
@@ -109,17 +111,6 @@ function readSelection(textarea: HTMLTextAreaElement): EditorSelection {
 }
 
 const noneDirectionCoercion = new WeakMap<Document, boolean>();
-const navigationKeys = new Set([
-  "Escape",
-  "ArrowLeft",
-  "ArrowRight",
-  "ArrowUp",
-  "ArrowDown",
-  "Home",
-  "End",
-  "PageUp",
-  "PageDown",
-]);
 
 function coercesNoneToForward(document: Document): boolean {
   const cached = noneDirectionCoercion.get(document);
@@ -138,21 +129,33 @@ function writeDraft(
   textarea: HTMLTextAreaElement,
   draft: RenderedDraft,
   previous: RenderedDraft | null,
-  { selectNewlyMissing = true, deferAmbiguous = false } = {},
+  {
+    selectNewlyMissing = true,
+    deferAmbiguous = false,
+    caret,
+  }: {
+    selectNewlyMissing?: boolean;
+    deferAmbiguous?: boolean;
+    // Where a pending deletion must find its character in the redraw
+    caret?: number;
+  } = {},
 ) {
   const value = displayDraft(draft.input);
   const old = previous?.cell === draft.cell ? previous.input : null;
-  const selection = draftSelection(
-    draft.input,
-    old,
-    {
-      value: textarea.value,
-      selection: readSelection(textarea),
-      focused: textarea.ownerDocument.activeElement === textarea,
-    },
-    { start: draft.cell.cursorStart, end: draft.cell.cursorEnd },
-    selectNewlyMissing,
-  );
+  const selection =
+    caret === undefined
+      ? draftSelection(
+          draft.input,
+          old,
+          {
+            value: textarea.value,
+            selection: readSelection(textarea),
+            focused: textarea.ownerDocument.activeElement === textarea,
+          },
+          { start: draft.cell.cursorStart, end: draft.cell.cursorEnd },
+          selectNewlyMissing,
+        )
+      : { start: caret, end: caret, direction: "none" as const };
   if (selection?.retry && deferAmbiguous) {
     return selection;
   }
@@ -641,34 +644,46 @@ const Editor = (options: EditorOptions) => {
               const draft = { cell: synced, input };
               const textarea = event.currentTarget;
               const referenceChanged = textarea.value !== displayDraft(input);
-              const { key, altKey } = event;
+              const { key, altKey, ctrlKey, metaKey } = event;
               const previous = rendered.current;
               const shown = previous?.cell === synced ? previous.input : null;
               const oldReference = shown?.reference;
-              if (
-                (key === "Backspace" || key === "Delete") &&
-                textarea.selectionStart === textarea.selectionEnd &&
-                shown &&
-                oldReference &&
-                input.reference &&
-                !input.reference.missing &&
-                oldReference.at === input.reference.at &&
-                oldReference.text !== input.reference.text &&
-                (event.altKey ||
-                  event.ctrlKey ||
-                  event.metaKey ||
-                  !redrawKeepsDeletion(
+              const reference = input.reference;
+              // The live reference changed since this editor drew it: it was
+              // rewritten in place, or a first pick added it to the same text
+              const redrawn =
+                shown !== null &&
+                reference !== null &&
+                !reference.missing &&
+                (oldReference
+                  ? oldReference.at === reference.at &&
+                    oldReference.text !== reference.text
+                  : shown.text === input.text);
+              let deletionCaret: number | null = null;
+              if (redrawn) {
+                if (
+                  (key === "Backspace" || key === "Delete") &&
+                  textarea.selectionStart === textarea.selectionEnd &&
+                  !altKey &&
+                  !ctrlKey &&
+                  !metaKey
+                ) {
+                  deletionCaret = redrawnDeletionCaret(
                     input,
                     shown,
                     textarea.selectionStart,
                     key === "Delete",
-                  ))
-              ) {
-                // Let the browser delete from the text the user saw when the
-                // key uses a modifier or would remove different text after
-                // the redraw.
-                deferredNativeInput.current = synced;
-                return;
+                  );
+                }
+                if (deletionCaret === null && !keyActsOnRedraw(event)) {
+                  // Only the browser knows what other keys delete, e.g. a
+                  // word, Ctrl+H on macOS or an Android keyboard's key, and
+                  // a character in a rewritten part of the reference has no
+                  // place in the redraw. Let the key act on the text the
+                  // user saw, then rebase its input.
+                  deferredNativeInput.current = synced;
+                  return;
+                }
               }
               // The key acts on the text the user saw. A placeholder selected
               // now would be replaced by the key's own input, so only the keys
@@ -682,6 +697,7 @@ const Editor = (options: EditorOptions) => {
               const selection = writeDraft(textarea, draft, previous, {
                 selectNewlyMissing: blocked,
                 deferAmbiguous,
+                caret: deletionCaret ?? undefined,
               });
               if (selection?.retry && deferAmbiguous) {
                 // Let input report the actual edit against the old text.

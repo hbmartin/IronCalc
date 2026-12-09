@@ -354,58 +354,98 @@ export function draftSelection(
 }
 
 /**
- * Whether redrawing `draft` over `old` keeps the character an unmodified
- * Backspace, or with `forward` Delete, at `caret` removes. The key can then
- * act on the redrawn text. Otherwise only the shown text says what it removes.
+ * Where a redraw of `draft` over `old` puts the caret so that an unmodified
+ * Backspace, or with `forward` Delete, removes the character it removes at
+ * `caret` in the shown text. Null when that character has no single place in
+ * the redraw: then only the shown text says what the key removes.
  */
-export function redrawKeepsDeletion(
+export function redrawnDeletionCaret(
   draft: DraftInput,
   old: DraftInput,
   caret: number,
   forward: boolean,
-): boolean {
+): number | null {
   const shown = displayDraft(old);
   const redrawn = displayDraft(draft);
   if (shown === redrawn) {
-    return true;
+    return caret;
   }
 
   const deletionAt = (offset: number, length: number): TextSelection =>
     forward
       ? { start: offset, end: Math.min(offset + 1, length) }
       : { start: Math.max(0, offset - 1), end: offset };
-  const map = (span: TextSelection) =>
-    draftSelection(
-      draft,
-      old,
-      {
-        value: shown,
-        selection: { ...span, direction: "none" },
-        focused: true,
-      },
-      span,
-      false,
-    );
   const range = deletionAt(caret, shown.length);
-  const movedRange = map(range);
-  const movedCaret = map(editorCaret(caret));
-  if (
-    !movedRange ||
-    movedRange.retry ||
-    !movedCaret ||
-    movedCaret.retry ||
-    movedCaret.start !== movedCaret.end
-  ) {
-    return false;
+  const moved = draftSelection(
+    draft,
+    old,
+    {
+      value: shown,
+      selection: { ...range, direction: "none" },
+      focused: true,
+    },
+    range,
+    false,
+  );
+  if (!moved || moved.retry) {
+    return null;
   }
-  // The editor redraws the caret. The browser then chooses what to delete
-  // beside it, which must match where the old deletion span moved.
-  const target = deletionAt(movedCaret.start, redrawn.length);
-  return (
-    target.start === movedRange.start &&
-    target.end === movedRange.end &&
+  // The browser deletes beside the caret, so the caret goes on the side of
+  // the moved span that the key deletes from. A span that collapsed, e.g. on
+  // a repaired placeholder or before a first pick, has nothing to delete.
+  const at = forward ? moved.start : moved.end;
+  const target = deletionAt(at, redrawn.length);
+  return target.start === moved.start &&
+    target.end === moved.end &&
     shown.slice(range.start, range.end) ===
       redrawn.slice(target.start, target.end)
+    ? at
+    : null;
+}
+
+export const navigationKeys = new Set([
+  "Escape",
+  "ArrowLeft",
+  "ArrowRight",
+  "ArrowUp",
+  "ArrowDown",
+  "Home",
+  "End",
+  "PageUp",
+  "PageDown",
+]);
+
+const modifierKeys = new Set([
+  "Shift",
+  "Control",
+  "Alt",
+  "AltGraph",
+  "Meta",
+  "CapsLock",
+]);
+
+/**
+ * Whether a key leaves the text alone, or only inserts at the selection the
+ * editor maps into a redraw. Other keys, e.g. Backspace, Ctrl+H on macOS or
+ * an Android keyboard's "Unidentified", may delete text only the browser
+ * knows of.
+ */
+export function keyActsOnRedraw({
+  key,
+  ctrlKey,
+  metaKey,
+}: {
+  key: string;
+  ctrlKey: boolean;
+  metaKey: boolean;
+}): boolean {
+  return (
+    navigationKeys.has(key) ||
+    modifierKeys.has(key) ||
+    key === "Enter" ||
+    key === "Tab" ||
+    key === "F4" ||
+    (!ctrlKey && !metaKey && Array.from(key).length === 1)
   );
 }
 

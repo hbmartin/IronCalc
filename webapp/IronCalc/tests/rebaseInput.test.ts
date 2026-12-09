@@ -4,9 +4,10 @@ import {
   displayDraft,
   draftSelection,
   type EditorDom,
+  keyActsOnRedraw,
   missingTokenAt,
   rebaseEditorInput,
-  redrawKeepsDeletion,
+  redrawnDeletionCaret,
   sameSelection,
 } from "../src/components/Editor/rebaseInput";
 import {
@@ -717,48 +718,83 @@ describe("draftSelection", () => {
   });
 });
 
-describe("redrawKeepsDeletion", () => {
+describe("redrawnDeletionCaret", () => {
   const original = draft("=SUM(,B1)", 5, "S!B1");
   const renamed = draft("=SUM(,B1)", 5, "Destination!B1");
   const moved = draft("=SUM(,B1)", 5, "S!B2");
 
   test("lets a deletion in an unchanged address act on the redraw", () => {
     // Backspace after "B1", Delete before "1", Backspace after "!B"
-    expect(redrawKeepsDeletion(renamed, original, 9, false)).toBe(true);
-    expect(redrawKeepsDeletion(renamed, original, 8, true)).toBe(true);
-    expect(redrawKeepsDeletion(renamed, original, 8, false)).toBe(true);
+    expect(redrawnDeletionCaret(renamed, original, 9, false)).toBe(19);
+    expect(redrawnDeletionCaret(renamed, original, 8, true)).toBe(18);
+    expect(redrawnDeletionCaret(renamed, original, 8, false)).toBe(18);
   });
 
   test("lets a deletion beside the reference act on the redraw", () => {
-    expect(redrawKeepsDeletion(renamed, original, 5, false)).toBe(true);
-    expect(redrawKeepsDeletion(renamed, original, 9, true)).toBe(true);
-    expect(redrawKeepsDeletion(renamed, original, 0, false)).toBe(true);
+    expect(redrawnDeletionCaret(renamed, original, 5, false)).toBe(5);
+    expect(redrawnDeletionCaret(renamed, original, 9, true)).toBe(19);
+    expect(redrawnDeletionCaret(renamed, original, 0, false)).toBe(0);
   });
 
   test("leaves a deletion of a rewritten character to the shown text", () => {
     // The bang and the sheet name were rewritten
-    expect(redrawKeepsDeletion(renamed, original, 7, false)).toBe(false);
-    expect(redrawKeepsDeletion(renamed, original, 5, true)).toBe(false);
+    expect(redrawnDeletionCaret(renamed, original, 7, false)).toBeNull();
+    expect(redrawnDeletionCaret(renamed, original, 5, true)).toBeNull();
     // The row digit itself changed
-    expect(redrawKeepsDeletion(moved, original, 9, false)).toBe(false);
+    expect(redrawnDeletionCaret(moved, original, 9, false)).toBeNull();
   });
 
-  test("defers a deletion that would move when a placeholder is repaired", () => {
+  test("defers a deletion on a placeholder that a pick repaired", () => {
     const deleted = draft("=SUM(,B1)", 5, "#REF!", true);
     const repaired = draft("=SUM(,B1)", 5, "C1");
-    expect(redrawKeepsDeletion(repaired, deleted, 7, false)).toBe(false);
-    expect(redrawKeepsDeletion(repaired, deleted, 7, true)).toBe(false);
-    // The span before the placeholder keeps its place, but the caret moves.
-    expect(redrawKeepsDeletion(repaired, deleted, 5, false)).toBe(false);
-    expect(redrawKeepsDeletion(repaired, deleted, 10, true)).toBe(true);
+    expect(redrawnDeletionCaret(repaired, deleted, 7, false)).toBeNull();
+    expect(redrawnDeletionCaret(repaired, deleted, 7, true)).toBeNull();
+    // The caret goes before the repaired reference, not after it
+    expect(redrawnDeletionCaret(repaired, deleted, 5, false)).toBe(5);
+    expect(redrawnDeletionCaret(repaired, deleted, 10, true)).toBe(7);
   });
 
-  test("defers forward deletion at the boundary of an added qualifier", () => {
+  test("deletes from the address a qualifier was added in front of", () => {
     const unqualified = draft("=SUM(,B1)", 5, "S1");
     const qualified = draft("=SUM(,B1)", 5, "Source!S1");
-    // Both parts start with "S", but the caret and the target map differently.
-    expect(redrawKeepsDeletion(qualified, unqualified, 5, true)).toBe(false);
-    expect(redrawKeepsDeletion(qualified, unqualified, 6, false)).toBe(true);
+    // Both parts start with "S": either key deletes the address's "S"
+    expect(redrawnDeletionCaret(qualified, unqualified, 5, true)).toBe(12);
+    expect(redrawnDeletionCaret(qualified, unqualified, 6, false)).toBe(13);
+  });
+
+  test("defers every deletion over a first pick the user has not seen", () => {
+    const unpicked: DraftInput = { text: "=SUM(,B1)", reference: null };
+    const picked = draft("=SUM(,B1)", 5, "B1");
+    expect(redrawnDeletionCaret(picked, unpicked, 5, false)).toBeNull();
+    expect(redrawnDeletionCaret(picked, unpicked, 5, true)).toBeNull();
+    expect(redrawnDeletionCaret(picked, unpicked, 0, false)).toBeNull();
+    expect(redrawnDeletionCaret(picked, unpicked, 9, true)).toBeNull();
+  });
+});
+
+describe("keyActsOnRedraw", () => {
+  const key = (name: string, { ctrlKey = false, metaKey = false } = {}) =>
+    keyActsOnRedraw({ key: name, ctrlKey, metaKey });
+
+  test("accepts characters, navigation, modifiers and editor keys", () => {
+    for (const name of ["a", ")", " ", "å", "😀"]) {
+      expect(key(name)).toBe(true);
+    }
+    for (const name of ["ArrowLeft", "Escape", "Shift", "Meta", "Enter"]) {
+      expect(key(name)).toBe(true);
+    }
+    expect(key("F4")).toBe(true);
+    expect(key("Tab")).toBe(true);
+  });
+
+  test("leaves deletions and unknown keys to the shown text", () => {
+    for (const name of ["Backspace", "Delete", "Unidentified", "Process"]) {
+      expect(key(name)).toBe(false);
+    }
+    // macOS text bindings, and paste
+    expect(key("h", { ctrlKey: true })).toBe(false);
+    expect(key("d", { ctrlKey: true })).toBe(false);
+    expect(key("v", { metaKey: true })).toBe(false);
   });
 });
 
