@@ -114,7 +114,10 @@ function writeDraft(
     old,
     {
       value: textarea.value,
-      selection: readSelection(textarea),
+      selection: {
+        ...readSelection(textarea),
+        direction: textarea.selectionDirection,
+      },
       focused: textarea.ownerDocument.activeElement === textarea,
     },
     { start: draft.cell.cursorStart, end: draft.cell.cursorEnd },
@@ -125,13 +128,18 @@ function writeDraft(
   if (!old || textarea.value !== value) {
     textarea.value = value;
   }
-  // Rewriting an unchanged selection would drop its direction
   if (
     selection &&
     (selection.start !== textarea.selectionStart ||
-      selection.end !== textarea.selectionEnd)
+      selection.end !== textarea.selectionEnd ||
+      (selection.start !== selection.end &&
+        selection.direction !== textarea.selectionDirection))
   ) {
-    textarea.setSelectionRange(selection.start, selection.end);
+    textarea.setSelectionRange(
+      selection.start,
+      selection.end,
+      selection.direction,
+    );
   }
 }
 

@@ -3,6 +3,7 @@ import {
   type DraftInput,
   displayDraft,
   draftSelection,
+  type EditorDom,
   missingTokenAt,
   rebaseEditorInput,
 } from "../src/components/Editor/rebaseInput";
@@ -103,11 +104,18 @@ describe("rebaseEditorInput", () => {
 describe("draftSelection", () => {
   const sum = (token: string, missing = false) =>
     draft("=SUM(", 5, token, missing);
-  const dom = (value: string, start: number, end = start, focused = true) => ({
-    value,
-    selection: { start, end },
-    focused,
-  });
+  const selection = (
+    start: number,
+    end = start,
+    direction: EditorDom["selection"]["direction"] = "none",
+  ): EditorDom["selection"] => ({ start, end, direction });
+  const dom = (
+    value: string,
+    start: number,
+    end = start,
+    focused = true,
+    direction: EditorDom["selection"]["direction"] = "none",
+  ) => ({ value, selection: selection(start, end, direction), focused });
   const stored = caret(0);
 
   test("puts the caret after a reference that repairs a placeholder", () => {
@@ -120,7 +128,7 @@ describe("draftSelection", () => {
         stored,
         true,
       ),
-    ).toEqual(caret(7));
+    ).toEqual(selection(7));
   });
 
   test("keeps the caret after later text when a pick repairs a placeholder", () => {
@@ -135,14 +143,32 @@ describe("draftSelection", () => {
     };
     expect(
       draftSelection(repaired, deleted, dom("=SUM(#REF!)", 11), stored, true),
-    ).toEqual(caret(8));
+    ).toEqual(selection(8));
     expect(
       draftSelection(repaired, deleted, dom("=SUM(#REF!)", 3), stored, true),
-    ).toEqual(caret(3));
+    ).toEqual(selection(3));
     // A caret at the placeholder's edge is on it
     expect(
       draftSelection(repaired, deleted, dom("=SUM(#REF!)", 10), stored, true),
-    ).toEqual(caret(7));
+    ).toEqual(selection(7));
+  });
+
+  test("preserves selections touching either edge of a repaired placeholder", () => {
+    const repaired = draft("=SUM(,B1)", 5, "C1");
+    const deleted = draft("=SUM(,B1)", 5, "#REF!", true);
+    const value = displayDraft(deleted);
+    expect(
+      draftSelection(repaired, deleted, dom(value, 1, 5), stored, true),
+    ).toEqual(selection(1, 5));
+    expect(
+      draftSelection(
+        repaired,
+        deleted,
+        dom(value, 10, 14, true, "backward"),
+        stored,
+        true,
+      ),
+    ).toEqual(selection(7, 11, "backward"));
   });
 
   test("maps the caret through a renamed reference", () => {
@@ -154,7 +180,21 @@ describe("draftSelection", () => {
         stored,
         true,
       ),
-    ).toEqual(caret(12));
+    ).toEqual(selection(12));
+  });
+
+  test("maps a backward selection through a renamed reference", () => {
+    const original = draft("=SUM(,B1)", 5, "Source!B1");
+    const updated = draft("=SUM(,B1)", 5, "X!B1");
+    expect(
+      draftSelection(
+        updated,
+        original,
+        dom(displayDraft(original), 14, 17, true, "backward"),
+        stored,
+        true,
+      ),
+    ).toEqual(selection(9, 12, "backward"));
   });
 
   test("keeps the caret after a deleted reference for a pending key", () => {
@@ -162,10 +202,10 @@ describe("draftSelection", () => {
     const deleted = sum("#REF!", true);
     expect(
       draftSelection(deleted, sum("Source!B1"), shown, stored, false),
-    ).toEqual(caret(10));
+    ).toEqual(selection(10));
     expect(
       draftSelection(deleted, sum("Source!B1"), shown, stored, true),
-    ).toEqual({ start: 5, end: 10 });
+    ).toEqual(selection(5, 10));
   });
 
   test("moves a pending key out of a deleted reference", () => {
@@ -178,7 +218,7 @@ describe("draftSelection", () => {
         stored,
         false,
       ),
-    ).toEqual(caret(10));
+    ).toEqual(selection(10));
     expect(
       draftSelection(
         deleted,
@@ -187,7 +227,17 @@ describe("draftSelection", () => {
         stored,
         false,
       ),
-    ).toEqual(caret(5));
+    ).toEqual(selection(5));
+    // The first six characters alone would map to the entire shorter token.
+    expect(
+      draftSelection(
+        deleted,
+        sum("Source!B1"),
+        dom("=SUM(Source!B1", 5, 11),
+        stored,
+        false,
+      ),
+    ).toEqual(selection(10));
     // A selection of the whole reference is the user's to replace
     expect(
       draftSelection(
@@ -197,7 +247,7 @@ describe("draftSelection", () => {
         stored,
         false,
       ),
-    ).toEqual({ start: 5, end: 10 });
+    ).toEqual(selection(5, 10));
   });
 
   test("leaves the selection of an unchanged draft", () => {
@@ -210,7 +260,7 @@ describe("draftSelection", () => {
     const text = { text: "=SUM(A1,B1)", reference: null };
     expect(
       draftSelection(text, null, dom("=SUM(A1,B1)", 7), caret(11), true),
-    ).toEqual(caret(7));
+    ).toEqual(selection(7));
     expect(
       draftSelection(
         text,
@@ -219,10 +269,23 @@ describe("draftSelection", () => {
         caret(11),
         true,
       ),
-    ).toEqual(caret(11));
+    ).toEqual(selection(11));
     expect(draftSelection(text, null, dom("=1", 2), caret(11), true)).toEqual(
-      caret(11),
+      selection(11),
     );
+  });
+
+  test("keeps the backward selection the user placed in a new draft", () => {
+    const text = { text: "=SUM(A1,B1)", reference: null };
+    expect(
+      draftSelection(
+        text,
+        null,
+        dom(text.text, 5, 8, true, "backward"),
+        caret(11),
+        true,
+      ),
+    ).toEqual(selection(5, 8, "backward"));
   });
 });
 

@@ -78,10 +78,30 @@ export function missingTokenAt(
     : null;
 }
 
+interface EditorSelection extends TextSelection {
+  direction: "forward" | "backward" | "none";
+}
+
 export interface EditorDom {
   value: string;
-  selection: TextSelection;
+  selection: EditorSelection;
   focused: boolean;
+}
+
+function editorCaret(at: number): EditorSelection {
+  return { start: at, end: at, direction: "none" };
+}
+
+function partiallyOverlaps(
+  selection: TextSelection,
+  start: number,
+  end: number,
+) {
+  return (
+    selection.start < end &&
+    selection.end > start &&
+    (selection.start > start || selection.end < end)
+  );
 }
 
 /**
@@ -96,67 +116,71 @@ export function draftSelection(
   dom: EditorDom,
   stored: TextSelection,
   selectNewlyMissing: boolean,
-): TextSelection | null {
+): EditorSelection | null {
   const value = displayDraft(draft);
   const token = draft.reference;
   const oldToken = old?.reference;
-  let selection: TextSelection | null = null;
+  const tokenEnd = token ? token.at + token.text.length : value.length;
+  const newlyMissing = token?.missing && !oldToken?.missing;
+  if (newlyMissing && selectNewlyMissing) {
+    return { start: token.at, end: tokenEnd, direction: "none" };
+  }
+
   if (!old) {
     if (dom.focused && dom.value === value) {
       // The user already placed the caret in this text, e.g. by clicking in
       // the formula bar to start the draft
-      selection = dom.selection;
-    } else if (!token) {
-      selection = stored;
-    } else {
-      const end = token.at + token.text.length;
-      selection = { start: end, end };
-    }
-  } else if (dom.value !== value) {
-    const tokenEnd = token ? token.at + token.text.length : value.length;
-    if (
-      oldToken &&
-      token &&
-      oldToken.at === token.at &&
-      old.text === draft.text
-    ) {
       const { start, end } = dom.selection;
-      const onPlaceholder =
-        oldToken.missing &&
-        start <= oldToken.at + oldToken.text.length &&
-        end >= oldToken.at;
-      // A pick that repairs the placeholder the user was on is followed by
-      // the caret. Otherwise the caret stays where it was in the text: a peer
-      // renamed or deleted the reference, or the user was editing elsewhere.
-      selection = onPlaceholder
-        ? { start: tokenEnd, end: tokenEnd }
-        : mapSelection(
-            dom.selection,
-            token.at,
-            oldToken.text.length,
-            token.text.length,
-          );
-    } else {
-      // A picked reference is followed by the caret
-      selection = { start: tokenEnd, end: tokenEnd };
+      if (
+        newlyMissing &&
+        partiallyOverlaps(dom.selection, token.at, tokenEnd)
+      ) {
+        return editorCaret(tokenEnd);
+      }
+      return start === end ? editorCaret(start) : dom.selection;
     }
+    return token ? editorCaret(tokenEnd) : { ...stored, direction: "none" };
   }
-  if (token?.missing && !oldToken?.missing) {
-    const end = token.at + token.text.length;
-    if (selectNewlyMissing) {
-      selection = { start: token.at, end };
-    } else if (
-      selection &&
-      selection.start < end &&
-      selection.end > token.at &&
-      !(selection.start <= token.at && selection.end >= end)
-    ) {
-      // The pending key would land inside the placeholder, which only a full
-      // replacement can change: it goes after it
-      selection = { start: end, end };
-    }
+
+  if (dom.value === value) {
+    return null;
   }
-  return selection;
+  if (
+    !oldToken ||
+    !token ||
+    oldToken.at !== token.at ||
+    old.text !== draft.text
+  ) {
+    // A picked reference is followed by the caret
+    return editorCaret(tokenEnd);
+  }
+
+  const { start, end, direction } = dom.selection;
+  const oldEnd = oldToken.at + oldToken.text.length;
+  const onPlaceholder =
+    oldToken.missing &&
+    !token.missing &&
+    ((start < oldEnd && end > oldToken.at) ||
+      (start === end && (start === oldToken.at || start === oldEnd)));
+  // Check coverage before mapping: a selection of just the sheet name
+  // can span all of the shorter #REF! placeholder after mapping.
+  if (
+    onPlaceholder ||
+    (newlyMissing && partiallyOverlaps(dom.selection, oldToken.at, oldEnd))
+  ) {
+    return editorCaret(tokenEnd);
+  }
+
+  const mapped = mapSelection(
+    dom.selection,
+    token.at,
+    oldToken.text.length,
+    token.text.length,
+  );
+  return {
+    ...mapped,
+    direction: mapped.start === mapped.end ? "none" : direction,
+  };
 }
 
 export function rebaseEditorInput(
