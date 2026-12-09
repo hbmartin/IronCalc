@@ -111,6 +111,41 @@ fn follows_column_inserts_and_deletes() {
 }
 
 #[test]
+fn inserts_clip_or_invalidate_anchors_at_grid_limits() {
+    let mut model = new_empty_user_model();
+    let last_row = model
+        .create_range_anchor(0, LAST_ROW, 3, LAST_ROW, 3)
+        .unwrap();
+    let rows = model
+        .create_range_anchor(0, LAST_ROW - 1, 2, LAST_ROW, 3)
+        .unwrap();
+    let last_column = model
+        .create_range_anchor(0, 3, LAST_COLUMN, 3, LAST_COLUMN)
+        .unwrap();
+    let columns = model
+        .create_range_anchor(0, 2, LAST_COLUMN - 1, 3, LAST_COLUMN)
+        .unwrap();
+
+    let mut peer = peer_of(&model);
+    peer.insert_rows(0, 1, 1).unwrap();
+    peer.insert_columns(0, 1, 1).unwrap();
+    model
+        .apply_external_diffs(&peer.flush_send_queue())
+        .unwrap();
+
+    assert_eq!(model.get_range_anchor(last_row), None);
+    assert_eq!(model.get_range_anchor(last_column), None);
+    assert_eq!(
+        model.get_range_anchor(rows),
+        at(0, (LAST_ROW, 3), (LAST_ROW, 4))
+    );
+    assert_eq!(
+        model.get_range_anchor(columns),
+        at(0, (3, LAST_COLUMN), (4, LAST_COLUMN))
+    );
+}
+
+#[test]
 fn follows_row_and_column_moves() {
     let mut model = new_empty_user_model();
     let moved = model.create_range_anchor(0, 5, 5, 5, 5).unwrap();

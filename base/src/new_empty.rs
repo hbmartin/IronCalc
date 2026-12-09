@@ -684,6 +684,9 @@ impl<'a> Model<'a> {
             return Err("Sheet index too large".to_string());
         };
         let sheet_id = worksheets[sheet_index as usize].sheet_id;
+        if let Some(instance) = self.worksheet_instances.get(sheet_index as usize) {
+            self.range_anchors.remove_sheet(instance);
+        }
         self.record_display_sheet_removal(sheet_index);
         self.workbook.worksheets.remove(sheet_index as usize);
         self.worksheet_instances.remove(sheet_index as usize);

@@ -94,26 +94,39 @@ impl RangeAnchors {
         self.anchors.remove(&id);
     }
 
+    pub(crate) fn remove_sheet(&mut self, sheet_instance: u64) {
+        self.anchors
+            .retain(|_, anchor| anchor.sheet_instance != sheet_instance);
+    }
+
     /// Moves the anchors on one worksheet through a row or column edit. An
-    /// anchor whose lines were all deleted is dropped.
+    /// anchor whose lines were all deleted or pushed off the grid is dropped.
     pub(crate) fn apply(&mut self, sheet_instance: u64, rows: bool, start: i32, edit: AxisEdit) {
         self.anchors.retain(|_, anchor| {
             if anchor.sheet_instance != sheet_instance {
                 return true;
             }
-            let (first, last) = if rows {
-                (&mut anchor.row_start, &mut anchor.row_end)
+            let (first, last, limit) = if rows {
+                (&mut anchor.row_start, &mut anchor.row_end, LAST_ROW)
             } else {
-                (&mut anchor.column_start, &mut anchor.column_end)
+                (
+                    &mut anchor.column_start,
+                    &mut anchor.column_end,
+                    LAST_COLUMN,
+                )
             };
-            match map_interval(*first, *last, start, edit) {
-                Some((new_first, new_last)) => {
-                    *first = new_first;
-                    *last = new_last;
-                    true
-                }
-                None => false,
+            let Some((mapped_first, mapped_last)) = map_interval(*first, *last, start, edit) else {
+                return false;
+            };
+            // An insert can push empty anchored cells off the worksheet.
+            let new_first = mapped_first.max(1);
+            let new_last = mapped_last.min(limit);
+            if new_first > new_last {
+                return false;
             }
+            *first = new_first;
+            *last = new_last;
+            true
         });
     }
 }
@@ -149,7 +162,7 @@ impl Model<'_> {
     }
 
     /// Where the anchor is now. `None` when its worksheet or all of its rows
-    /// or columns were deleted, or when it was released.
+    /// or columns were deleted or pushed off the grid, or when it was released.
     pub(crate) fn get_range_anchor(&self, id: u32) -> Option<RangeAnchorPosition> {
         let anchor = self.range_anchors.anchors.get(&id)?;
         let sheet = self.worksheet_instances.index_of(anchor.sheet_instance)?;

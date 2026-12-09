@@ -979,8 +979,8 @@ impl Model {
             .map_err(to_js_error)
     }
 
-    /// Where the anchor is now, or undefined once its worksheet or all of its
-    /// rows or columns were deleted, or it was released.
+    /// Where the anchor is now, or undefined after its worksheet was deleted,
+    /// all its rows or columns left the grid, or it was released.
     #[wasm_bindgen(
         js_name = "getRangeAnchor",
         unchecked_return_type = "RangeAnchor | undefined"

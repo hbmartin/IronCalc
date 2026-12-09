@@ -2695,8 +2695,8 @@ impl<'a> UserModel<'a> {
             .create_range_anchor(sheet, row_start, column_start, row_end, column_end)
     }
 
-    /// Where the anchor is now, or `None` once its worksheet or all of its rows
-    /// or columns were deleted, or it was released.
+    /// Where the anchor is now, or `None` after its worksheet was deleted,
+    /// all its rows or columns left the grid, or it was released.
     pub fn get_range_anchor(&self, anchor: u32) -> Option<RangeAnchorPosition> {
         self.model.get_range_anchor(anchor)
     }
