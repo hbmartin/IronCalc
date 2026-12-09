@@ -2556,7 +2556,7 @@ export const FormulaBarPicksAtMovedCaret: Story = {
   },
 };
 
-export const NoOpF4KeepsBackwardSelection: Story = {
+export const F4KeepsBackwardSelection: Story = {
   args: { direction: "undo" },
   globals: { locale: "en-US" },
   play: async ({ mount, canvasElement }) => {
@@ -2580,6 +2580,7 @@ export const NoOpF4KeepsBackwardSelection: Story = {
     await expect(state.getEditingText()).toBe("=SUM($B$1)");
     await expect(editor).toHaveValue("=SUM($B$1)");
     await expect([editor.selectionStart, editor.selectionEnd]).toEqual([5, 9]);
+    await expect(editor.selectionDirection).toBe("backward");
   },
 };
 
