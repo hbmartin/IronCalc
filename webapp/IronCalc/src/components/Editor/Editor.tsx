@@ -108,6 +108,17 @@ function readSelection(textarea: HTMLTextAreaElement): EditorSelection {
 }
 
 const noneDirectionCoercion = new WeakMap<Document, boolean>();
+const navigationKeys = new Set([
+  "Escape",
+  "ArrowLeft",
+  "ArrowRight",
+  "ArrowUp",
+  "ArrowDown",
+  "Home",
+  "End",
+  "PageUp",
+  "PageDown",
+]);
 
 function coercesNoneToForward(document: Document): boolean {
   const cached = noneDirectionCoercion.get(document);
@@ -126,7 +137,7 @@ function writeDraft(
   textarea: HTMLTextAreaElement,
   draft: RenderedDraft,
   previous: RenderedDraft | null,
-  selectNewlyMissing = true,
+  { selectNewlyMissing = true, deferAmbiguous = false } = {},
 ) {
   const value = displayDraft(draft.input);
   const old = previous?.cell === draft.cell ? previous.input : null;
@@ -141,13 +152,16 @@ function writeDraft(
     { start: draft.cell.cursorStart, end: draft.cell.cursorEnd },
     selectNewlyMissing,
   );
+  if (selection?.retry && deferAmbiguous) {
+    return selection;
+  }
   // Set the live value on a new draft even when React's defaultValue already
   // matches. An untouched textarea can otherwise reset its caret on focus.
   if (!old || textarea.value !== value) {
     textarea.value = value;
   }
   if (!selection) {
-    return;
+    return null;
   }
   const actual = readSelection(textarea);
   const coerces =
@@ -161,6 +175,7 @@ function writeDraft(
       selection.direction,
     );
   }
+  return selection;
 }
 
 const Editor = (options: EditorOptions) => {
@@ -193,6 +208,7 @@ const Editor = (options: EditorOptions) => {
   const rendered = useRef<RenderedDraft | null>(null);
   const beforeInput = useRef<TextSelection | undefined>(undefined);
   const composing = useRef<EditingCell | null>(null);
+  const deferredNativeInput = useRef<EditingCell | null>(null);
 
   const cell = workbookState.getEditingCell();
   const input = workbookState.getEditingInput();
@@ -204,10 +220,17 @@ const Editor = (options: EditorOptions) => {
       composing.current = null;
       beforeInput.current = undefined;
     }
+    if (deferredNativeInput.current !== cell) {
+      deferredNativeInput.current = null;
+    }
     if (helperDismissal && helperDismissal.cell !== cell) {
       setHelperDismissal(null);
     }
-    if (!textarea || (cell && composing.current === cell)) {
+    if (
+      !textarea ||
+      (cell &&
+        (composing.current === cell || deferredNativeInput.current === cell))
+    ) {
       return;
     }
     if (cell) {
@@ -285,6 +308,7 @@ const Editor = (options: EditorOptions) => {
     if (!canEdit || !textarea || !editing || composing.current === editing) {
       return;
     }
+    deferredNativeInput.current = null;
     const previousSelection = beforeInput.current;
     beforeInput.current = undefined;
     const shown =
@@ -316,13 +340,15 @@ const Editor = (options: EditorOptions) => {
       previousSelection,
     );
     const value = displayDraft(rebased.input);
-    workbookState.updateEditingText(
-      cell,
-      rebased.input.text,
-      rebased.selection.start,
-      rebased.selection.end,
-      rebased.input.reference?.at ?? null,
-    );
+    if (!rebased.restoreLiveReference) {
+      workbookState.updateEditingText(
+        cell,
+        rebased.input.text,
+        rebased.selection.start,
+        rebased.selection.end,
+        rebased.input.reference?.at ?? null,
+      );
+    }
     if (textarea.value !== value) {
       textarea.value = value;
     }
@@ -378,6 +404,7 @@ const Editor = (options: EditorOptions) => {
   });
 
   const onBlur = (event: React.FocusEvent<HTMLTextAreaElement>) => {
+    deferredNativeInput.current = null;
     // Disabling the focused textarea can blur it during the DOM commit.
     if (
       !canEdit ||
@@ -609,20 +636,56 @@ const Editor = (options: EditorOptions) => {
                 return;
               }
               const input = workbookState.getEditingInput();
+              deferredNativeInput.current = null;
               const draft = { cell: synced, input };
               const textarea = event.currentTarget;
               const referenceChanged = textarea.value !== displayDraft(input);
+              const { key, altKey } = event;
+              const previous = rendered.current;
+              const oldReference =
+                previous?.cell === synced ? previous.input.reference : null;
+              if (
+                (key === "Backspace" || key === "Delete") &&
+                textarea.selectionStart === textarea.selectionEnd &&
+                oldReference &&
+                input.reference &&
+                !input.reference.missing &&
+                oldReference.at === input.reference.at &&
+                oldReference.text !== input.reference.text
+              ) {
+                // The browser decides which text a collapsed deletion removes.
+                // Rebase that deletion against the text it actually acted on.
+                deferredNativeInput.current = synced;
+                return;
+              }
               // The key acts on the text the user saw. A placeholder selected
               // now would be replaced by the key's own input, so only the keys
               // the deleted reference blocks select it. Not modifiers: Shift
               // goes down before a shifted character such as ")".
-              const blocked =
-                (event.key === "Enter" && !event.altKey) || event.key === "Tab";
-              writeDraft(textarea, draft, rendered.current, blocked);
+              const blocked = (key === "Enter" && !altKey) || key === "Tab";
+              const editsInHandler =
+                key === "F4" || (key === "Enter" && altKey);
+              const deferAmbiguous =
+                !blocked && !editsInHandler && !navigationKeys.has(key);
+              const selection = writeDraft(textarea, draft, previous, {
+                selectNewlyMissing: blocked,
+                deferAmbiguous,
+              });
+              if (selection?.retry && deferAmbiguous) {
+                // Let input report the actual edit against the old text.
+                // A modifier may be the first key in that same edit.
+                deferredNativeInput.current = synced;
+                return;
+              }
               rendered.current = draft;
               if (referenceChanged) {
                 setCursor(textarea.selectionStart);
                 onTextUpdated();
+              }
+              if (selection?.retry && editsInHandler) {
+                event.preventDefault();
+                event.stopPropagation();
+                return;
               }
               // The helper's completion is computed from the text before a
               // rebuilt reference. It can still be closed: Escape must not
@@ -639,6 +702,12 @@ const Editor = (options: EditorOptions) => {
               workbookState.cancelEditingCell(model);
               onEditEnd();
               showFormulaError(errorMessage(error));
+            }
+          }}
+          onKeyUp={() => {
+            if (deferredNativeInput.current && !composing.current) {
+              // Some keys never produce input. Redraw once that key is up.
+              onChange();
             }
           }}
           disabled={!canEdit}
@@ -659,6 +728,7 @@ const Editor = (options: EditorOptions) => {
             if (!canEdit) {
               return;
             }
+            deferredNativeInput.current = null;
             // We are either clicking in the same cell we are editing,
             // in which case we just change the mode to edit, or we click
             // in a different editor, in which case we switch the focus
@@ -680,15 +750,22 @@ const Editor = (options: EditorOptions) => {
           onSelect={(event) => {
             // Track caret moves (arrows, clicks) so the helper follows along.
             const textarea = event.currentTarget;
+            const editing = workbookState.getEditingCell();
+            if (
+              editing?.focus === type &&
+              textarea.value !== workbookState.getEditingText()
+            ) {
+              // Updating the cursor would redraw the stale textarea while a
+              // pending key or composition still needs to report its input.
+              return;
+            }
             setCursor(textarea.selectionStart);
             // A pick reads the draft's cursor: keep it where the caret is
-            const editing = workbookState.getEditingCell();
             if (
               canEdit &&
               editing &&
               editing.focus === type &&
-              composing.current !== editing &&
-              textarea.value === workbookState.getEditingText()
+              composing.current !== editing
             ) {
               workbookState.setEditingSelection(
                 editing,

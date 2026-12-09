@@ -51,6 +51,35 @@ function changedSpan(before: string, after: string, selection?: TextSelection) {
   return { start, end, inserted: after.slice(start, afterEnd), exact: false };
 }
 
+function inferredEditTouchesReference(
+  before: string,
+  after: string,
+  span: TextSelection,
+  at: number,
+  tokenEnd: number,
+  includeEdgeCarets: boolean,
+): boolean {
+  const { start, end } = span;
+  const edgeCaret = includeEdgeCarets && start === end;
+  if (edgeCaret ? end < at : end <= at) {
+    return false;
+  }
+  const lastStartThatTouches = edgeCaret ? tokenEnd : tokenEnd - 1;
+  if (start <= lastStartThatTouches) {
+    return true;
+  }
+
+  // The diff takes the longest prefix. Matching text at both ends of the
+  // replacement lets that same edit slide left, potentially into the token.
+  const afterEnd = end + after.length - before.length;
+  for (let shift = 1; shift <= start - lastStartThatTouches; shift++) {
+    if (before[end - shift] !== after[afterEnd - shift]) {
+      return false;
+    }
+  }
+  return true;
+}
+
 // Map the DOM selection through a rewrite of one token, using UTF-16 offsets.
 export function mapSelection(
   selection: TextSelection,
@@ -83,6 +112,8 @@ export interface EditorSelection extends TextSelection {
   direction: "forward" | "backward" | "none";
 }
 
+type DraftSelection = EditorSelection & { retry?: true };
+
 export interface EditorDom {
   value: string;
   selection: EditorSelection;
@@ -111,14 +142,14 @@ function partialReferenceOverlap(
   return selection.start < start ? "before" : "inside";
 }
 
-// A deleted reference is atomic: a pending key replaces only the part of a
-// selection beside it, or goes after it. Null when the selection is not
-// partly on it. Offsets are from before `oldLength` became `newLength`.
-function besideMissing(
+// Keep the part of a selection beside a rewritten reference. For a missing
+// reference, a selection entirely inside it becomes a caret after it.
+function selectionBesideReference(
   selection: EditorSelection,
   at: number,
   oldLength: number,
   newLength: number,
+  missing: boolean,
 ): EditorSelection | null {
   const overlap = partialReferenceOverlap(selection, at, at + oldLength);
   if (overlap === "after") {
@@ -131,7 +162,43 @@ function besideMissing(
   if (overlap === "before") {
     return { ...selection, end: at };
   }
-  return overlap === "inside" ? editorCaret(at + newLength) : null;
+  return overlap === "inside" && missing ? editorCaret(at + newLength) : null;
+}
+
+function selectionOnPlaceholder(
+  { start, end }: TextSelection,
+  at: number,
+  tokenEnd: number,
+): boolean {
+  return (
+    (start < tokenEnd && end > at) ||
+    (start === end && (start === at || start === tokenEnd))
+  );
+}
+
+function selectionWithinLiveReference(
+  selection: EditorSelection,
+  at: number,
+  oldText: string,
+  newText: string,
+): DraftSelection {
+  // Generated references have at most one qualifier, even for ranges. A
+  // quoted sheet name may itself contain a bang.
+  const oldAddress = oldText.lastIndexOf("!") + 1;
+  const newAddress = newText.lastIndexOf("!") + 1;
+  if (
+    selection.start < at + oldAddress ||
+    oldText.slice(oldAddress) !== newText.slice(newAddress)
+  ) {
+    return { ...editorCaret(at + newText.length), retry: true };
+  }
+  const delta = newAddress - oldAddress;
+  const { start, end, direction } = selection;
+  return {
+    start: start + delta,
+    end: end + delta,
+    direction: start === end ? "none" : direction,
+  };
 }
 
 // Whether the textarea already shows `want`, accounting for browsers that
@@ -164,7 +231,7 @@ export function draftSelection(
   dom: EditorDom,
   stored: TextSelection,
   selectNewlyMissing: boolean,
-): EditorSelection | null {
+): DraftSelection | null {
   const value = displayDraft(draft);
   const token = draft.reference;
   const oldToken = old?.reference;
@@ -181,11 +248,12 @@ export function draftSelection(
       const { start, end } = dom.selection;
       const beside =
         newlyMissing &&
-        besideMissing(
+        selectionBesideReference(
           dom.selection,
           token.at,
           token.text.length,
           token.text.length,
+          true,
         );
       if (beside) {
         return beside;
@@ -208,7 +276,7 @@ export function draftSelection(
     return editorCaret(tokenEnd);
   }
 
-  const { start, end, direction } = dom.selection;
+  const { direction } = dom.selection;
   const oldEnd = oldToken.at + oldToken.text.length;
   // A pick that repairs the placeholder the user was on is followed by the
   // caret. A caret at either edge is on it, as missingTokenAt finds. A
@@ -217,23 +285,36 @@ export function draftSelection(
   const onPlaceholder =
     oldToken.missing &&
     !token.missing &&
-    ((start < oldEnd && end > oldToken.at) ||
-      (start === end && (start === oldToken.at || start === oldEnd)));
+    selectionOnPlaceholder(dom.selection, oldToken.at, oldEnd);
   if (onPlaceholder) {
     return editorCaret(tokenEnd);
   }
   // Check coverage before mapping: a selection of just the sheet name
   // can span all of the shorter #REF! placeholder after mapping.
+  const liveRewrite =
+    !oldToken.missing && !token.missing && oldToken.text !== token.text;
   const beside =
-    newlyMissing &&
-    besideMissing(
+    (newlyMissing || liveRewrite) &&
+    selectionBesideReference(
       dom.selection,
       token.at,
       oldToken.text.length,
       token.text.length,
+      token.missing,
     );
   if (beside) {
     return beside;
+  }
+  if (
+    liveRewrite &&
+    partialReferenceOverlap(dom.selection, oldToken.at, oldEnd) === "inside"
+  ) {
+    return selectionWithinLiveReference(
+      dom.selection,
+      token.at,
+      oldToken.text,
+      token.text,
+    );
   }
 
   const mapped = mapSelection(
@@ -248,13 +329,27 @@ export function draftSelection(
   };
 }
 
+type RebasedInput = {
+  input: DraftInput;
+  selection: TextSelection;
+  restoreLiveReference?: true;
+};
+
+function restoreLiveReference(input: DraftInput, at: number): RebasedInput {
+  return {
+    input,
+    selection: { start: at, end: at },
+    restoreLiveReference: true,
+  };
+}
+
 export function rebaseEditorInput(
   shown: DraftInput,
   current: DraftInput,
   value: string,
   selection: TextSelection,
   beforeInput?: TextSelection,
-): { input: DraftInput; selection: TextSelection } {
+): RebasedInput {
   const token = current.reference;
   if (!token) {
     return { input: { text: value, reference: null }, selection };
@@ -265,38 +360,52 @@ export function rebaseEditorInput(
   const oldAt = oldToken?.at ?? token.at;
   const oldLength = oldToken?.text.length ?? 0;
   const oldEnd = oldAt + oldLength;
-  const { start, end, inserted, exact } = changedSpan(
-    shownValue,
-    value,
-    beforeInput,
-  );
+  const span = changedSpan(shownValue, value, beforeInput);
+  const { start, end, inserted, exact } = span;
   const before = end <= oldAt && (start < oldAt || oldLength > 0);
   const after = start >= oldEnd;
+  const coversReference = oldLength > 0 && start <= oldAt && end >= oldEnd;
+  const redrawn =
+    oldToken !== null &&
+    oldToken.at === token.at &&
+    shown.text === current.text &&
+    oldToken.text !== token.text;
+  const repaired = redrawn && oldToken.missing && !token.missing;
 
-  if (!before && !after) {
-    // A whole-reference replacement is ordinary text, and repairs a missing one
-    if (oldLength > 0 && start <= oldAt && end >= oldEnd) {
-      return { input: { text: value, reference: null }, selection };
-    }
-    // Input can arrive before the editor redraws a reference a peer changed,
-    // for example during composition or a paste without a keydown. Replay it
-    // as the keyboard path would. Only the pre-input selection says where the
-    // edit was: a diff can place it anywhere in text the reference shares.
-    const redrawn =
-      oldToken &&
-      oldToken.at === token.at &&
-      shown.text === current.text &&
-      shownValue !== displayDraft(current);
-    const replayed =
-      redrawn && exact
-        ? replayEdit(shown, current, { start, end }, inserted, selection)
-        : null;
+  if (
+    redrawn &&
+    !token.missing &&
+    !exact &&
+    inferredEditTouchesReference(
+      shownValue,
+      value,
+      span,
+      oldAt,
+      oldEnd,
+      repaired,
+    )
+  ) {
+    return restoreLiveReference(current, token.at + token.text.length);
+  }
+
+  // Use the pending key's selection for input over a redrawn token. A repair
+  // also owns the edges of its placeholder, even for a collapsed caret.
+  if (
+    redrawn &&
+    exact &&
+    ((!before && !after && !coversReference) ||
+      (repaired && selectionOnPlaceholder(span, oldAt, oldEnd)))
+  ) {
+    const replayed = replayEdit(shown, current, span, inserted, selection);
     if (replayed) {
       return replayed;
     }
+  }
+
+  if (!before && !after) {
     // A live reference may be edited as ordinary text. A missing reference
     // is an atomic placeholder and only a full replacement repairs it.
-    if (!token.missing) {
+    if (!token.missing || coversReference) {
       return { input: { text: value, reference: null }, selection };
     }
     return {
@@ -335,7 +444,7 @@ function replayEdit(
   span: TextSelection,
   inserted: string,
   after: TextSelection,
-): { input: DraftInput; selection: TextSelection } | null {
+): RebasedInput | null {
   const moved = draftSelection(
     current,
     shown,
@@ -349,6 +458,9 @@ function replayEdit(
   );
   if (!moved) {
     return null;
+  }
+  if (moved.retry) {
+    return restoreLiveReference(current, moved.start);
   }
   const currentValue = displayDraft(current);
   const value =
