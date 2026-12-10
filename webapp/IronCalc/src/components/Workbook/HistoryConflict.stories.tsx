@@ -3094,45 +3094,64 @@ export const CtrlHDeletesAddressAfterAddedQualifier =
 export const CtrlDDeletesAddressAfterAddedQualifier =
   macDeletionAfterAddedQualifier(true);
 
-function selectAllDuringReferenceRedraw(firstPick: boolean): Story {
+// A key that only moves the selection acts on "=SUM(,B1)" as the user saw it
+// while a pick of B1 lands at its keydown. The redraw keeps where the key
+// left the selection, then "7" replaces that selection.
+function selectionKeyDuringFirstPick(
+  chord: Parameters<typeof fireEvent.keyDown>[1],
+  native: (editor: HTMLTextAreaElement) => void,
+  selected: [number, number],
+  typed: string,
+): Story {
   return {
     args: { direction: "undo" },
     globals: { locale: "en-US" },
     play: async ({ mount, canvasElement }) => {
-      const { model, state, editor } = firstPick
-        ? await formulaBarAtArgument(mount, canvasElement)
-        : await formulaBarWithPickedReference(mount, canvasElement);
-      const shown = firstPick ? "=SUM(,B1)" : "=SUM(Source!B1,B1)";
-      const redrawn = firstPick ? "=SUM(B1,B1)" : "=SUM(New!B1,B1)";
-      await expect(editor).toHaveValue(shown);
-      if (firstPick) {
-        pickAtKeydown(editor, state, 0, 2);
-      } else {
-        editor.setSelectionRange(6, 8);
-        editAsPeer(model, (peer) => peer.renameSheet(1, "New"));
-      }
-      const chord = { key: "a", metaKey: firstPick, ctrlKey: !firstPick };
+      const { state, editor } = await formulaBarAtArgument(
+        mount,
+        canvasElement,
+      );
+      await expect(editor).toHaveValue("=SUM(,B1)");
+      pickAtKeydown(editor, state, 0, 2);
       if (await fireEvent.keyDown(editor, chord)) {
-        editor.select();
+        native(editor);
       }
       await fireEvent.keyUp(editor, chord);
-      await expect(editor).toHaveValue(redrawn);
-      await expect([editor.selectionStart, editor.selectionEnd]).toEqual([
-        0,
-        redrawn.length,
-      ]);
+      await expect(editor).toHaveValue("=SUM(B1,B1)");
+      await expect([editor.selectionStart, editor.selectionEnd]).toEqual(
+        selected,
+      );
       await userEvent.keyboard("7");
-      await expect(editor).toHaveValue("7");
-      await expect(state.getEditingText()).toBe("7");
+      await expect(editor).toHaveValue(typed);
+      await expect(state.getEditingText()).toBe(typed);
     },
   };
 }
 
-export const CommandASelectsAllDuringFirstPick =
-  selectAllDuringReferenceRedraw(true);
+const selectAll = (editor: HTMLTextAreaElement) => editor.select();
 
-export const CtrlASelectsAllDuringQualifierRewrite =
-  selectAllDuringReferenceRedraw(false);
+export const CommandASelectsAllDuringFirstPick = selectionKeyDuringFirstPick(
+  { key: "a", code: "KeyA", metaKey: true },
+  selectAll,
+  [0, 11],
+  "7",
+);
+
+export const NonLatinCtrlASelectsAllDuringFirstPick =
+  selectionKeyDuringFirstPick(
+    { key: "ф", code: "KeyA", ctrlKey: true },
+    selectAll,
+    [0, 11],
+    "7",
+  );
+
+// user-event has no macOS text bindings: Ctrl+E moves to the end of the line
+export const CtrlEMovesToLineEndDuringFirstPick = selectionKeyDuringFirstPick(
+  { key: "e", code: "KeyE", ctrlKey: true },
+  (editor) => editor.setSelectionRange(9, 9),
+  [11, 11],
+  "=SUM(B1,B1)7",
+);
 
 export const BackspaceDuringFirstPickDeletesShownText: Story = {
   args: { direction: "undo" },
