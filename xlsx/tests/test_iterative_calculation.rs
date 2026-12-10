@@ -4,14 +4,14 @@
 use std::io::Cursor;
 
 use ironcalc::export::save_xlsx_to_writer;
-use ironcalc::import::{load_from_xlsx, load_from_xlsx_bytes};
+use ironcalc::import::{load_from_xlsx, load_from_xlsx_bytes_cached};
 use ironcalc_base::cell::CellValue;
 use ironcalc_base::types::IterativeCalculation;
 use ironcalc_base::Model;
 
 fn round_trip(model: &Model) -> Model<'static> {
     let cursor = save_xlsx_to_writer(model, Cursor::new(Vec::new())).unwrap();
-    let workbook = load_from_xlsx_bytes(&cursor.into_inner(), "model", "en", "UTC").unwrap();
+    let workbook = load_from_xlsx_bytes_cached(&cursor.into_inner(), "model", "en", "UTC").unwrap();
     Model::from_workbook(workbook, "en").unwrap()
 }
 
@@ -141,7 +141,7 @@ fn disabled_invalid_fields_default_independently() {
             0.001,
         ),
     ] {
-        let wb = load_from_xlsx_bytes(&with_calc_pr(attrs), "model", "en", "UTC").unwrap();
+        let wb = load_from_xlsx_bytes_cached(&with_calc_pr(attrs), "model", "en", "UTC").unwrap();
         assert_eq!(
             wb.settings.iterative_calculation,
             IterativeCalculation {
@@ -172,7 +172,7 @@ fn enabled_invalid_settings_are_not_silently_changed() {
     ] {
         let bytes = with_calc_pr(&format!("iterate=\"1\" {attrs}"));
         assert!(
-            load_from_xlsx_bytes(&bytes, "model", "en", "UTC").is_err(),
+            load_from_xlsx_bytes_cached(&bytes, "model", "en", "UTC").is_err(),
             "{attrs}"
         );
     }

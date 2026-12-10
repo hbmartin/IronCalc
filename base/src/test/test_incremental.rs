@@ -138,3 +138,47 @@ fn sessions_share_parsed_trees_but_isolate_values_and_scratch() {
     assert_eq!(other._get_text("B1"), "40");
     assert_eq!(source._get_text("B1"), "20");
 }
+
+#[test]
+fn union_and_intersection_references_match_full_evaluation() {
+    let mut incremental = new_empty_model();
+    let mut full = new_empty_model();
+    for model in [&mut incremental, &mut full] {
+        model
+            .new_defined_name(crate::DefinedNameEntry::new(
+                "Both",
+                "(Sheet1!$A$1:$A$2,Sheet1!$C$1:$C$2)",
+            ))
+            .unwrap();
+        model._set("A1", "1");
+        model._set("A2", "2");
+        model._set("B2", "5");
+        model._set("C1", "3");
+        model._set("C2", "4");
+        model._set("E1", "=SUM((A1:A2,C1:C2))");
+        model._set("E2", "=SUM(A1:C3 B2:D4)");
+        model._set("E3", "=COUNT((A1:A2,C1:C2))");
+        model._set("E4", "=SUM(Both)");
+        model.evaluate_headless();
+    }
+    assert_eq!(full._get_text("E1"), "10");
+    assert_eq!(full._get_text("E2"), "9");
+    assert_eq!(full._get_text("E4"), "10");
+    // C1 is in the union, B2 and C3 in the intersection, A2 in the union only
+    for (row, column, value) in [(1, 3, 30.0), (2, 2, 50.0), (3, 3, 7.0), (2, 1, 20.0)] {
+        for model in [&mut incremental, &mut full] {
+            model
+                .update_cell_with_number(0, row, column, value)
+                .unwrap();
+        }
+        assert!(incremental
+            .evaluate_incremental_headless(&[(0, row, column)])
+            .is_some());
+        full.evaluate_headless();
+        assert_same(&incremental, &full);
+    }
+    assert_eq!(incremental._get_text("E1"), "55");
+    assert_eq!(incremental._get_text("E2"), "61");
+    assert_eq!(incremental._get_text("E3"), "4");
+    assert_eq!(incremental._get_text("E4"), "55");
+}

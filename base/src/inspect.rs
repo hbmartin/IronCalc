@@ -191,6 +191,7 @@ pub(crate) fn on_grid(model: &Model<'_>, cell: CellReferenceIndex) -> bool {
 pub(crate) fn for_each_child<'n>(node: &'n Node, visit: &mut dyn FnMut(&'n Node)) {
     match node {
         Node::OpRangeKind { left, right }
+        | Node::OpIntersectKind { left, right }
         | Node::OpConcatenateKind { left, right }
         | Node::OpSumKind { left, right, .. }
         | Node::OpProductKind { left, right, .. }
@@ -199,9 +200,9 @@ pub(crate) fn for_each_child<'n>(node: &'n Node, visit: &mut dyn FnMut(&'n Node)
             visit(left);
             visit(right);
         }
-        Node::FunctionKind { args, .. } | Node::NamedFunctionKind { args, .. } => {
-            args.iter().for_each(&mut *visit)
-        }
+        Node::FunctionKind { args, .. }
+        | Node::NamedFunctionKind { args, .. }
+        | Node::OpUnionKind(args) => args.iter().for_each(&mut *visit),
         Node::LambdaDefKind { body, .. } => visit(body),
         Node::LambdaCallKind { lambda, args } => {
             visit(lambda);

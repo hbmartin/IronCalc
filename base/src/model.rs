@@ -633,8 +633,8 @@ impl<'a> Model<'a> {
             Node::OpIntersectKind { left, right } => self.get_intersection(left, right, cell),
             // A defined name may stand for a union
             Node::DefinedNameKind { name, scope, .. } => {
-                if let Ok(Some(ParsedDefinedName::Formula(formula))) =
-                    self.get_parsed_defined_name(name, *scope)
+                if let Some(ParsedDefinedName::Formula(formula)) =
+                    self.get_parsed_defined_name(name, *scope).cloned()
                 {
                     return self.evaluate_reference_or_union(&formula, cell);
                 }
@@ -694,9 +694,9 @@ impl<'a> Model<'a> {
             Node::OpUnionKind(_) | Node::OpIntersectKind { .. } => true,
             Node::DefinedNameKind { name, scope, .. } => matches!(
                 self.get_parsed_defined_name(name, *scope),
-                Ok(Some(ParsedDefinedName::Formula(
+                Some(ParsedDefinedName::Formula(
                     Node::OpUnionKind(_) | Node::OpIntersectKind { .. }
-                )))
+                ))
             ),
             _ => false,
         }

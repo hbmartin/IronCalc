@@ -552,3 +552,17 @@ fn cell_range_helpers() {
     assert!(!r.contains(at(1, 1, 4)));
     assert!(!r.contains(at(1, 3, 6)));
 }
+
+#[test]
+fn union_and_intersection_operands_are_precedents() {
+    let mut model = new_empty_model();
+    assert_eq!(
+        precedents_of(&mut model, "E1", "=SUM((A1:A2,C1:C2))"),
+        complete(vec![range(0, 1, 1, 2, 1), range(0, 1, 3, 2, 3)])
+    );
+    // An intersection reads at most what both operands cover
+    assert_eq!(
+        precedents_of(&mut model, "E2", "=SUM(A1:C3 B2:D4)"),
+        complete(vec![range(0, 1, 1, 3, 3), range(0, 2, 2, 4, 4)])
+    );
+}
