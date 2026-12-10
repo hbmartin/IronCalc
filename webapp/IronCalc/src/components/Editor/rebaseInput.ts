@@ -289,6 +289,10 @@ export function sameSelection(
  * `old` is the input this editor last showed for the same draft, `stored` the
  * draft's own cursor. A pending key passes `selectNewlyMissing: false`: a
  * placeholder selected under it would be replaced by the key's input.
+ * `afterNativeKey` says a key the editor let act on the shown text left the
+ * DOM selection there without input, e.g. one that moved the caret or
+ * selected all: a first pick then keeps that selection instead of being
+ * followed by the caret.
  */
 export function draftSelection(
   draft: DraftInput,
@@ -296,6 +300,7 @@ export function draftSelection(
   dom: EditorDom,
   stored: TextSelection,
   selectNewlyMissing: boolean,
+  afterNativeKey = false,
 ): DraftSelection | null {
   const value = displayDraft(draft);
   const token = draft.reference;
@@ -329,6 +334,26 @@ export function draftSelection(
 
   if (dom.value === value) {
     return null;
+  }
+  if (
+    afterNativeKey &&
+    !oldToken &&
+    token &&
+    !token.missing &&
+    old.text === draft.text &&
+    dom.value === displayDraft(old)
+  ) {
+    // The pick goes in front of the place the key left: a caret that stayed
+    // there still follows the reference
+    const shift = (offset: number) =>
+      offset < token.at ? offset : offset + token.text.length;
+    const start = shift(dom.selection.start);
+    const end = shift(dom.selection.end);
+    return {
+      start,
+      end,
+      direction: start === end ? "none" : dom.selection.direction,
+    };
   }
   if (
     !oldToken ||
@@ -481,6 +506,32 @@ export function keyActsOnRedraw({
     key === "F4" ||
     (!ctrlKey && !metaKey && Array.from(key).length === 1)
   );
+}
+
+/**
+ * Whether a chord selects all the text. A Latin layout names the letter in
+ * `key`, e.g. AZERTY's "a" is on KeyQ. Other layouts report their own
+ * character, e.g. "ф", so the physical key decides.
+ */
+export function selectsAll({
+  key,
+  code,
+  altKey,
+  ctrlKey,
+  metaKey,
+  shiftKey,
+}: {
+  key: string;
+  code: string;
+  altKey: boolean;
+  ctrlKey: boolean;
+  metaKey: boolean;
+  shiftKey: boolean;
+}): boolean {
+  const letter = /^[a-z]$/i.test(key)
+    ? key.toLowerCase() === "a"
+    : code === "KeyA";
+  return letter && ctrlKey !== metaKey && !altKey && !shiftKey;
 }
 
 type RebasedInput = {
@@ -650,6 +701,9 @@ function replayEdit(
       token ? token.at + token.text.length : (moved?.start ?? span.start),
     );
   }
+  // A deletion the redraw left nothing to delete keeps the live reference,
+  // e.g. one partly over a placeholder the user saw, which is refused
+  // without a pick too
   if (
     !current.reference?.missing &&
     inserted === "" &&
