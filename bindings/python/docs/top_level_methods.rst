@@ -14,13 +14,16 @@ Creating models (raw API)
 
 .. function:: load_from_xlsx(file_path, locale="en", tz="UTC", language_id="en") -> Model
 
-   Loads a workbook from an xlsx file.
+   Loads a workbook from an xlsx file, with the values saved in it. Formulas
+   are not evaluated, even if the file asks to be recalculated when opened
+   (``fullCalcOnLoad``); call :meth:`Model.evaluate` for fresh results.
 
 .. function:: load_from_xlsx_bytes(bytes, name="workbook", locale="en", tz="UTC", language_id="en") -> Model
 
    Loads a workbook from the bytes of an xlsx file, for instance an upload or
    an object read from storage, without writing it to disk. ``name`` is the
    workbook name; unlike ``load_from_xlsx`` it is not taken from a file name.
+   As with ``load_from_xlsx``, formulas are not evaluated.
 
 .. function:: load_from_icalc(file_name, language_id="en") -> Model
 

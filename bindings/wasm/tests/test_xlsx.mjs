@@ -67,3 +67,15 @@ test('engine APIs still work on the xlsx build', () => {
     const loaded = Model.fromXlsx(bytes, 'Workbook1', 'en', 'UTC', 'en');
     assert.strictEqual(loaded.getFormattedCellValue(0, 1, 2), '70');
 });
+
+test('fromXlsx calculates a workbook that asks for it on open', () => {
+    const model = new Model('Workbook1', 'en', 'UTC', 'en');
+    model.pauseEvaluation();
+    model.setUserInput(0, 1, 1, '1');
+    model.setUserInput(0, 1, 2, '=A1+1');
+    // Paused: B1 is saved without a value, and IronCalc always writes
+    // fullCalcOnLoad, so opening the file calculates it
+    assert.strictEqual(model.getFormattedCellValue(0, 1, 2), '#ERROR!');
+    const loaded = Model.fromXlsx(model.toXlsx(), 'Workbook1', 'en', 'UTC', 'en');
+    assert.strictEqual(loaded.getFormattedCellValue(0, 1, 2), '2');
+});

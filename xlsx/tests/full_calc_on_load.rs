@@ -1,14 +1,20 @@
 #![allow(clippy::unwrap_used)]
 
 //! `<calcPr fullCalcOnLoad="1"/>` in `xl/workbook.xml` asks to recalculate the
-//! workbook when it is opened (IronCalc always writes it).
+//! workbook when it is opened (IronCalc always writes it). The fork's loaders
+//! never evaluate: they keep the values cached in the file and report the
+//! request, which the browser workbook honours.
 
 use std::fs;
 use std::io::{Read, Write};
 
 use ironcalc::compare::test_file;
 use ironcalc::export::save_to_xlsx;
-use ironcalc::import::{load_from_xlsx, load_from_xlsx_bytes, load_from_xlsx_bytes_cached};
+use ironcalc::import::{
+    load_from_xlsx, load_from_xlsx_bytes, load_from_xlsx_bytes_cached,
+    load_from_xlsx_bytes_with_full_calc_on_load,
+};
+use ironcalc_base::types::CalculationFailure;
 use ironcalc_base::Model;
 
 /// Saves Sheet1!B1 `=A1+1` (A1 is 1) never evaluated: the file caches no value
@@ -30,11 +36,12 @@ fn save_unevaluated(file_name: &str, calc_pr: &str) {
     let mut writer = zip::ZipWriter::new(fs::File::create(file_name).unwrap());
     for (name, mut content) in parts {
         if name == "xl/workbook.xml" {
+            // The fork writes the iteration settings in the same element
             let xml = String::from_utf8(content).unwrap();
-            assert!(xml.contains(r#"<calcPr fullCalcOnLoad="1"/>"#));
-            content = xml
-                .replace(r#"<calcPr fullCalcOnLoad="1"/>"#, calc_pr)
-                .into_bytes();
+            let start = xml.find("<calcPr ").unwrap();
+            let end = start + xml[start..].find("/>").unwrap() + 2;
+            assert!(xml[start..end].contains(r#"fullCalcOnLoad="1""#));
+            content = format!("{}{calc_pr}{}", &xml[..start], &xml[end..]).into_bytes();
         }
         writer
             .start_file(name, zip::write::SimpleFileOptions::default())
@@ -44,36 +51,66 @@ fn save_unevaluated(file_name: &str, calc_pr: &str) {
     writer.finish().unwrap();
 }
 
-/// Sheet1!B1 as `load_from_xlsx`, `load_from_xlsx_bytes` and
-/// `load_from_xlsx_bytes_cached` read it
-fn b1(file_name: &str) -> [String; 3] {
-    let b1 = |model: Model| model.get_formatted_cell_value(0, 1, 2).unwrap();
+/// Sheet1!B1 as `load_from_xlsx`, `load_from_xlsx_bytes`,
+/// `load_from_xlsx_bytes_with_full_calc_on_load` and
+/// `load_from_xlsx_bytes_cached` read it, and the request the file makes
+fn b1(file_name: &str) -> ([String; 4], bool) {
+    let b1 = |model: Model| {
+        // Loading never calculates
+        assert_eq!(
+            model.evaluation_report().failure,
+            Some(CalculationFailure::NotEvaluated)
+        );
+        model.get_formatted_cell_value(0, 1, 2).unwrap()
+    };
     let bytes = fs::read(file_name).unwrap();
     let cached = load_from_xlsx_bytes_cached(&bytes, "model", "en", "UTC").unwrap();
-    [
-        b1(load_from_xlsx(file_name, "en", "UTC", "en").unwrap()),
-        b1(load_from_xlsx_bytes(&bytes, "model", "en", "UTC", "en").unwrap()),
-        b1(Model::from_workbook(cached, "en").unwrap()),
-    ]
+    let (model, full_calc_on_load) =
+        load_from_xlsx_bytes_with_full_calc_on_load(&bytes, "model", "en", "UTC", "en").unwrap();
+    (
+        [
+            b1(load_from_xlsx(file_name, "en", "UTC", "en").unwrap()),
+            b1(load_from_xlsx_bytes(&bytes, "model", "en", "UTC", "en").unwrap()),
+            b1(model),
+            b1(Model::from_workbook(cached, "en").unwrap()),
+        ],
+        full_calc_on_load,
+    )
 }
 
 #[test]
 fn full_calc_on_load() {
     let file_name = "temp_full_calc_on_load.xlsx";
     // Not recalculated, B1 keeps what the file has: no value, read as #ERROR!
-    for (calc_pr, value) in [
-        (r#"<calcPr fullCalcOnLoad="1"/>"#, "2"),
-        (r#"<calcPr calcId="191029" fullCalcOnLoad="true"/>"#, "2"),
-        (r#"<calcPr fullCalcOnLoad="0"/>"#, "#ERROR!"),
-        (r#"<calcPr calcId="191029"/>"#, "#ERROR!"),
-        ("", "#ERROR!"),
+    for (calc_pr, requested) in [
+        (r#"<calcPr fullCalcOnLoad="1"/>"#, true),
+        (r#"<calcPr calcId="191029" fullCalcOnLoad="true"/>"#, true),
+        (r#"<calcPr fullCalcOnLoad="0"/>"#, false),
+        (r#"<calcPr calcId="191029"/>"#, false),
+        ("", false),
     ] {
         save_unevaluated(file_name, calc_pr);
-        let b1 = b1(file_name);
+        let (b1, full_calc_on_load) = b1(file_name);
         fs::remove_file(file_name).unwrap();
-        // the cached loader never recalculates
-        assert_eq!(b1, [value, value, "#ERROR!"], "{calc_pr}");
+        assert_eq!(b1, ["#ERROR!"; 4], "{calc_pr}");
+        assert_eq!(full_calc_on_load, requested, "{calc_pr}");
     }
+}
+
+/// A caller honouring the request calculates the model it loaded, as the
+/// browser workbook does
+#[test]
+fn honoured_request_calculates_the_loaded_model() {
+    let file_name = "temp_honoured_full_calc_on_load.xlsx";
+    save_unevaluated(file_name, r#"<calcPr fullCalcOnLoad="1"/>"#);
+    let bytes = fs::read(file_name).unwrap();
+    fs::remove_file(file_name).unwrap();
+    let (mut model, full_calc_on_load) =
+        load_from_xlsx_bytes_with_full_calc_on_load(&bytes, "model", "en", "UTC", "en").unwrap();
+    assert!(full_calc_on_load);
+    model.evaluate();
+    assert_eq!(model.get_formatted_cell_value(0, 1, 2).unwrap(), "2");
+    assert!(model.evaluation_report().converged);
 }
 
 /// The Excel tests compare the values cached in a file with the ones IronCalc

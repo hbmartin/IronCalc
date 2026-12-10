@@ -232,7 +232,9 @@ impl Model {
         Ok(Self::from_base_model(model))
     }
 
-    /// Loads a workbook from the bytes of an xlsx file.
+    /// Loads a workbook from the bytes of an xlsx file. The workbook is
+    /// calculated once if the file asks for it (`fullCalcOnLoad`, which
+    /// IronCalc always writes); otherwise it shows the values saved in it.
     /// Only available in `@ironcalc/wasm-xlsx`.
     #[cfg(feature = "xlsx")]
     #[wasm_bindgen(js_name = "fromXlsx")]
@@ -244,9 +246,18 @@ impl Model {
         language_id: &str,
     ) -> Result<Model, JsError> {
         let language_id = leak_str(language_id);
-        let calc_model =
-            ironcalc::import::load_from_xlsx_bytes(bytes, name, locale, timezone, language_id)
-                .map_err(|e| to_js_error(e.to_string()))?;
+        let (mut calc_model, full_calc_on_load) =
+            ironcalc::import::load_from_xlsx_bytes_with_full_calc_on_load(
+                bytes,
+                name,
+                locale,
+                timezone,
+                language_id,
+            )
+            .map_err(|e| to_js_error(e.to_string()))?;
+        if full_calc_on_load {
+            calc_model.evaluate();
+        }
         Ok(Self::from_base_model(BaseModel::from_model(calc_model)))
     }
 

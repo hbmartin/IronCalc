@@ -208,20 +208,16 @@ pub(crate) fn load_from_excel(
     load_xlsx_from_reader(name, reader, locale, tz)
 }
 
-/// Builds the [Model], recalculating it if the file sets `fullCalcOnLoad`
-fn to_model(
-    (workbook, full_calc_on_load): (Workbook, bool),
-    language: &str,
-) -> Result<Model<'_>, XlsxError> {
-    let mut model = Model::from_workbook(workbook, language).map_err(XlsxError::Workbook)?;
-    if full_calc_on_load {
-        model.evaluate();
-    }
-    Ok(model)
+/// Builds the [Model] with the values cached in the file. Loading never
+/// evaluates formulas, even if the file sets `fullCalcOnLoad`: the calculation
+/// report stays `NotEvaluated` until the caller calculates.
+fn to_model(workbook: Workbook, language: &str) -> Result<Model<'_>, XlsxError> {
+    Model::from_workbook(workbook, language).map_err(XlsxError::Workbook)
 }
 
-/// Loads a [Model] from the bytes of an xlsx file, recalculating it if the file
-/// sets `fullCalcOnLoad`.
+/// Loads a [Model] from the bytes of an xlsx file, with the values cached in
+/// the file. Formulas are not evaluated, even if the file sets
+/// `fullCalcOnLoad`.
 /// This is useful, for instance, when bytes are transferred over the network
 pub fn load_from_xlsx_bytes<'a>(
     bytes: &[u8],
@@ -230,11 +226,24 @@ pub fn load_from_xlsx_bytes<'a>(
     tz: &str,
     language: &'a str,
 ) -> Result<Model<'a>, XlsxError> {
+    Ok(load_from_xlsx_bytes_with_full_calc_on_load(bytes, name, locale, tz, language)?.0)
+}
+
+/// Like [load_from_xlsx_bytes], and also returns whether the file sets
+/// `calcPr/@fullCalcOnLoad`, its request to be recalculated when it is opened.
+/// The model is not evaluated: a caller that honours the request calculates it
+/// (the browser workbook does).
+pub fn load_from_xlsx_bytes_with_full_calc_on_load<'a>(
+    bytes: &[u8],
+    name: &str,
+    locale: &str,
+    tz: &str,
+    language: &'a str,
+) -> Result<(Model<'a>, bool), XlsxError> {
     let reader = BufReader::new(Cursor::new(bytes));
-    to_model(
-        load_xlsx_from_reader(name.to_string(), reader, locale, tz)?,
-        language,
-    )
+    let (workbook, full_calc_on_load) =
+        load_xlsx_from_reader(name.to_string(), reader, locale, tz)?;
+    Ok((to_model(workbook, language)?, full_calc_on_load))
 }
 
 /// Loads a [Workbook] from the bytes of an xlsx file with the values cached in
@@ -250,15 +259,15 @@ pub fn load_from_xlsx_bytes_cached(
     Ok(load_xlsx_from_reader(name.to_string(), reader, locale, tz)?.0)
 }
 
-/// Loads a [Model] from an xlsx file, recalculating it if the file sets
-/// `fullCalcOnLoad`
+/// Loads a [Model] from an xlsx file, with the values cached in the file.
+/// Formulas are not evaluated, even if the file sets `fullCalcOnLoad`.
 pub fn load_from_xlsx<'a>(
     file_name: &str,
     locale: &str,
     tz: &str,
     language: &'a str,
 ) -> Result<Model<'a>, XlsxError> {
-    to_model(load_from_excel(file_name, locale, tz)?, language)
+    to_model(load_from_excel(file_name, locale, tz)?.0, language)
 }
 
 /// Loads a [Model] from an `ic` file (a file in the IronCalc internal representation)

@@ -15,8 +15,8 @@ readme = "README.md"
 # Compiles the engine with a mocked clock so tests can pin NOW()/TODAY()
 # to the timestamp stored in a workbook's METADATA sheet (see `mock_time.rs`).
 mock_time = ["ironcalc_base/mock_time"]
-# Test-only API: loaders that keep the values cached in the file instead of
-# recalculating it when it sets `fullCalcOnLoad`.
+# Test-only API: a loader that returns the Workbook with the values cached in
+# the file, before a Model is built.
 test = []
 
 [dependencies]

@@ -1,6 +1,8 @@
 # Calculation fork
 
-Base: upstream `eb9ca75bd99160c17902359d2d87225c4571c468` (0.9.1).
+Base: upstream `main` at `cbb40012a4e3a69a989058ce0e24e17438668522` (after 0.9.1),
+rebased December 10, 2026. The fork originally branched from
+`eb9ca75bd99160c17902359d2d87225c4571c468` (0.9.1).
 
 Iterative settings and the repeated-evaluation approach adapt the unmerged
 [upstream PR #1466](https://github.com/ironcalc/IronCalc/pull/1466), by
@@ -97,6 +99,16 @@ are not serialized, so time-based rules can differ from saved date values until
 calculation, and formula-generated links are recreated by calculation. Manual
 links remain workbook metadata. Native and browser conversions floor negative
 timestamps to the preceding second.
+
+XLSX files can ask to be recalculated when opened (`calcPr/@fullCalcOnLoad`,
+which IronCalc's own export always writes). The Rust loaders `load_from_xlsx`
+and `load_from_xlsx_bytes`, and the Python and Node bindings built on them,
+ignore the request: they keep the saved values and report `NotEvaluated`, so a
+host sets its seed and clock before calculating once.
+`load_from_xlsx_bytes_with_full_calc_on_load` also returns the request without
+acting on it. The web app honours it: the browser `fromXlsx` and the
+app.ironcalc.com upload server evaluate such a file once on open, before the
+user edits it.
 
 Structural edits invalidate reports, dependency indexes and calculation scratch
 without discarding displayed results. Cached formula values and dynamic links
@@ -287,9 +299,9 @@ let worker = std::thread::Builder::new()
             .unwrap();
         model.set_max_evaluation_stack(8 * 1024 * 1024);
         // Keep the default 256-call LAMBDA ceiling.
-        model.new_defined_name(
-            "FACTORIAL", None, "LAMBDA(n,IF(n=0,1,n*FACTORIAL(n-1)))"
-        ).unwrap();
+        model.new_defined_name(ironcalc_base::DefinedNameEntry::new(
+            "FACTORIAL", "LAMBDA(n,IF(n=0,1,n*FACTORIAL(n-1)))"
+        )).unwrap();
         model.set_user_input(0, 1, 1, "=FACTORIAL(70)".into()).unwrap();
         model.evaluate_headless();
         assert!(model.evaluation_report().converged);

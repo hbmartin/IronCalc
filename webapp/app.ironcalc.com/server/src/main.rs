@@ -9,7 +9,7 @@ use std::io::{self, BufWriter, Cursor, Write};
 use database::{add_model, get_model_list_from_db, select_model, IronCalcDB};
 use ironcalc::base::Model as IModel;
 use ironcalc::export::save_xlsx_to_writer;
-use ironcalc::import::load_from_xlsx_bytes;
+use ironcalc::import::load_from_xlsx_bytes_with_full_calc_on_load;
 use rocket::data::{Data, ToByteUnit};
 use rocket::http::{ContentType, Header};
 use rocket::response::Responder;
@@ -112,8 +112,19 @@ async fn upload(data: Data<'_>, name: &str) -> io::Result<Vec<u8>> {
             "file was not fully uploaded",
         ));
     }
-    let model = load_from_xlsx_bytes(&bytes, name.trim_end_matches(".xlsx"), "en", "UTC", "en")
-        .map_err(|e| io::Error::other(format!("Error loading model: '{e}'")))?;
+    let (mut model, full_calc_on_load) = load_from_xlsx_bytes_with_full_calc_on_load(
+        &bytes,
+        name.trim_end_matches(".xlsx"),
+        "en",
+        "UTC",
+        "en",
+    )
+    .map_err(|e| io::Error::other(format!("Error loading model: '{e}'")))?;
+    // The loader never evaluates; the web app calculates a file that asks for
+    // it when opened, as the browser's fromXlsx does
+    if full_calc_on_load {
+        model.evaluate();
+    }
     println!("end upload");
     Ok(model.to_bytes())
 }
