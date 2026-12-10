@@ -111,6 +111,9 @@ fn least_squares(
     for i in (0..m).rev() {
         let diagonal = r(pivots[i], pivots[i]);
         r_inverse[i][i] = 1.0 / diagonal;
+        // The loop reads other rows of `r_inverse` while writing row `i`, so
+        // an iterator over it cannot borrow it (clippy 1.99 suggests one)
+        #[allow(clippy::needless_range_loop)]
         for c in i + 1..m {
             let sum: f64 = (i + 1..=c)
                 .map(|u| r(pivots[i], pivots[u]) * r_inverse[u][c])
