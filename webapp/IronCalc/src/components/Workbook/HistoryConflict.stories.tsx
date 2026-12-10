@@ -3094,14 +3094,20 @@ export const CtrlHDeletesAddressAfterAddedQualifier =
 export const CtrlDDeletesAddressAfterAddedQualifier =
   macDeletionAfterAddedQualifier(true);
 
-// A key that only moves the selection acts on "=SUM(,B1)" as the user saw it
-// while a pick of B1 lands at its keydown. The redraw keeps where the key
-// left the selection, then "7" replaces that selection.
+// A pick of B1 lands at keydown. After the shortcut and redraw, typing
+// replaces the selection the shortcut left.
 function selectionKeyDuringFirstPick(
   chord: Parameters<typeof fireEvent.keyDown>[1],
-  native: (editor: HTMLTextAreaElement) => void,
+  native: (editor: HTMLTextAreaElement) => void | Promise<void>,
   selected: [number, number],
-  typed: string,
+  expectedText: string,
+  {
+    keys = "7",
+    direction,
+  }: {
+    keys?: string;
+    direction?: HTMLTextAreaElement["selectionDirection"];
+  } = {},
 ): Story {
   return {
     args: { direction: "undo" },
@@ -3113,17 +3119,19 @@ function selectionKeyDuringFirstPick(
       );
       await expect(editor).toHaveValue("=SUM(,B1)");
       pickAtKeydown(editor, state, 0, 2);
-      if (await fireEvent.keyDown(editor, chord)) {
-        native(editor);
-      }
+      await expect(await fireEvent.keyDown(editor, chord)).toBe(true);
+      await native(editor);
       await fireEvent.keyUp(editor, chord);
       await expect(editor).toHaveValue("=SUM(B1,B1)");
       await expect([editor.selectionStart, editor.selectionEnd]).toEqual(
         selected,
       );
-      await userEvent.keyboard("7");
-      await expect(editor).toHaveValue(typed);
-      await expect(state.getEditingText()).toBe(typed);
+      if (direction) {
+        await expect(editor.selectionDirection).toBe(direction);
+      }
+      await userEvent.keyboard(keys);
+      await expect(editor).toHaveValue(expectedText);
+      await expect(state.getEditingText()).toBe(expectedText);
     },
   };
 }
@@ -3140,7 +3148,10 @@ export const CommandASelectsAllDuringFirstPick = selectionKeyDuringFirstPick(
 export const NonLatinCtrlASelectsAllDuringFirstPick =
   selectionKeyDuringFirstPick(
     { key: "ф", code: "KeyA", ctrlKey: true },
-    selectAll,
+    async (editor) => {
+      await expect(editor).toHaveValue("=SUM(B1,B1)");
+      selectAll(editor);
+    },
     [0, 11],
     "7",
   );
@@ -3151,6 +3162,18 @@ export const CtrlEMovesToLineEndDuringFirstPick = selectionKeyDuringFirstPick(
   (editor) => editor.setSelectionRange(9, 9),
   [11, 11],
   "=SUM(B1,B1)7",
+);
+
+export const CtrlShiftBSelectsBeforeFirstPick = selectionKeyDuringFirstPick(
+  { key: "B", code: "KeyB", ctrlKey: true, shiftKey: true },
+  async (editor) => {
+    await expect(editor).toHaveValue("=SUM(,B1)");
+    // macOS extends the selection back one character.
+    editor.setSelectionRange(4, 5, "backward");
+  },
+  [4, 5],
+  "=SUM(B1,B1)",
+  { keys: "(", direction: "backward" },
 );
 
 export const BackspaceDuringFirstPickDeletesShownText: Story = {
@@ -3207,8 +3230,21 @@ export const CompositionKeepsAddedQualifier: Story = {
     await expect(state.getEditingText()).toBe("=SUM(Source!B1,B1)");
     await expect(editor).toHaveValue("=SUM(B1,B1)");
 
+    const draft = state.getEditingCell();
+    if (!draft) {
+      throw new Error("Expected an active draft during composition");
+    }
+    await expect(editor).toHaveFocus();
+    // Simulate a handoff to the cell editor while the composition is active.
+    draft.focus = "cell";
+    editor.blur();
+    await expect(editor).not.toHaveFocus();
+    await expect(state.getEditingCell()).toBe(draft);
+
     replaceNativeSelection(editor, "C");
     fireEvent.compositionEnd(editor, { data: "C" });
+    draft.focus = "formula-bar";
+    editor.focus();
     const formula = "=SUM(Source!C1,B1)";
     await expect(editor).toHaveValue(formula);
     await expect([editor.selectionStart, editor.selectionEnd]).toEqual([

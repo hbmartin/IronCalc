@@ -343,16 +343,18 @@ export function draftSelection(
     old.text === draft.text &&
     dom.value === displayDraft(old)
   ) {
-    // The pick goes in front of the place the key left: a caret that stayed
-    // there still follows the reference
+    // A caret at the pick follows the reference. A selection ending at the
+    // pick still covers only the text before it.
     const shift = (offset: number) =>
       offset < token.at ? offset : offset + token.text.length;
-    const start = shift(dom.selection.start);
-    const end = shift(dom.selection.end);
+    const { start: oldStart, end: oldEnd, direction } = dom.selection;
+    const start = shift(oldStart);
+    const end =
+      oldStart < token.at && oldEnd === token.at ? oldEnd : shift(oldEnd);
     return {
       start,
       end,
-      direction: start === end ? "none" : dom.selection.direction,
+      direction: start === end ? "none" : direction,
     };
   }
   if (

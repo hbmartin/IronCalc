@@ -848,7 +848,15 @@ describe("draftSelection", () => {
 
     test("keeps a selection the key made, with its direction", () => {
       expect(afterKey(0, 9, "forward")).toEqual(selection(0, 11, "forward"));
-      expect(afterKey(0, 5, "backward")).toEqual(selection(0, 7, "backward"));
+    });
+
+    test("keeps a selection ending at the pick before the reference", () => {
+      expect(afterKey(0, 5, "backward")).toEqual(selection(0, 5, "backward"));
+      expect(afterKey(4, 5, "forward")).toEqual(selection(4, 5, "forward"));
+    });
+
+    test("moves a selection starting at the pick past the reference", () => {
+      expect(afterKey(5, 6, "forward")).toEqual(selection(7, 8, "forward"));
     });
 
     test("otherwise puts the caret after the pick", () => {
