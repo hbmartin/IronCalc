@@ -69,6 +69,7 @@ import {
   rebaseEditorInput,
   redrawnDeletionCaret,
   sameSelection,
+  selectsAll,
   type TextSelection,
 } from "./rebaseInput";
 import useKeyDown from "./useKeyDown";
@@ -143,11 +144,14 @@ function writeDraft(
     selectNewlyMissing = true,
     deferAmbiguous = false,
     caret,
+    afterNativeKey = false,
   }: {
     selectNewlyMissing?: boolean;
     deferAmbiguous?: boolean;
     // Where a pending deletion must find its character in the redraw
     caret?: number;
+    // A deferred key left the selection in the shown text without input
+    afterNativeKey?: boolean;
   } = {},
 ) {
   const value = displayDraft(draft.input);
@@ -164,6 +168,7 @@ function writeDraft(
           },
           { start: draft.cell.cursorStart, end: draft.cell.cursorEnd },
           selectNewlyMissing,
+          afterNativeKey,
         )
       : { start: caret, end: caret, direction: "none" as const };
   if (selection?.retry && deferAmbiguous) {
@@ -332,6 +337,7 @@ const Editor = (options: EditorOptions) => {
       if (!canEdit || !textarea || !editing || composing.current === editing) {
         return;
       }
+      const afterNativeKey = deferredNativeInput.current === editing;
       deferredNativeInput.current = null;
       const previousInput = beforeInput.current;
       beforeInput.current = undefined;
@@ -348,8 +354,11 @@ const Editor = (options: EditorOptions) => {
       const base = shown ?? current;
       const shownValue = displayDraft(base);
       if (textarea.value === shownValue) {
-        // This includes an input event delivered again after compositionend.
-        writeDraft(textarea, { cell, input: current }, rendered.current);
+        // This includes an input event delivered again after compositionend,
+        // and a deferred key that only moved the selection.
+        writeDraft(textarea, { cell, input: current }, rendered.current, {
+          afterNativeKey,
+        });
         rendered.current = { cell, input: current };
         setCursor(textarea.selectionStart);
         onTextUpdated();
@@ -443,7 +452,10 @@ const Editor = (options: EditorOptions) => {
 
   const onBlur = (event: React.FocusEvent<HTMLTextAreaElement>) => {
     deferredNativeInput.current = null;
-    beforeInput.current = undefined;
+    // A composition keeps the selection it started on until it ends
+    if (!composing.current) {
+      beforeInput.current = undefined;
+    }
     // Disabling the focused textarea can blur it during the DOM commit.
     if (
       !canEdit ||
@@ -679,12 +691,8 @@ const Editor = (options: EditorOptions) => {
               const draft = { cell: synced, input };
               const textarea = event.currentTarget;
               const referenceChanged = textarea.value !== displayDraft(input);
-              const { key, altKey, ctrlKey, metaKey, shiftKey } = event;
-              const selectAll =
-                key.toLowerCase() === "a" &&
-                ctrlKey !== metaKey &&
-                !altKey &&
-                !shiftKey;
+              const { key, altKey, ctrlKey, metaKey } = event;
+              const selectAll = selectsAll(event);
               const previous = rendered.current;
               const shown = previous?.cell === synced ? previous.input : null;
               const oldReference = shown?.reference;

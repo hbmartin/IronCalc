@@ -9,6 +9,7 @@ import {
   rebaseEditorInput,
   redrawnDeletionCaret,
   sameSelection,
+  selectsAll,
 } from "../src/components/Editor/rebaseInput";
 import {
   applyListCompletion,
@@ -493,6 +494,28 @@ describe("rebaseEditorInput", () => {
     },
   );
 
+  test.each([
+    // "M(#R" deleted
+    [3, 7, "=SUEF!,B1)"],
+    // "F!,B" deleted
+    [8, 12, "=SUM(#RE1)"],
+  ])(
+    "refuses a deletion %i–%i partly over a placeholder a pick repairs",
+    (start, end, value) => {
+      const repaired = draft("=SUM(,B1)", 5, "C1");
+      expect(
+        rebaseEditorInput(deleted, repaired, value, caret(start), {
+          start,
+          end,
+        }),
+      ).toEqual({
+        input: repaired,
+        selection: caret(7),
+        restoreLiveReference: true,
+      });
+    },
+  );
+
   test("puts input after a repaired reference that a selection partly covered", () => {
     // "M(#R" replaced by "x"
     const repaired = draft("=SUM(,B1)", 5, "C1");
@@ -793,6 +816,54 @@ describe("draftSelection", () => {
     ).toEqual(selection(10, 12));
   });
 
+  describe("after a key that acted on the text shown before a first pick", () => {
+    const unpicked: DraftInput = { text: "=SUM(,B1)", reference: null };
+    const picked = draft("=SUM(,B1)", 5, "B1");
+    const value = displayDraft(unpicked);
+    const afterKey = (
+      start: number,
+      end = start,
+      direction: EditorDom["selection"]["direction"] = "none",
+      afterNativeKey = true,
+    ) =>
+      draftSelection(
+        picked,
+        unpicked,
+        dom(value, start, end, true, direction),
+        stored,
+        false,
+        afterNativeKey,
+      );
+
+    test("keeps the caret the key moved", () => {
+      // e.g. Ctrl+E on macOS, to the end of the line
+      expect(afterKey(9)).toEqual(selection(11));
+      // e.g. Ctrl+A on macOS, to the start of the line
+      expect(afterKey(0)).toEqual(selection(0));
+    });
+
+    test("puts a caret the key left at the pick after the reference", () => {
+      expect(afterKey(5)).toEqual(selection(7));
+    });
+
+    test("keeps a selection the key made, with its direction", () => {
+      expect(afterKey(0, 9, "forward")).toEqual(selection(0, 11, "forward"));
+    });
+
+    test("keeps a selection ending at the pick before the reference", () => {
+      expect(afterKey(0, 5, "backward")).toEqual(selection(0, 5, "backward"));
+      expect(afterKey(4, 5, "forward")).toEqual(selection(4, 5, "forward"));
+    });
+
+    test("moves a selection starting at the pick past the reference", () => {
+      expect(afterKey(5, 6, "forward")).toEqual(selection(7, 8, "forward"));
+    });
+
+    test("otherwise puts the caret after the pick", () => {
+      expect(afterKey(9, 9, "none", false)).toEqual(selection(7));
+    });
+  });
+
   test("leaves the selection of an unchanged draft", () => {
     expect(
       draftSelection(sum("C1"), sum("C1"), dom("=SUM(C1", 6), stored, true),
@@ -909,6 +980,36 @@ describe("keyActsOnRedraw", () => {
     expect(key("h", { ctrlKey: true })).toBe(false);
     expect(key("d", { ctrlKey: true })).toBe(false);
     expect(key("v", { metaKey: true })).toBe(false);
+  });
+});
+
+describe("selectsAll", () => {
+  const chord = (
+    key: string,
+    code: string,
+    { altKey = false, ctrlKey = false, metaKey = false, shiftKey = false } = {},
+  ) => selectsAll({ key, code, altKey, ctrlKey, metaKey, shiftKey });
+
+  test("finds select-all by its letter on Latin layouts", () => {
+    expect(chord("a", "KeyA", { ctrlKey: true })).toBe(true);
+    // Caps Lock
+    expect(chord("A", "KeyA", { metaKey: true })).toBe(true);
+    // AZERTY's "a" and "q"
+    expect(chord("a", "KeyQ", { ctrlKey: true })).toBe(true);
+    expect(chord("q", "KeyA", { ctrlKey: true })).toBe(false);
+  });
+
+  test("finds select-all by its key on other layouts", () => {
+    expect(chord("ф", "KeyA", { ctrlKey: true })).toBe(true);
+    expect(chord("α", "KeyA", { metaKey: true })).toBe(true);
+    expect(chord("й", "KeyQ", { ctrlKey: true })).toBe(false);
+  });
+
+  test("needs exactly one of Ctrl and Meta and no other modifier", () => {
+    expect(chord("a", "KeyA")).toBe(false);
+    expect(chord("a", "KeyA", { ctrlKey: true, metaKey: true })).toBe(false);
+    expect(chord("a", "KeyA", { ctrlKey: true, altKey: true })).toBe(false);
+    expect(chord("A", "KeyA", { ctrlKey: true, shiftKey: true })).toBe(false);
   });
 });
 
