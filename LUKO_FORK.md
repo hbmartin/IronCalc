@@ -498,8 +498,9 @@ functions do not.
 ## Monte Carlo performance
 
 A simulation writes the same few inputs on every trial and recalculates
-incrementally, in workers forked from one baseline. Five changes make the
-trials after the first cheap.
+incrementally, in workers forked from one baseline. Four incremental changes
+make the trials after the first cheap, and a fifth removes text-conversion and
+allocation overhead from lookups and value comparisons.
 
 **Recalculation plans.** What an edit set makes dirty depends only on the
 dependency index and the edits. `calculate_incremental` keeps up to four
@@ -551,15 +552,10 @@ report. A cycle formed during the pass still triggers a full calculation
 (`CycleDetected`). A failed or non-iterative calculation, a settings or
 require-two change, or explicit invalidation retires the baseline.
 
-**Lookups without text conversion.** Numbers compare by their 15 significant
-digits, which means printing and reading back both. `compare_values` does so
-only for numbers close enough for the rounding to matter. Lookups that accept
-wildcards build a regex only for text with `*`, `?` or `~`. Other text is
-compared directly, ignoring case as before. This speeds up full calculations too.
-
-The `calculation_benchmark` example's second section measures this: nine
-inputs per trial and two forked workers. Each trial compares the calculation
-status and the numeric output bits between full and incremental evaluation. Its projection has 30,012 formulas on three sheets, the
+The `calculation_benchmark` example's second section measures those four
+incremental changes: nine inputs per trial and two forked workers. Each trial
+compares the calculation status and the numeric output bits between full and
+incremental evaluation. Its projection has 30,012 formulas on three sheets, the
 output sheet first, so that evaluating in sheet order recurses through
 3,000-period chains; 18,012 of them depend on the inputs. The variants add a
 loop that some trials close (`occasional`), a self-referencing cell beside the
@@ -591,6 +587,18 @@ and replays 46 times without a recorded order and never with one;
 rebuilt the dependency index after a fallback before; now none does. In the
 first section, `small cycle` (a self-referencing cell beside the edited ones,
 iteration on) fell back on every edit and now recalculates incrementally.
+
+**Lookups and comparisons without text conversion.** Numbers compare by their
+15 significant digits, which means printing and reading back both.
+`compare_values` does so only for numbers close enough for the rounding to
+matter (and returns equal directly for near-zero pairs that rounding cannot
+separate). Lookups that accept wildcards build a regex only for text with `*`,
+`?` or `~`; other text is compared directly, ignoring case without allocating
+when the pattern is ASCII. Case-insensitive string comparisons in
+`compare_values`, `values_are_equal`, `CalcResult::cmp`, and criteria
+evaluation likewise avoid allocations for ASCII text. This speeds up full
+calculations too (the synthetic `calculation_benchmark` workbook above has no
+lookup formulas, so these gains show up on lookup-heavy workbooks).
 
 ## Compatibility and validation
 

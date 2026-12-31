@@ -13,7 +13,7 @@ use crate::functions::{
         binary_search_descending_or_greater, binary_search_descending_or_smaller,
         binary_search_or_greater, binary_search_or_smaller,
     },
-    util::{compare_values, wildcard_matcher},
+    util::{compare_values, WildcardMatcher},
 };
 
 #[derive(PartialEq)]
@@ -89,16 +89,20 @@ fn linear_search(
             best_idx
         }
         MatchMode::Wildcard => {
-            let matches: Box<dyn Fn(&CalcResult) -> bool> =
-                if let CalcResult::String(s) = lookup_value {
-                    wildcard_matcher(s)
-                } else {
-                    Box::new(move |x| compare_values(x, lookup_value) == 0)
-                };
-            for i in 0..len {
-                let idx = item(i);
-                if matches(&array[idx]) {
-                    return Some(idx);
+            if let CalcResult::String(s) = lookup_value {
+                let matcher = WildcardMatcher::new(s);
+                for i in 0..len {
+                    let idx = item(i);
+                    if matcher.matches(&array[idx]) {
+                        return Some(idx);
+                    }
+                }
+            } else {
+                for i in 0..len {
+                    let idx = item(i);
+                    if compare_values(&array[idx], lookup_value) == 0 {
+                        return Some(idx);
+                    }
                 }
             }
             None

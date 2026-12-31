@@ -38,6 +38,18 @@ fn error_sort_rank(e: &Error) -> u8 {
     }
 }
 
+/// Compares two strings case-insensitively using Unicode uppercasing, avoiding
+/// heap allocations when both inputs are ASCII.
+pub(crate) fn cmp_strings_ignore_case(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        return a
+            .bytes()
+            .map(|byte| byte.to_ascii_uppercase())
+            .cmp(b.bytes().map(|byte| byte.to_ascii_uppercase()));
+    }
+    a.to_uppercase().cmp(&b.to_uppercase())
+}
+
 /// This test for exact match (modulo case).
 ///   * strings are not cast into bools or numbers
 ///   * empty cell is not cast into empty string or zero
@@ -47,9 +59,11 @@ pub(crate) fn values_are_equal(left: &CalcResult, right: &CalcResult) -> bool {
             (value2 - value1).abs() < f64::EPSILON
         }
         (CalcResult::String(value1), CalcResult::String(value2)) => {
-            let value1 = value1.to_uppercase();
-            let value2 = value2.to_uppercase();
-            value1 == value2
+            if value1.is_ascii() && value2.is_ascii() {
+                value1.eq_ignore_ascii_case(value2)
+            } else {
+                value1.to_uppercase() == value2.to_uppercase()
+            }
         }
         (CalcResult::Boolean(value1), CalcResult::Boolean(value2)) => value1 == value2,
         (CalcResult::EmptyCell, CalcResult::EmptyCell) => true,
@@ -64,24 +78,36 @@ pub(crate) fn values_are_equal(left: &CalcResult, right: &CalcResult) -> bool {
 /// lookups compare every value they search. Most pairs do not need it: rounding
 /// keeps the order of two numbers and moves each by at most 5e-15 of itself
 /// (plus the error of reading the digits back), so it cannot close a gap wider
-/// than both moves together. Closer pairs, and those that are not finite, are
-/// rounded.
+/// than both moves together plus `compare_rounded_numbers`'s absolute
+/// `f64::EPSILON` equality tolerance (which matters near zero and at scales
+/// <= 1e-2 where 15 significant digits are finer than `f64::EPSILON`). Likewise,
+/// pairs so close near zero that even the worst-case opposing rounding moves
+/// cannot separate them by `f64::EPSILON` are immediately equal. Closer pairs,
+/// and those that are not finite, are rounded.
 fn compare_numbers(value1: f64, value2: f64) -> i32 {
     if value1 == value2 && value1.is_finite() {
         return 0;
     }
     let gap = (value2 - value1).abs();
+    let rel = 1e-14 * (value1.abs() + value2.abs());
     // False if either is NaN or infinite, or if the sum overflows.
-    if gap > 1e-14 * (value1.abs() + value2.abs()) + 4.0 * f64::EPSILON {
+    if gap > rel + 4.0 * f64::EPSILON {
         return if value1 < value2 { -1 } else { 1 };
+    }
+    if gap + rel < 0.5 * f64::EPSILON {
+        return 0;
     }
     compare_rounded_numbers(value1, value2)
 }
 
 fn compare_rounded_numbers(value1: f64, value2: f64) -> i32 {
+    let finite = value1.is_finite() && value2.is_finite();
     let value1 = to_excel_precision(value1, 15);
     let value2 = to_excel_precision(value2, 15);
-    if (value2 - value1).abs() < f64::EPSILON {
+    // Finite values within a few ULPs of f64::MAX / f64::MIN round to 15-digit
+    // decimals that parse back as ±infinity; treat equal rounded finite values
+    // as equal rather than letting (inf - inf).abs() produce NaN.
+    if (finite && value1 == value2) || (value2 - value1).abs() < f64::EPSILON {
         return 0;
     }
     if value1 < value2 {
@@ -103,9 +129,7 @@ pub(crate) fn compare_values(left: &CalcResult, right: &CalcResult) -> i32 {
         (CalcResult::Number(_value1), CalcResult::String(_value2)) => -1,
         (CalcResult::Number(_value1), CalcResult::Boolean(_value2)) => -1,
         (CalcResult::String(value1), CalcResult::String(value2)) => {
-            let value1 = value1.to_uppercase();
-            let value2 = value2.to_uppercase();
-            match value1.cmp(&value2) {
+            match cmp_strings_ignore_case(value1, value2) {
                 std::cmp::Ordering::Less => -1,
                 std::cmp::Ordering::Equal => 0,
                 std::cmp::Ordering::Greater => 1,
@@ -121,18 +145,22 @@ pub(crate) fn compare_values(left: &CalcResult, right: &CalcResult) -> i32 {
             }
             -1
         }
-        (CalcResult::EmptyCell, CalcResult::String(_value2)) => {
-            compare_values(&CalcResult::String("".to_string()), right)
+        (CalcResult::EmptyCell, CalcResult::String(value2)) => {
+            if value2.is_empty() {
+                0
+            } else {
+                -1
+            }
         }
-        (CalcResult::String(_value1), CalcResult::EmptyCell) => {
-            compare_values(left, &CalcResult::String("".to_string()))
+        (CalcResult::String(value1), CalcResult::EmptyCell) => {
+            if value1.is_empty() {
+                0
+            } else {
+                1
+            }
         }
-        (CalcResult::EmptyCell, CalcResult::Number(_value2)) => {
-            compare_values(&CalcResult::Number(0.0), right)
-        }
-        (CalcResult::Number(_value1), CalcResult::EmptyCell) => {
-            compare_values(left, &CalcResult::Number(0.0))
-        }
+        (CalcResult::EmptyCell, CalcResult::Number(value2)) => compare_numbers(0.0, *value2),
+        (CalcResult::Number(value1), CalcResult::EmptyCell) => compare_numbers(*value1, 0.0),
         (CalcResult::EmptyCell, CalcResult::Boolean(_)) => {
             compare_values(&CalcResult::Boolean(false), right)
         }
@@ -278,29 +306,71 @@ pub(crate) fn result_matches_regex(calc_result: &CalcResult, reg: &regex::Regex)
     }
 }
 
+fn str_eq_lowercased(s: &str, lower_target: &str) -> bool {
+    if s.is_ascii() {
+        s.eq_ignore_ascii_case(lower_target)
+    } else {
+        s.to_lowercase() == lower_target
+    }
+}
+
+fn cmp_lowercased(lower_target: &str, s: &str) -> std::cmp::Ordering {
+    if lower_target.is_ascii() && s.is_ascii() {
+        lower_target
+            .bytes()
+            .cmp(s.bytes().map(|byte| byte.to_ascii_lowercase()))
+    } else {
+        lower_target.cmp(&s.to_lowercase())
+    }
+}
+
 /// Matches text against the whole of `pattern`, ignoring case. The wildcards are
 /// `*` and `?`, and `~` escapes them. Only text matches.
 ///
 /// Building a regex costs far more than comparing the text, so a pattern
-/// without any of the three is compared directly.
-pub(crate) fn wildcard_matcher(pattern: &str) -> Box<dyn Fn(&CalcResult) -> bool> {
-    let pattern = pattern.to_lowercase();
-    if !pattern.contains(['*', '?', '~']) {
-        return Box::new(move |x| match x {
-            CalcResult::String(s) if s.is_ascii() => s.eq_ignore_ascii_case(&pattern),
-            CalcResult::String(s) => s.to_lowercase() == pattern,
-            _ => false,
-        });
+/// without any of the three is compared directly (and without allocating at all
+/// when the pattern is ASCII).
+pub(crate) enum WildcardMatcher<'a> {
+    PlainAscii(&'a str),
+    PlainUnicode(String),
+    Regex(regex::Regex),
+    Invalid,
+}
+
+impl<'a> WildcardMatcher<'a> {
+    pub(crate) fn new(pattern: &'a str) -> Self {
+        if !pattern.contains(['*', '?', '~']) {
+            if pattern.is_ascii() {
+                return Self::PlainAscii(pattern);
+            }
+            return Self::PlainUnicode(pattern.to_lowercase());
+        }
+        match from_wildcard_to_regex(&pattern.to_lowercase(), true) {
+            Ok(reg) => Self::Regex(reg),
+            Err(_) => Self::Invalid,
+        }
     }
-    match from_wildcard_to_regex(&pattern, true) {
-        Ok(reg) => Box::new(move |x| result_matches_regex(x, &reg)),
-        Err(_) => Box::new(|_| false),
+
+    pub(crate) fn matches(&self, value: &CalcResult) -> bool {
+        match self {
+            Self::PlainAscii(pattern) => match value {
+                CalcResult::String(s) if s.is_ascii() => s.eq_ignore_ascii_case(pattern),
+                CalcResult::String(s) => s.to_lowercase().eq_ignore_ascii_case(pattern),
+                _ => false,
+            },
+            Self::PlainUnicode(pattern) => match value {
+                CalcResult::String(s) => str_eq_lowercased(s, pattern),
+                _ => false,
+            },
+            Self::Regex(reg) => result_matches_regex(value, reg),
+            Self::Invalid => false,
+        }
     }
 }
 
 fn result_is_equal_to_string(calc_result: &CalcResult, target: &str) -> bool {
     match calc_result {
-        CalcResult::String(s) => target == s.to_lowercase(),
+        CalcResult::String(s) => str_eq_lowercased(s, target),
         CalcResult::EmptyCell => target.is_empty(),
         _ => false,
     }
@@ -308,41 +378,41 @@ fn result_is_equal_to_string(calc_result: &CalcResult, target: &str) -> bool {
 
 fn result_is_not_equal_to_string(calc_result: &CalcResult, target: &str) -> bool {
     match calc_result {
-        CalcResult::String(s) => target != s.to_lowercase(),
+        CalcResult::String(s) => !str_eq_lowercased(s, target),
         _ => false,
     }
 }
 
 fn result_is_less_than_string(calc_result: &CalcResult, target: &str) -> bool {
     match calc_result {
-        CalcResult::String(s) => target.cmp(&s.to_lowercase()) == std::cmp::Ordering::Greater,
+        CalcResult::String(s) => cmp_lowercased(target, s) == std::cmp::Ordering::Greater,
         _ => false,
     }
 }
 
 fn result_is_less_or_equal_than_string(calc_result: &CalcResult, target: &str) -> bool {
     match calc_result {
-        CalcResult::String(s) => {
-            let lower_case = &s.to_lowercase();
-            target.cmp(lower_case) == std::cmp::Ordering::Less || lower_case == target
-        }
+        CalcResult::String(s) => matches!(
+            cmp_lowercased(target, s),
+            std::cmp::Ordering::Less | std::cmp::Ordering::Equal
+        ),
         _ => false,
     }
 }
 
 fn result_is_greater_than_string(calc_result: &CalcResult, target: &str) -> bool {
     match calc_result {
-        CalcResult::String(s) => target.cmp(&s.to_lowercase()) == std::cmp::Ordering::Less,
+        CalcResult::String(s) => cmp_lowercased(target, s) == std::cmp::Ordering::Less,
         _ => false,
     }
 }
 
 fn result_is_greater_or_equal_than_string(calc_result: &CalcResult, target: &str) -> bool {
     match calc_result {
-        CalcResult::String(s) => {
-            let lower_case = &s.to_lowercase();
-            target.cmp(lower_case) == std::cmp::Ordering::Greater || lower_case == target
-        }
+        CalcResult::String(s) => matches!(
+            cmp_lowercased(target, s),
+            std::cmp::Ordering::Greater | std::cmp::Ordering::Equal
+        ),
         _ => false,
     }
 }
@@ -407,7 +477,8 @@ pub(crate) fn build_criteria<'a>(
                 } else if let Some(f) = parse_date_criterion(v, locale, date_system) {
                     Box::new(move |x| result_is_less_or_equal_than_number(x, f))
                 } else {
-                    Box::new(move |x| result_is_less_or_equal_than_string(x, &v.to_lowercase()))
+                    let target = v.to_lowercase();
+                    Box::new(move |x| result_is_less_or_equal_than_string(x, &target))
                 }
             } else if let Some(v) = s.strip_prefix(">=") {
                 // TODO: I am not implementing >= ERROR or >= BOOLEAN
@@ -418,7 +489,8 @@ pub(crate) fn build_criteria<'a>(
                 } else if let Some(f) = parse_date_criterion(v, locale, date_system) {
                     Box::new(move |x| result_is_greater_or_equal_than_number(x, f))
                 } else {
-                    Box::new(move |x| result_is_greater_or_equal_than_string(x, &v.to_lowercase()))
+                    let target = v.to_lowercase();
+                    Box::new(move |x| result_is_greater_or_equal_than_string(x, &target))
                 }
             } else if let Some(v) = s.strip_prefix("<>") {
                 if let Some(f) = parse_finite_number(v) {
@@ -438,7 +510,8 @@ pub(crate) fn build_criteria<'a>(
                 } else if let Some(f) = parse_date_criterion(v, locale, date_system) {
                     Box::new(move |x| result_is_not_equal_to_number(x, f))
                 } else {
-                    Box::new(move |x| result_is_not_equal_to_string(x, &v.to_lowercase()))
+                    let target = v.to_lowercase();
+                    Box::new(move |x| result_is_not_equal_to_string(x, &target))
                 }
             } else if let Some(v) = s.strip_prefix('<') {
                 // TODO: I am not implementing < ERROR or < BOOLEAN
@@ -449,7 +522,8 @@ pub(crate) fn build_criteria<'a>(
                 } else if let Some(f) = parse_date_criterion(v, locale, date_system) {
                     Box::new(move |x| result_is_less_than_number(x, f))
                 } else {
-                    Box::new(move |x| result_is_less_than_string(x, &v.to_lowercase()))
+                    let target = v.to_lowercase();
+                    Box::new(move |x| result_is_less_than_string(x, &target))
                 }
             } else if let Some(v) = s.strip_prefix('>') {
                 // TODO: I am not implementing > ERROR or > BOOLEAN
@@ -460,7 +534,8 @@ pub(crate) fn build_criteria<'a>(
                 } else if let Some(f) = parse_date_criterion(v, locale, date_system) {
                     Box::new(move |x| result_is_greater_than_number(x, f))
                 } else {
-                    Box::new(move |x| result_is_greater_than_string(x, &v.to_lowercase()))
+                    let target = v.to_lowercase();
+                    Box::new(move |x| result_is_greater_than_string(x, &target))
                 }
             } else {
                 let v = if let Some(a) = s.strip_prefix('=') {
@@ -483,7 +558,8 @@ pub(crate) fn build_criteria<'a>(
                 } else if let Some(f) = parse_date_criterion(v, locale, date_system) {
                     Box::new(move |x| result_is_equal_to_number(x, f))
                 } else {
-                    Box::new(move |x| result_is_equal_to_string(x, &v.to_lowercase()))
+                    let target = v.to_lowercase();
+                    Box::new(move |x| result_is_equal_to_string(x, &target))
                 }
             }
         }
@@ -520,22 +596,38 @@ mod tests {
         };
         for (a, b) in [
             (0.0, -0.0),
-            (0.1 + 0.2, 0.3),
-            (1.0, 1.0 + 1e-14),
-            (1.0, 1.0 + 1e-15),
+            (0.0, f64::from_bits(1)),
+            (0.0, f64::MIN_POSITIVE),
+            (f64::MIN_POSITIVE, f64::MIN_POSITIVE * 1.5),
+            (0.0, 1e-17),
+            (1e-20, 2e-20),
             (0.0, f64::EPSILON),
             (0.0, 1e-300),
+            (0.01, 0.01 + 2e-16),
+            (0.010_000_000_000_000_05, 0.010_000_000_000_000_349),
+            (0.1 + 0.2, 0.3),
+            (0.999_999_999_999_999_5, 1.000_000_000_000_004_9),
+            (1.000_000_000_000_004_9, 1.000_000_000_000_005),
+            (1.000_000_000_000_005, 1.000_000_000_000_014_9),
+            (1.0, 1.0 + 1e-14),
+            (1.0, 1.0 + 1e-15),
             (123_456_789_012_345.0, 123_456_789_012_345.4),
             (123_456_789_012_345.0, 123_456_789_012_346.0),
+            (f64::MAX / 2.0, (f64::MAX / 2.0) * (1.0 + 1e-14)),
+            (f64::MAX / 2.0, (f64::MAX / 2.0) * (1.0 + 3e-14)),
             (1.0, f64::MAX),
+            (f64::MAX, f64::INFINITY),
             (1.0, f64::INFINITY),
             (f64::INFINITY, f64::INFINITY),
+            (f64::NEG_INFINITY, f64::INFINITY),
             (1.0, f64::NAN),
+            (f64::NAN, f64::NAN),
         ] {
             check(a, b);
         }
 
-        // Neighbours at every scale, on both sides of the shortcut's limit.
+        // Neighbours across the full finite exponent range, including
+        // opposing-rounding midpoints near powers of ten.
         let mut state = 0x9E37_79B9_7F4A_7C15_u64;
         let mut next = || {
             state ^= state << 13;
@@ -543,20 +635,58 @@ mod tests {
             state ^= state << 17;
             state
         };
-        for _ in 0..20_000 {
-            let mantissa = 1.0 + (next() % 9_000_000) as f64 / 1e6;
-            let a = mantissa * 10f64.powi((next() % 60) as i32 - 30);
-            check(a, a * (1.0 + (next() % 400) as f64 * 1e-16));
-            check(a, a + (next() % 64) as f64 * f64::EPSILON / 4.0);
-            check(a, f64::from_bits(a.to_bits() + next() % 200));
+        for i in 0..20_000 {
+            let exp = (next() % 615) as i32 - 307;
+            let mantissa = if i % 4 == 0 {
+                1.0 + 5e-15 + (next() % 200) as f64 * 1e-16
+            } else {
+                1.0 + (next() % 9_000_000) as f64 / 1e6
+            };
+            let a = mantissa * 10f64.powi(exp);
+            if !a.is_finite() {
+                continue;
+            }
+            let b1 = a * (1.0 + (next() % 400) as f64 * 1e-16);
+            if b1.is_finite() {
+                check(a, b1);
+            }
+            let b2 = a + (next() % 64) as f64 * f64::EPSILON / 4.0;
+            if b2.is_finite() {
+                check(a, b2);
+            }
+            let b3 = f64::from_bits(a.to_bits() + next() % 200);
+            if b3.is_finite() {
+                check(a, b3);
+            }
         }
     }
 
     #[test]
-    fn largest_number_equals_itself() {
-        // Its 15 significant digits read back as infinity.
-        assert_eq!(compare_numbers(f64::MAX, f64::MAX), 0);
-        assert_eq!(compare_numbers(f64::MIN, f64::MIN), 0);
+    fn overflow_band_near_max_compares_symmetrically() {
+        // Finite values within a few ULPs of f64::MAX / f64::MIN format to
+        // 15 significant digits that parse back as ±infinity.
+        let mut band = Vec::new();
+        let mut x = f64::MAX;
+        while to_excel_precision(x, 15).is_infinite() {
+            band.push(x);
+            x = f64::from_bits(x.to_bits() - 1);
+        }
+        let below = x;
+        assert!(band.len() >= 2);
+        for &a in &band {
+            assert_eq!(compare_numbers(a, a), 0);
+            assert_eq!(compare_numbers(-a, -a), 0);
+            assert_eq!(compare_numbers(below, a), -1);
+            assert_eq!(compare_numbers(a, below), 1);
+            assert_eq!(compare_numbers(-a, -below), -1);
+            assert_eq!(compare_numbers(-below, -a), 1);
+            for &b in &band {
+                assert_eq!(compare_numbers(a, b), 0);
+                assert_eq!(compare_numbers(-a, -b), 0);
+                assert_eq!(compare_numbers(a, b), compare_rounded_numbers(a, b));
+                assert_eq!(compare_numbers(-a, -b), compare_rounded_numbers(-a, -b));
+            }
+        }
     }
 
     #[test]
@@ -585,18 +715,20 @@ mod tests {
             "i\u{307}",
             "K",
             "\u{212A}",
+            "s",
+            "\u{017F}",
             "ΟΔΟΣ",
             "οδος",
             "οδοσ",
             "長壽",
         ];
         for pattern in texts {
-            let matches = wildcard_matcher(pattern);
+            let matcher = WildcardMatcher::new(pattern);
             let reg = from_wildcard_to_regex(&pattern.to_lowercase(), true).unwrap();
             for text in texts {
                 let value = CalcResult::String(text.to_string());
                 assert_eq!(
-                    matches(&value),
+                    matcher.matches(&value),
                     result_matches_regex(&value, &reg),
                     "{pattern:?} {text:?}"
                 );
@@ -606,23 +738,77 @@ mod tests {
                 CalcResult::Number(1.0),
                 CalcResult::Boolean(true),
             ] {
-                assert!(!matches(&value), "{pattern:?}");
+                assert!(!matcher.matches(&value), "{pattern:?}");
             }
         }
     }
 
     #[test]
     fn wildcards_and_escapes_still_match() {
-        let matches =
-            |pattern: &str, text: &str| wildcard_matcher(pattern)(&CalcResult::String(text.into()));
+        let matches = |pattern: &str, text: &str| {
+            WildcardMatcher::new(pattern).matches(&CalcResult::String(text.into()))
+        };
         assert!(matches("a*e", "APPLE"));
         assert!(!matches("a*e", "apples"));
         assert!(matches("b?t", "Bat"));
         assert!(!matches("b?t", "boat"));
         assert!(matches("a~*", "A*"));
         assert!(!matches("a~*", "ab"));
+        assert!(matches("a~?", "A?"));
+        assert!(!matches("a~?", "ab"));
         assert!(matches("a~~b", "a~b"));
         assert!(matches("a~b", "ab"));
         assert!(!matches("a~b", "a~b"));
+        assert!(matches("abc~", "abc"));
+        assert!(!matches("abc~", "abc~"));
+        assert!(matches("caf*", "CAFÉ"));
+        assert!(matches("caf?", "CAFÉ"));
+    }
+
+    #[test]
+    fn string_comparisons_match_unicode_case_folding() {
+        let texts = [
+            "", "a", "A", "apple", "APPLE", "banana", "é", "É", "straße", "STRASSE", "K",
+            "\u{212A}", "s", "\u{017F}", "ΟΔΟΣ", "οδος", "οδοσ", "長壽",
+        ];
+        for a in texts {
+            let a_res = CalcResult::String(a.to_string());
+            let expected_empty = "".cmp(&a.to_uppercase());
+            let empty_cmp = compare_values(&CalcResult::EmptyCell, &a_res);
+            assert_eq!(empty_cmp.cmp(&0), expected_empty, "empty vs {a:?}");
+            assert_eq!(
+                compare_values(&a_res, &CalcResult::EmptyCell).cmp(&0),
+                expected_empty.reverse(),
+                "{a:?} vs empty"
+            );
+
+            let lower_a = a.to_lowercase();
+            for b in texts {
+                let b_res = CalcResult::String(b.to_string());
+                let expected_ord = a.to_uppercase().cmp(&b.to_uppercase());
+                assert_eq!(cmp_strings_ignore_case(a, b), expected_ord, "{a:?} {b:?}");
+                assert_eq!(
+                    compare_values(&a_res, &b_res).cmp(&0),
+                    expected_ord,
+                    "{a:?} {b:?}"
+                );
+                assert_eq!(a_res.cmp(&b_res), expected_ord, "{a:?} {b:?}");
+                assert_eq!(
+                    values_are_equal(&a_res, &b_res),
+                    expected_ord == std::cmp::Ordering::Equal,
+                    "{a:?} {b:?}"
+                );
+                assert_eq!(
+                    str_eq_lowercased(b, &lower_a),
+                    b.to_lowercase() == lower_a,
+                    "{a:?} {b:?}"
+                );
+                assert_eq!(
+                    cmp_lowercased(&lower_a, b),
+                    lower_a.cmp(&b.to_lowercase()),
+                    "{a:?} {b:?}"
+                );
+            }
+        }
     }
 }
