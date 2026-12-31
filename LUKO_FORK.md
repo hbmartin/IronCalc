@@ -498,7 +498,7 @@ functions do not.
 ## Monte Carlo performance
 
 A simulation writes the same few inputs on every trial and recalculates
-incrementally, in workers forked from one baseline. Four changes make the
+incrementally, in workers forked from one baseline. Five changes make the
 trials after the first cheap.
 
 **Recalculation plans.** What an edit set makes dirty depends only on the
@@ -550,6 +550,12 @@ unaffected by the edits, so the incremental pass can reuse their results and
 report. A cycle formed during the pass still triggers a full calculation
 (`CycleDetected`). A failed or non-iterative calculation, a settings or
 require-two change, or explicit invalidation retires the baseline.
+
+**Lookups without text conversion.** Numbers compare by their 15 significant
+digits, which means printing and reading back both. `compare_values` does so
+only for numbers close enough for the rounding to matter. Lookups that accept
+wildcards build a regex only for text with `*`, `?` or `~`. Other text is
+compared directly, ignoring case as before. This speeds up full calculations too.
 
 The `calculation_benchmark` example's second section measures this: nine
 inputs per trial and two forked workers. Each trial compares the calculation

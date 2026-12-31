@@ -68,3 +68,38 @@ fn test_match_array_not_a_vector() {
     model.evaluate();
     assert_eq!(model._get_text("A1"), "#ERROR!");
 }
+
+#[test]
+fn exact_text_lookups_take_regex_characters_literally() {
+    let mut model = new_empty_model();
+    for (cell, value) in [
+        ("A1", "abc"),
+        ("B1", "A.C"),
+        ("C1", "a*c"),
+        ("A2", "1"),
+        ("B2", "2"),
+        ("C2", "3"),
+    ] {
+        model._set(cell, value);
+    }
+    // "a.c" is plain text, "a~*c" escapes its wildcard and "a*c" uses it.
+    for (row, text, expected) in [(4, "a.c", "2"), (5, "a~*c", "3"), (6, "a*c", "1")] {
+        for (column, formula) in [
+            ("A", format!(r#"=MATCH("{text}",A1:C1,0)"#)),
+            ("B", format!(r#"=HLOOKUP("{text}",A1:C2,2,FALSE)"#)),
+            (
+                "C",
+                format!(r#"=VLOOKUP("{text}",TRANSPOSE(A1:C2),2,FALSE)"#),
+            ),
+            ("D", format!(r#"=XMATCH("{text}",A1:C1,2)"#)),
+            ("E", format!(r#"=XLOOKUP("{text}",A1:C1,A2:C2,"none",2)"#)),
+        ] {
+            model._set(&format!("{column}{row}"), &formula);
+        }
+        model.evaluate();
+        for column in ["A", "B", "C", "D", "E"] {
+            let cell = format!("{column}{row}");
+            assert_eq!(model._get_text(&cell), expected, "{cell} {text}");
+        }
+    }
+}

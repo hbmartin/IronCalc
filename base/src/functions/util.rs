@@ -58,6 +58,38 @@ pub(crate) fn values_are_equal(left: &CalcResult, right: &CalcResult) -> bool {
     }
 }
 
+/// Compares two numbers as Excel does, by their 15 significant digits.
+///
+/// Rounding goes through text, which is far slower than the comparison, and
+/// lookups compare every value they search. Most pairs do not need it: rounding
+/// keeps the order of two numbers and moves each by at most 5e-15 of itself
+/// (plus the error of reading the digits back), so it cannot close a gap wider
+/// than both moves together. Closer pairs, and those that are not finite, are
+/// rounded.
+fn compare_numbers(value1: f64, value2: f64) -> i32 {
+    if value1 == value2 && value1.is_finite() {
+        return 0;
+    }
+    let gap = (value2 - value1).abs();
+    // False if either is NaN or infinite, or if the sum overflows.
+    if gap > 1e-14 * (value1.abs() + value2.abs()) + 4.0 * f64::EPSILON {
+        return if value1 < value2 { -1 } else { 1 };
+    }
+    compare_rounded_numbers(value1, value2)
+}
+
+fn compare_rounded_numbers(value1: f64, value2: f64) -> i32 {
+    let value1 = to_excel_precision(value1, 15);
+    let value2 = to_excel_precision(value2, 15);
+    if (value2 - value1).abs() < f64::EPSILON {
+        return 0;
+    }
+    if value1 < value2 {
+        return -1;
+    }
+    1
+}
+
 // In Excel there are two ways of comparing cell values.
 // The old school comparison valid in formulas like D3 < D4 or HLOOKUP,... cast empty cells into empty strings or 0
 // For the new formulas like XLOOKUP or SORT an empty cell is always larger than anything else.
@@ -66,15 +98,7 @@ pub(crate) fn values_are_equal(left: &CalcResult, right: &CalcResult) -> bool {
 pub(crate) fn compare_values(left: &CalcResult, right: &CalcResult) -> i32 {
     match (left, right) {
         (CalcResult::Number(value1), CalcResult::Number(value2)) => {
-            let value1 = to_excel_precision(*value1, 15);
-            let value2 = to_excel_precision(*value2, 15);
-            if (value2 - value1).abs() < f64::EPSILON {
-                return 0;
-            }
-            if value1 < value2 {
-                return -1;
-            }
-            1
+            compare_numbers(*value1, *value2)
         }
         (CalcResult::Number(_value1), CalcResult::String(_value2)) => -1,
         (CalcResult::Number(_value1), CalcResult::Boolean(_value2)) => -1,
@@ -251,6 +275,26 @@ pub(crate) fn result_matches_regex(calc_result: &CalcResult, reg: &regex::Regex)
     match calc_result {
         CalcResult::String(s) => reg.is_match(&s.to_lowercase()),
         _ => false,
+    }
+}
+
+/// Matches text against the whole of `pattern`, ignoring case. The wildcards are
+/// `*` and `?`, and `~` escapes them. Only text matches.
+///
+/// Building a regex costs far more than comparing the text, so a pattern
+/// without any of the three is compared directly.
+pub(crate) fn wildcard_matcher(pattern: &str) -> Box<dyn Fn(&CalcResult) -> bool> {
+    let pattern = pattern.to_lowercase();
+    if !pattern.contains(['*', '?', '~']) {
+        return Box::new(move |x| match x {
+            CalcResult::String(s) if s.is_ascii() => s.eq_ignore_ascii_case(&pattern),
+            CalcResult::String(s) => s.to_lowercase() == pattern,
+            _ => false,
+        });
+    }
+    match from_wildcard_to_regex(&pattern, true) {
+        Ok(reg) => Box::new(move |x| result_matches_regex(x, &reg)),
+        Err(_) => Box::new(|_| false),
     }
 }
 
@@ -454,5 +498,131 @@ pub(crate) fn build_criteria<'a>(
             Box::new(move |_x| false)
         }
         CalcResult::EmptyCell | CalcResult::EmptyArg => Box::new(result_is_equal_to_empty),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn numbers_compare_as_their_rounded_values() {
+        let check = |a: f64, b: f64| {
+            for (a, b) in [(a, b), (b, a), (-a, -b), (a, -b)] {
+                assert_eq!(
+                    compare_numbers(a, b),
+                    compare_rounded_numbers(a, b),
+                    "{a:e} {b:e}"
+                );
+            }
+        };
+        for (a, b) in [
+            (0.0, -0.0),
+            (0.1 + 0.2, 0.3),
+            (1.0, 1.0 + 1e-14),
+            (1.0, 1.0 + 1e-15),
+            (0.0, f64::EPSILON),
+            (0.0, 1e-300),
+            (123_456_789_012_345.0, 123_456_789_012_345.4),
+            (123_456_789_012_345.0, 123_456_789_012_346.0),
+            (1.0, f64::MAX),
+            (1.0, f64::INFINITY),
+            (f64::INFINITY, f64::INFINITY),
+            (1.0, f64::NAN),
+        ] {
+            check(a, b);
+        }
+
+        // Neighbours at every scale, on both sides of the shortcut's limit.
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..20_000 {
+            let mantissa = 1.0 + (next() % 9_000_000) as f64 / 1e6;
+            let a = mantissa * 10f64.powi((next() % 60) as i32 - 30);
+            check(a, a * (1.0 + (next() % 400) as f64 * 1e-16));
+            check(a, a + (next() % 64) as f64 * f64::EPSILON / 4.0);
+            check(a, f64::from_bits(a.to_bits() + next() % 200));
+        }
+    }
+
+    #[test]
+    fn largest_number_equals_itself() {
+        // Its 15 significant digits read back as infinity.
+        assert_eq!(compare_numbers(f64::MAX, f64::MAX), 0);
+        assert_eq!(compare_numbers(f64::MIN, f64::MIN), 0);
+    }
+
+    #[test]
+    fn plain_text_matches_as_its_regex_does() {
+        let texts = [
+            "",
+            " ",
+            "apple",
+            "APPLE",
+            "Apple ",
+            "apple\n",
+            "pineapple",
+            "a.c",
+            "abc",
+            "A.C",
+            "(x)+[y]{2}|^$\\d",
+            "x",
+            "#1 & 2-3",
+            "é",
+            "É",
+            "e\u{301}",
+            "straße",
+            "STRASSE",
+            "STRAßE",
+            "İ",
+            "i\u{307}",
+            "K",
+            "\u{212A}",
+            "ΟΔΟΣ",
+            "οδος",
+            "οδοσ",
+            "長壽",
+        ];
+        for pattern in texts {
+            let matches = wildcard_matcher(pattern);
+            let reg = from_wildcard_to_regex(&pattern.to_lowercase(), true).unwrap();
+            for text in texts {
+                let value = CalcResult::String(text.to_string());
+                assert_eq!(
+                    matches(&value),
+                    result_matches_regex(&value, &reg),
+                    "{pattern:?} {text:?}"
+                );
+            }
+            for value in [
+                CalcResult::EmptyCell,
+                CalcResult::Number(1.0),
+                CalcResult::Boolean(true),
+            ] {
+                assert!(!matches(&value), "{pattern:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn wildcards_and_escapes_still_match() {
+        let matches =
+            |pattern: &str, text: &str| wildcard_matcher(pattern)(&CalcResult::String(text.into()));
+        assert!(matches("a*e", "APPLE"));
+        assert!(!matches("a*e", "apples"));
+        assert!(matches("b?t", "Bat"));
+        assert!(!matches("b?t", "boat"));
+        assert!(matches("a~*", "A*"));
+        assert!(!matches("a~*", "ab"));
+        assert!(matches("a~~b", "a~b"));
+        assert!(matches("a~b", "ab"));
+        assert!(!matches("a~b", "a~b"));
     }
 }
