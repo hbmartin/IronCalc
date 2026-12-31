@@ -70,9 +70,7 @@ impl Ord for CalcResult {
             (CalcResult::Number(_value1), CalcResult::String(_value2)) => Ordering::Less,
             (CalcResult::Number(_value1), CalcResult::Boolean(_value2)) => Ordering::Less,
             (CalcResult::String(value1), CalcResult::String(value2)) => {
-                let value1 = value1.to_uppercase();
-                let value2 = value2.to_uppercase();
-                value1.cmp(&value2)
+                crate::functions::util::cmp_strings_ignore_case(value1, value2)
             }
             (CalcResult::String(_value1), CalcResult::Boolean(_value2)) => Ordering::Less,
             (CalcResult::Boolean(value1), CalcResult::Boolean(value2)) => {

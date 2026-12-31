@@ -8,7 +8,7 @@ use crate::{
 };
 
 use super::binary_search::binary_search_on_array;
-use super::util::{compare_values, values_are_equal, wildcard_matcher};
+use super::util::{compare_values, values_are_equal, WildcardMatcher};
 
 mod address_areas;
 mod choosecols_chooserows;
@@ -113,15 +113,13 @@ fn lookup_index(
             -2 => None,
             l => Some(l as usize),
         }
+    } else if let CalcResult::String(s) = lookup_value {
+        let matcher = WildcardMatcher::new(s);
+        search_vector.iter().position(|x| matcher.matches(x))
     } else {
-        let result_matches: Box<dyn Fn(&CalcResult) -> bool> =
-            if let CalcResult::String(s) = lookup_value {
-                wildcard_matcher(s)
-            } else {
-                let lookup_value = lookup_value.clone();
-                Box::new(move |x| compare_values(x, &lookup_value) == 0)
-            };
-        search_vector.iter().position(result_matches)
+        search_vector
+            .iter()
+            .position(|x| compare_values(x, lookup_value) == 0)
     }
 }
 
@@ -455,21 +453,19 @@ impl<'a> Model<'a> {
             }
             0 => {
                 // We apply linear search
-                let result_matches: Box<dyn Fn(&CalcResult) -> bool> =
-                    if let CalcResult::String(s) = &target {
-                        wildcard_matcher(s)
-                    } else {
-                        Box::new(move |x| values_are_equal(x, &target))
-                    };
-                for (l, value) in values.iter().enumerate() {
-                    if result_matches(value) {
-                        return CalcResult::Number(l as f64 + 1.0);
-                    }
-                }
-                CalcResult::Error {
-                    error: Error::NA,
-                    origin: cell,
-                    message: "Not found".to_string(),
+                let found = if let CalcResult::String(s) = &target {
+                    let matcher = WildcardMatcher::new(s);
+                    values.iter().position(|x| matcher.matches(x))
+                } else {
+                    values.iter().position(|x| values_are_equal(x, &target))
+                };
+                match found {
+                    Some(l) => CalcResult::Number(l as f64 + 1.0),
+                    None => CalcResult::Error {
+                        error: Error::NA,
+                        origin: cell,
+                        message: "Not found".to_string(),
+                    },
                 }
             }
             _ => {

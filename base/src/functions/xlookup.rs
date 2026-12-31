@@ -8,7 +8,7 @@ use super::{
         binary_search_descending_or_greater, binary_search_descending_or_smaller,
         binary_search_or_greater, binary_search_or_smaller,
     },
-    util::{compare_values, wildcard_matcher},
+    util::{compare_values, WildcardMatcher},
 };
 
 #[derive(PartialEq)]
@@ -91,21 +91,27 @@ fn linear_search(
             }
         }
         MatchMode::WildcardMatch => {
-            let result_matches: Box<dyn Fn(&CalcResult) -> bool> =
-                if let CalcResult::String(s) = &lookup_value {
-                    wildcard_matcher(s)
-                } else {
-                    Box::new(move |x| compare_values(x, lookup_value) == 0)
-                };
-            for l in 0..length {
-                let index = if search_mode == SearchMode::StartAtFirstItem {
+            let item = |l: usize| -> usize {
+                if search_mode == SearchMode::StartAtFirstItem {
                     l
                 } else {
                     length - l - 1
-                };
-                let value = &array[index];
-                if result_matches(value) {
-                    return Some(index);
+                }
+            };
+            if let CalcResult::String(s) = lookup_value {
+                let matcher = WildcardMatcher::new(s);
+                for l in 0..length {
+                    let index = item(l);
+                    if matcher.matches(&array[index]) {
+                        return Some(index);
+                    }
+                }
+            } else {
+                for l in 0..length {
+                    let index = item(l);
+                    if compare_values(&array[index], lookup_value) == 0 {
+                        return Some(index);
+                    }
                 }
             }
         }
